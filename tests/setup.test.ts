@@ -5,14 +5,19 @@ import {
 	buildCyclicPrevPDF,
 	buildEncryptedPDF,
 	buildJavaScriptPDF,
+	buildMinimalCFFFont,
+	buildMinimalGrayJPEG,
+	buildMinimalTrueTypeSFNT,
 	buildObjStmPDF,
 	buildSimpleBlankPDF,
 	buildXRefStreamPDF,
 	createRangeFetchStub,
+	decodeRGB24PNGForTest,
 	deflateZlibWeb,
 	encodeASCIIBytes,
 	readPDFTextSample,
 } from './setup.js'
+import { encodePDFPNG } from '@src/core'
 
 describe('shared PDF test setup builders', () => {
 	it('builds a valid classic blank PDF that opens cleanly', async () => {
@@ -47,5 +52,14 @@ describe('shared PDF test setup builders', () => {
 		const stub = createRangeFetchStub({ bytes: raw })
 		const resp = await stub('https://example.com/a.pdf', { headers: { range: 'bytes=0-3' } })
 		expect(resp.status).toBe(206)
+	})
+
+	it('builds minimal TrueType, CFF, JPEG, and decodes RGB24 PNG test fixtures', async () => {
+		expect(buildMinimalTrueTypeSFNT().length).toBeGreaterThan(100)
+		expect(buildMinimalCFFFont().length).toBeGreaterThan(20)
+		expect(buildMinimalGrayJPEG().slice(0, 2)).toStrictEqual(Uint8Array.of(0xff, 0xd8))
+		const pixels = Uint8Array.of(10, 20, 30, 40, 50, 60)
+		const png = await encodePDFPNG(2, 1, pixels)
+		expect(decodeRGB24PNGForTest(png)).toStrictEqual({ width: 2, height: 1, pixels })
 	})
 })

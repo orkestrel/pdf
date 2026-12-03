@@ -340,6 +340,8 @@ export interface PDFPageInterface {
 	readonly rotate: number
 	/** Holds the raw page dictionary. */
 	readonly dictionary: PDFDict
+	/** Holds the owning PDF document used to resolve indirect resources and streams. */
+	readonly document: PDFDocumentInterface
 	/**
 	 * Resolves the page's effective `/Resources` dictionary, inheriting from `/Pages` ancestors.
 	 *
@@ -506,4 +508,592 @@ export interface PDFPageState {
 	readonly dictionary: PDFDict
 	/** Holds the inherited `/Resources` fallback when the page omits `/Resources`. */
 	readonly inheritedResources?: PDFObject
+}
+
+/**
+ * Names a vision token budget preset supported by {@link computePDFGrid}.
+ *
+ * @example
+ * ```ts
+ * const preset: PDFGridPreset = 'balanced'
+ * ```
+ */
+export type PDFGridPreset = 'fast' | 'balanced' | 'dense'
+
+/**
+ * Configures target pixel grid calculation in {@link computePDFGrid}.
+ *
+ * @example
+ * ```ts
+ * const options: PDFGridOptions = { preset: 'dense' }
+ * ```
+ */
+export interface PDFGridOptions {
+	/** Selects a named vision token budget preset (`'fast'` 300, `'balanced'` 512, `'dense'` 1008). */
+	readonly preset?: PDFGridPreset
+	/** Caps the maximum number of vision grid tokens (`columns * rows`). */
+	readonly maxTokens?: number
+	/** Sets the target rendering resolution in dots per inch (72 points per inch). */
+	readonly dpi?: number
+	/** Sets an explicit target width in pixels. */
+	readonly width?: number
+	/** Sets an explicit target height in pixels. */
+	readonly height?: number
+	/** Sets the pixel alignment multiple for width and height. Default: `32`. */
+	readonly align?: number
+}
+
+/**
+ * Describes an aligned pixel buffer geometry and its Qwen3.5 vision token grid.
+ *
+ * @example
+ * ```ts
+ * const grid: PDFGrid = { width: 640, height: 800, columns: 20, rows: 25, tokens: 500, scaleX: 1.0458, scaleY: 1.0101 }
+ * ```
+ */
+export interface PDFGrid {
+	/** Holds the target pixel width. */
+	readonly width: number
+	/** Holds the target pixel height. */
+	readonly height: number
+	/** Holds the number of horizontal `align`-sized grid columns. */
+	readonly columns: number
+	/** Holds the number of vertical `align`-sized grid rows. */
+	readonly rows: number
+	/** Holds the total vision token count (`columns * rows`). */
+	readonly tokens: number
+	/** Holds the horizontal scale factor from points to pixels (`width / widthPt`). */
+	readonly scaleX: number
+	/** Holds the vertical scale factor from points to pixels (`height / heightPt`). */
+	readonly scaleY: number
+}
+
+/**
+ * Configures strip-streamed or full-page PDF rasterization.
+ *
+ * @example
+ * ```ts
+ * const options: PDFRenderOptions = { preset: 'dense', stripRows: 64 }
+ * ```
+ */
+export interface PDFRenderOptions extends PDFGridOptions {
+	/** Sets the number of pixel rows rendered per strip window. Default: `64`. */
+	readonly stripRows?: number
+	/** Cancels rasterization when aborted. */
+	readonly signal?: AbortSignal
+}
+
+/**
+ * Represents one rendered RGB24 horizontal strip emitted by {@link streamPDFStrips}.
+ *
+ * @example
+ * ```ts
+ * const strip: PDFRasterStrip = { y: 0, width: 640, height: 64, channels: 3, pixels: new Uint8Array(640 * 64 * 3), peakStripBytes: 640 * 64 * 3 }
+ * ```
+ */
+export interface PDFRasterStrip {
+	/** Holds the zero-based top pixel row index of this strip. */
+	readonly y: number
+	/** Holds the strip width in pixels. */
+	readonly width: number
+	/** Holds the number of pixel rows in this strip. */
+	readonly height: number
+	/** Holds the channel count (`3` for opaque white-composited RGB24). */
+	readonly channels: 3
+	/** Holds the RGB24 pixel bytes (`width * height * 3`). */
+	readonly pixels: Uint8Array<ArrayBuffer>
+	/** Holds the peak working strip framebuffer byte size allocated for streaming. */
+	readonly peakStripBytes: number
+}
+
+/**
+ * Holds a complete RGB24 rasterized page image with memory metrics and streaming PNG encoding.
+ *
+ * @example
+ * ```ts
+ * const pngBytes = await raster.png()
+ * ```
+ */
+export interface PDFRasterResult {
+	/** Holds the raster width in pixels. */
+	readonly width: number
+	/** Holds the raster height in pixels. */
+	readonly height: number
+	/** Holds the channel count (`3` for opaque white-composited RGB24). */
+	readonly channels: 3
+	/** Holds the assembled RGB24 pixel buffer (`width * height * 3`). */
+	readonly pixels: Uint8Array<ArrayBuffer>
+	/** Holds the peak strip framebuffer size in bytes used during rasterization. */
+	readonly peakStripBytes: number
+	/** Encodes this RGB24 raster into PNG bytes. */
+	png(): Promise<Uint8Array<ArrayBuffer>>
+}
+
+/**
+ * Holds the fast-path extracted image from a single-image scanned PDF page.
+ *
+ * @example
+ * ```ts
+ * if (scanned?.jpeg !== undefined) { const rawJpeg = scanned.jpeg }
+ * ```
+ */
+export interface PDFScannedImage {
+	/** Indicates whether raw zero-reencode JPEG bytes are preserved or decoded pixels were transformed. */
+	readonly encoding: 'jpeg' | 'decoded'
+	/** Holds the effective rotated and cropped image width in pixels. */
+	readonly width: number
+	/** Holds the effective rotated and cropped image height in pixels. */
+	readonly height: number
+	/** Holds the decoded opaque white-composited RGB24 pixels (`width * height * 3`). */
+	readonly pixels: Uint8Array<ArrayBuffer>
+	/** Holds the raw zero-reencode `DCTDecode` JPEG bytes when passthrough is valid. */
+	readonly jpeg?: Uint8Array<ArrayBuffer>
+}
+
+/**
+ * Represents a 2D affine matrix `[a, b, c, d, e, f]` matching PDF CTM/Tm order.
+ *
+ * @example
+ * ```ts
+ * const identity: PDFMatrix = [1, 0, 0, 1, 0, 0]
+ * ```
+ */
+export type PDFMatrix = readonly [a: number, b: number, c: number, d: number, e: number, f: number]
+
+/**
+ * Represents a 2D point `[x, y]`.
+ *
+ * @example
+ * ```ts
+ * const point: PDFPoint = [10, 20]
+ * ```
+ */
+export type PDFPoint = readonly [x: number, y: number]
+
+/**
+ * Represents a flattened closed or open polyline contour of 2D points.
+ *
+ * @example
+ * ```ts
+ * const contour: PDFContour = [[0, 0], [10, 0], [10, 10]]
+ * ```
+ */
+export type PDFContour = readonly PDFPoint[]
+
+/**
+ * Represents one vector outline command in font or path space.
+ *
+ * @example
+ * ```ts
+ * const move: PDFOutlineSegment = { command: 'M', x: 0, y: 0 }
+ * ```
+ */
+export type PDFOutlineSegment =
+	| { readonly command: 'M'; readonly x: number; readonly y: number }
+	| { readonly command: 'L'; readonly x: number; readonly y: number }
+	| {
+			readonly command: 'Q'
+			readonly x1: number
+			readonly y1: number
+			readonly x: number
+			readonly y: number
+	  }
+	| {
+			readonly command: 'C'
+			readonly x1: number
+			readonly y1: number
+			readonly x2: number
+			readonly y2: number
+			readonly x: number
+			readonly y: number
+	  }
+	| { readonly command: 'Z' }
+
+/**
+ * Represents a sequence of vector outline segments in font or path space.
+ *
+ * @example
+ * ```ts
+ * const outline: PDFOutline = [{ command: 'M', x: 0, y: 0 }]
+ * ```
+ */
+export type PDFOutline = readonly PDFOutlineSegment[]
+
+/**
+ * Represents a decoded image buffer with RGB24 samples and optional per-pixel alpha mask.
+ *
+ * @example
+ * ```ts
+ * const image: PDFDecodedImage = { width: 1, height: 1, rgb: new Uint8Array([255, 0, 0]) }
+ * ```
+ */
+export interface PDFDecodedImage {
+	/** Holds the image width in pixels. */
+	readonly width: number
+	/** Holds the image height in pixels. */
+	readonly height: number
+	/** Holds RGB24 sample bytes (`width * height * 3`). */
+	readonly rgb: Uint8Array<ArrayBuffer>
+	/** Holds optional 8-bit alpha mask bytes (`width * height`). */
+	readonly alpha?: Uint8Array<ArrayBuffer>
+}
+
+/**
+ * Describes a parsed PDF color space used to decode image samples and color operands.
+ *
+ * @example
+ * ```ts
+ * const space: PDFColorSpace = { category: 'rgb' }
+ * ```
+ */
+export type PDFColorSpace =
+	| { readonly category: 'gray' }
+	| { readonly category: 'rgb' }
+	| { readonly category: 'cmyk' }
+	| {
+			readonly category: 'indexed'
+			readonly base: PDFColorSpace
+			readonly hival: number
+			readonly lookup: Uint8Array<ArrayBuffer>
+	  }
+
+/**
+ * Represents a parsed token from a PDF content stream including inline `BI/ID/EI` images.
+ *
+ * @example
+ * ```ts
+ * const token: PDFContentToken = { category: 'op', value: 'BT' }
+ * ```
+ */
+export type PDFContentToken =
+	| { readonly category: 'op'; readonly value: string }
+	| { readonly category: 'name'; readonly value: string }
+	| { readonly category: 'number'; readonly value: number }
+	| { readonly category: 'bytes'; readonly value: Uint8Array<ArrayBuffer> }
+	| { readonly category: 'array'; readonly value: readonly PDFContentToken[] }
+	| { readonly category: 'dict'; readonly value: PDFDict }
+	| {
+			readonly category: 'inline-image'
+			readonly dict: PDFDict
+			readonly raw: Uint8Array<ArrayBuffer>
+	  }
+
+/**
+ * Describes a single clipping region on the PDF graphics state stack.
+ *
+ * @example
+ * ```ts
+ * const clip: PDFClipRegion = { contours: [], evenOdd: false, minX: 0, minY: 0, maxX: 100, maxY: 100, rect: [0, 0, 100, 100] }
+ * ```
+ */
+export interface PDFClipRegion {
+	/** Holds the flattened clipping contours in pixel coordinates. */
+	readonly contours: readonly PDFContour[]
+	/** Uses the even-odd rule when `true`; non-zero winding when `false`. */
+	readonly evenOdd: boolean
+	/** Holds the minimum pixel X coordinate of the clip bounds. */
+	readonly minX: number
+	/** Holds the minimum pixel Y coordinate of the clip bounds. */
+	readonly minY: number
+	/** Holds the maximum pixel X coordinate of the clip bounds. */
+	readonly maxX: number
+	/** Holds the maximum pixel Y coordinate of the clip bounds. */
+	readonly maxY: number
+	/** Holds exact axis-aligned bounds `[x0, y0, x1, y1]` when the clip is a simple rectangle. */
+	readonly rect?: readonly [x0: number, y0: number, x1: number, y1: number]
+}
+
+/**
+ * Represents one strip-sortable draw command emitted by content-stream interpretation.
+ *
+ * @example
+ * ```ts
+ * const cmd: PDFDrawCommand = { category: 'fill', contours: [], rgb: [0, 0, 0], alpha: 1, evenOdd: false, clips: [], minX: 0, minY: 0, maxX: 0, maxY: 0 }
+ * ```
+ */
+export type PDFDrawCommand =
+	| {
+			readonly category: 'fill'
+			readonly contours: readonly PDFContour[]
+			readonly rgb: readonly [number, number, number]
+			readonly alpha: number
+			readonly evenOdd: boolean
+			readonly clips: readonly PDFClipRegion[]
+			readonly minX: number
+			readonly minY: number
+			readonly maxX: number
+			readonly maxY: number
+	  }
+	| {
+			readonly category: 'image'
+			readonly matrix: PDFMatrix
+			readonly image: PDFDecodedImage
+			readonly alpha: number
+			readonly clips: readonly PDFClipRegion[]
+			readonly minX: number
+			readonly minY: number
+			readonly maxX: number
+			readonly maxY: number
+	  }
+
+/**
+ * Holds parsed TrueType/OpenType SFNT font tables needed for glyph outline and width extraction.
+ *
+ * @example
+ * ```ts
+ * typeof ({} as unknown) // metadata shape for parsed SFNT font tables
+ * ```
+ */
+export interface PDFTrueTypeFontData {
+	/** Holds the raw SFNT font bytes. */
+	readonly sfnt: Uint8Array<ArrayBuffer>
+	/** Holds `head.unitsPerEm`. */
+	readonly unitsPerEm: number
+	/** Holds `head.indexToLocFormat` (`0` = short, `1` = long). */
+	readonly indexToLocFormat: number
+	/** Holds the byte offset of the `glyf` table, or `0` when absent. */
+	readonly glyfOffset: number
+	/** Holds the byte offset of the `loca` table, or `0` when absent. */
+	readonly locaOffset: number
+	/** Holds the number of glyphs from `maxp` (or `loca` fallback). */
+	readonly numGlyphs: number
+	/** Holds the byte offset of the `hmtx` table, or `0` when absent. */
+	readonly hmtxOffset: number
+	/** Holds `hhea.numberOfHMetrics`. */
+	readonly numberOfHMetrics: number
+	/** Holds parsed `cmap` Unicode-to-GID mapping. */
+	readonly unicodeToGid: ReadonlyMap<number, number>
+	/** Holds parsed MacRoman or symbol `cmap` code-to-GID mapping. */
+	readonly codeToGid: ReadonlyMap<number, number>
+	/** Holds embedded OpenType `CFF ` table when present instead of `glyf`. */
+	readonly cff?: PDFCFFFontData
+}
+
+/**
+ * Holds parsed CFF (Compact Font Format) font data for Type 2 charstring outline extraction.
+ *
+ * @example
+ * ```ts
+ * const sample: Partial<PDFCFFFontData> = { defaultWidthX: 0 }
+ * ```
+ */
+export interface PDFCFFFontData {
+	/** Holds the raw CFF table bytes. */
+	readonly cff: Uint8Array<ArrayBuffer>
+	/** Holds the glyph count. */
+	readonly glyphCount: number
+	/** Holds per-GID charstring byte slices. */
+	readonly charStrings: ReadonlyArray<Uint8Array<ArrayBuffer>>
+	/** Holds global subroutine byte slices. */
+	readonly globalSubrs: ReadonlyArray<Uint8Array<ArrayBuffer>>
+	/** Holds default local subroutine byte slices. */
+	readonly localSubrs: ReadonlyArray<Uint8Array<ArrayBuffer>>
+	/** Holds default width X for Type 2 width deltas. */
+	readonly defaultWidthX: number
+	/** Holds nominal width X for Type 2 width deltas. */
+	readonly nominalWidthX: number
+	/** Holds optional FontMatrix scaling `[a, b, c, d, e, f]` (default `[0.001, 0, 0, 0.001, 0, 0]`). */
+	readonly fontMatrix: PDFMatrix
+	/** Holds glyph name to GID map for non-CID CFF fonts. */
+	readonly nameToGid: ReadonlyMap<string, number>
+	/** Holds code to GID map from CFF internal encoding. */
+	readonly codeToGid: ReadonlyMap<number, number>
+	/** Holds per-FD Private subrs/widths for CID-keyed CFF fonts. */
+	readonly fdPrivates: ReadonlyArray<{
+		readonly localSubrs: ReadonlyArray<Uint8Array<ArrayBuffer>>
+		readonly defaultWidthX: number
+		readonly nominalWidthX: number
+	}>
+	/** Holds GID to FD index mapping for CID-keyed CFF fonts. */
+	readonly fdSelect?: ReadonlyMap<number, number>
+}
+
+/**
+ * Holds parsed Type 1 font data for `/FontFile` charstring outline extraction.
+ *
+ * @example
+ * ```ts
+ * const sample: Partial<PDFType1FontData> = { lenIV: 4 }
+ * ```
+ */
+export interface PDFType1FontData {
+	/** Holds `lenIV` random prefix byte count (default `4`). */
+	readonly lenIV: number
+	/** Holds FontMatrix scaling `[a, b, c, d, e, f]`. */
+	readonly fontMatrix: PDFMatrix
+	/** Holds decrypted Type 1 subroutine byte slices. */
+	readonly subrs: ReadonlyArray<Uint8Array<ArrayBuffer> | undefined>
+	/** Holds decrypted Type 1 charstring byte slices keyed by glyph name. */
+	readonly charStrings: ReadonlyMap<string, Uint8Array<ArrayBuffer>>
+	/** Holds built-in Type 1 encoding mapping byte codes to glyph names. */
+	readonly encoding: ReadonlyMap<number, string>
+}
+
+/**
+ * Bundles resolved font metrics, encoding, ToUnicode mapping, and embedded outline tables.
+ *
+ * @example
+ * ```ts
+ * const font: Partial<PDFResolvedFont> = { isTwoByte: true, defaultWidth: 1000 }
+ * ```
+ */
+export interface PDFResolvedFont {
+	/** Indicates 2-byte CID encoding (`/Type0` composite fonts). */
+	readonly isTwoByte: boolean
+	/** Holds base font name (with subset tag preserved). */
+	readonly baseFont: string
+	/** Holds default glyph width in 1/1000 em units. */
+	readonly defaultWidth: number
+	/** Holds explicit code/CID width overrides in 1/1000 em units. */
+	readonly widths: ReadonlyMap<number, number>
+	/** Holds optional `ToUnicode` CMap mapping codes to strings. */
+	readonly toUnicode?: ReadonlyMap<number, string>
+	/** Holds single-byte code-to-glyph-name encoding (with `/Differences` applied). */
+	readonly codeToName: ReadonlyMap<number, string>
+	/** Holds single-byte code-to-Unicode table. */
+	readonly codeToUnicode: ReadonlyMap<number, number>
+	/** Holds `/CIDToGIDMap` stream bytes when present (big-endian uint16 per CID). */
+	readonly cidToGid?: Uint8Array<ArrayBuffer>
+	/** Holds parsed TrueType SFNT tables when `/FontFile2` or `/OpenType` is present. */
+	readonly trueType?: PDFTrueTypeFontData
+	/** Holds parsed CFF tables when `/FontFile3` is present. */
+	readonly cff?: PDFCFFFontData
+	/** Holds parsed Type 1 tables when `/FontFile` is present. */
+	readonly type1?: PDFType1FontData
+	/** Holds fallback Standard-14 width map when no embedded font program exists. */
+	readonly standardWidths?: ReadonlyMap<number, number>
+}
+
+/**
+ * Represents the mutable snapshot of PDF graphics state saved and restored by `q` and `Q`.
+ *
+ * @example
+ * ```ts
+ * const alpha = 1
+ * ```
+ */
+export interface PDFGraphicsState {
+	/** Holds the current transformation matrix in pixel space. */
+	readonly ctm: PDFMatrix
+	/** Holds the current fill RGB color `[r, g, b]` in `0..255`. */
+	readonly fillRgb: readonly [number, number, number]
+	/** Holds the current stroke RGB color `[r, g, b]` in `0..255`. */
+	readonly strokeRgb: readonly [number, number, number]
+	/** Holds the current non-stroking alpha (`ca`). */
+	readonly fillAlpha: number
+	/** Holds the current stroking alpha (`CA`). */
+	readonly strokeAlpha: number
+	/** Holds the current stroke line width in user space units. */
+	readonly lineWidth: number
+	/** Holds the line cap style (`0` butt, `1` round, `2` square). */
+	readonly lineCap: number
+	/** Holds the line join style (`0` miter, `1` round, `2` bevel). */
+	readonly lineJoin: number
+	/** Holds the miter limit ratio. */
+	readonly miterLimit: number
+	/** Holds the stroke dash pattern array. */
+	readonly dashArray: readonly number[]
+	/** Holds the stroke dash phase offset. */
+	readonly dashPhase: number
+	/** Holds the active clipping stack. */
+	readonly clips: readonly PDFClipRegion[]
+	/** Holds the active non-stroking color space. */
+	readonly fillColorSpace: PDFColorSpace
+	/** Holds the active stroking color space. */
+	readonly strokeColorSpace: PDFColorSpace
+	/** Holds the active font resource name. */
+	readonly fontName: string
+	/** Holds the active font size in text space units. */
+	readonly fontSize: number
+	/** Holds character spacing `Tc`. */
+	readonly charSpace: number
+	/** Holds word spacing `Tw`. */
+	readonly wordSpace: number
+	/** Holds horizontal scaling `Tz` (percentage, default `100`). */
+	readonly horizScale: number
+	/** Holds text leading `TL`. */
+	readonly leading: number
+	/** Holds text rendering mode `Tr`. */
+	readonly renderMode: number
+	/** Holds text rise `Ts`. */
+	readonly rise: number
+}
+
+/**
+ * Describes one component channel inside a parsed JPEG frame header.
+ *
+ * @example
+ * ```ts
+ * const comp: PDFJPEGComponent = { id: 1, hSample: 1, vSample: 1, quantizer: 0, dcTable: 0, acTable: 0 }
+ * ```
+ */
+export interface PDFJPEGComponent {
+	/** Holds the JPEG component identifier (`1..255`). */
+	readonly id: number
+	/** Holds horizontal sampling factor (`1..4`). */
+	readonly hSample: number
+	/** Holds vertical sampling factor (`1..4`). */
+	readonly vSample: number
+	/** Holds quantization table selector (`0..3`). */
+	readonly quantizer: number
+	/** Holds DC Huffman table selector (`0..3`). */
+	readonly dcTable: number
+	/** Holds AC Huffman table selector (`0..3`). */
+	readonly acTable: number
+}
+
+/**
+ * Describes a parsed JPEG Huffman lookup table with fast 8-bit acceleration and full code arrays.
+ *
+ * @example
+ * ```ts
+ * const empty: PDFJPEGHuffmanTable = { fast: new Int32Array(256), codes: [], values: new Uint8Array(0), maxCode: new Int32Array(17), valOffset: new Int32Array(17) }
+ * ```
+ */
+export interface PDFJPEGHuffmanTable {
+	/** Holds 8-bit fast lookup entries `(symbol << 4) | bitLength`, or `-1` when code > 8 bits. */
+	readonly fast: Int32Array
+	/** Holds ordered canonical Huffman codes. */
+	readonly codes: readonly number[]
+	/** Holds symbol values corresponding to `codes`. */
+	readonly values: Uint8Array<ArrayBuffer>
+	/** Holds maximum code per bit length `1..16`, or `-1` when none. */
+	readonly maxCode: Int32Array
+	/** Holds starting index in `values` minus minimum code for each bit length `1..16`. */
+	readonly valOffset: Int32Array
+}
+
+/**
+ * Holds parsed JPEG frame header metadata before scan decoding.
+ *
+ * @example
+ * ```ts
+ * const color = 3
+ * ```
+ */
+export interface PDFJPEGFrame {
+	/** Holds image width in pixels. */
+	readonly width: number
+	/** Holds image height in pixels. */
+	readonly height: number
+	/** Indicates progressive DCT (`SOF2`) vs baseline/sequential (`SOF0`/`SOF1`). */
+	readonly progressive: boolean
+	/** Holds the maximum horizontal sampling factor across components. */
+	readonly maxH: number
+	/** Holds the maximum vertical sampling factor across components. */
+	readonly maxV: number
+	/** Holds frame components in order. */
+	readonly components: readonly PDFJPEGComponent[]
+	/** Holds quantization tables (`0..3`), each 64 natural-order entries. */
+	readonly quantizers: ReadonlyArray<Int32Array | undefined>
+	/** Holds DC Huffman tables (`0..3`). */
+	readonly dcTables: ReadonlyArray<PDFJPEGHuffmanTable | undefined>
+	/** Holds AC Huffman tables (`0..3`). */
+	readonly acTables: ReadonlyArray<PDFJPEGHuffmanTable | undefined>
+	/** Holds restart interval in MCUs (`0` when disabled). */
+	readonly restartInterval: number
+	/** Holds Adobe APP14 transform (`0` CMYK/RGB, `1` YCbCr, `2` YCCK, or `-1` absent). */
+	readonly adobeTransform: number
+	/** Indicates whether a JFIF APP0 marker was seen. */
+	readonly hasJFIF: boolean
 }

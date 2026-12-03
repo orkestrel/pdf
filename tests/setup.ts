@@ -1,6 +1,6 @@
 import type { PDFSourceInput } from '@src/core'
 import { encodeUTF8 } from '@orkestrel/codec'
-import { openPDF } from '@src/core'
+import { inflateZlib, openPDF } from '@src/core'
 
 export interface PDFFixtureObject {
 	readonly id: number
@@ -388,4 +388,275 @@ export function encodeLZWTest(bytes: Uint8Array, earlyChange: 0 | 1): Uint8Array
 		}
 	}
 	return out
+}
+
+export function buildMinimalTrueTypeSFNT(): Uint8Array<ArrayBuffer> {
+	const head = new Uint8Array(54)
+	const headDv = new DataView(head.buffer)
+	headDv.setUint16(18, 1000, false)
+	headDv.setInt16(50, 0, false)
+
+	const hhea = new Uint8Array(36)
+	new DataView(hhea.buffer).setUint16(34, 2, false)
+
+	const maxp = new Uint8Array(6)
+	new DataView(maxp.buffer).setUint16(4, 2, false)
+
+	const hmtx = new Uint8Array(8)
+	const hmtxDv = new DataView(hmtx.buffer)
+	hmtxDv.setUint16(0, 500, false)
+	hmtxDv.setUint16(4, 700, false)
+
+	// GID 1: 4-point contour (100,0)->(600,0)->(600,700)->(100,700)
+	const glyf = new Uint8Array(34)
+	const glyfDv = new DataView(glyf.buffer)
+	glyfDv.setInt16(0, 1, false)
+	glyfDv.setInt16(2, 100, false)
+	glyfDv.setInt16(4, 0, false)
+	glyfDv.setInt16(6, 600, false)
+	glyfDv.setInt16(8, 700, false)
+	glyfDv.setUint16(10, 3, false)
+	glyfDv.setUint16(12, 0, false)
+	glyf.set([1, 1, 1, 1], 14)
+	glyfDv.setInt16(18, 100, false)
+	glyfDv.setInt16(20, 500, false)
+	glyfDv.setInt16(22, 0, false)
+	glyfDv.setInt16(24, -500, false)
+	glyfDv.setInt16(26, 0, false)
+	glyfDv.setInt16(28, 0, false)
+	glyfDv.setInt16(30, 700, false)
+	glyfDv.setInt16(32, 0, false)
+
+	const loca = new Uint8Array(6)
+	const locaDv = new DataView(loca.buffer)
+	locaDv.setUint16(0, 0, false)
+	locaDv.setUint16(2, 0, false)
+	locaDv.setUint16(4, 17, false)
+
+	const cmap = new Uint8Array(44)
+	const cmapDv = new DataView(cmap.buffer)
+	cmapDv.setUint16(2, 1, false)
+	cmapDv.setUint16(4, 3, false)
+	cmapDv.setUint16(6, 1, false)
+	cmapDv.setUint32(8, 12, false)
+	cmapDv.setUint16(12, 4, false)
+	cmapDv.setUint16(14, 32, false)
+	cmapDv.setUint16(18, 4, false)
+	cmapDv.setUint16(26, 65, false)
+	cmapDv.setUint16(28, 0xffff, false)
+	cmapDv.setUint16(32, 65, false)
+	cmapDv.setUint16(34, 0xffff, false)
+	cmapDv.setInt16(36, -64, false)
+	cmapDv.setInt16(38, 1, false)
+	cmapDv.setUint16(40, 0, false)
+	cmapDv.setUint16(42, 0, false)
+
+	const entries: ReadonlyArray<readonly [string, Uint8Array<ArrayBuffer>]> = [
+		['cmap', cmap],
+		['glyf', glyf],
+		['head', head],
+		['hhea', hhea],
+		['hmtx', hmtx],
+		['loca', loca],
+		['maxp', maxp],
+	]
+	const headerSize = 12 + entries.length * 16
+	const padded = entries.map(([tag, data]) => {
+		const pad = (data.length + 3) & ~3
+		const buf = new Uint8Array(pad)
+		buf.set(data)
+		return [tag, buf, data.length] as const
+	})
+	const total = headerSize + padded.reduce((sum, item) => sum + item[1].length, 0)
+	const sfnt = new Uint8Array(total)
+	const dv = new DataView(sfnt.buffer)
+	dv.setUint32(0, 0x00010000, false)
+	dv.setUint16(4, entries.length, false)
+	let dataOff = headerSize
+	for (let i = 0; i < padded.length; i += 1) {
+		const item = padded[i]
+		if (item === undefined) continue
+		const [tag, buf, rawLen] = item
+		const rec = 12 + i * 16
+		for (let k = 0; k < 4; k += 1) sfnt[rec + k] = tag.charCodeAt(k)
+		dv.setUint32(rec + 8, dataOff, false)
+		dv.setUint32(rec + 12, rawLen, false)
+		sfnt.set(buf, dataOff)
+		dataOff += buf.length
+	}
+	return sfnt
+}
+
+export function buildMinimalCFFFont(): Uint8Array<ArrayBuffer> {
+	const nameIndex = Uint8Array.of(0, 1, 1, 1, 2, 65)
+	const cs0 = Uint8Array.of(14)
+	const cs1 = Uint8Array.of(139, 139, 21, 248, 136, 6, 249, 80, 7, 252, 136, 6, 14)
+	const csIndex = Uint8Array.of(
+		0,
+		2,
+		1,
+		1,
+		1 + cs0.length,
+		1 + cs0.length + cs1.length,
+		...cs0,
+		...cs1,
+	)
+	const charset = Uint8Array.of(0, 0, 34)
+	const strIndex = Uint8Array.of(0, 0)
+	const gsubrIndex = Uint8Array.of(0, 0)
+	const topDict = Uint8Array.of(162, 15, 165, 17)
+	const topIndex = Uint8Array.of(0, 1, 1, 1, 1 + topDict.length, ...topDict)
+	const header = Uint8Array.of(1, 0, 4, 1)
+	return joinPDFBytes([header, nameIndex, topIndex, strIndex, gsubrIndex, charset, csIndex])
+}
+
+export function buildMinimalGrayJPEG(): Uint8Array<ArrayBuffer> {
+	return Uint8Array.of(
+		0xff,
+		0xd8,
+		0xff,
+		0xe0,
+		0x00,
+		0x10,
+		0x4a,
+		0x46,
+		0x49,
+		0x46,
+		0x00,
+		0x01,
+		0x01,
+		0x00,
+		0x00,
+		0x01,
+		0x00,
+		0x01,
+		0x00,
+		0x00,
+		0xff,
+		0xdb,
+		0x00,
+		0x43,
+		0x00,
+		...Array.from({ length: 64 }, () => 1),
+		0xff,
+		0xc0,
+		0x00,
+		0x0b,
+		0x08,
+		0x00,
+		0x08,
+		0x00,
+		0x08,
+		0x01,
+		0x01,
+		0x11,
+		0x00,
+		0xff,
+		0xc4,
+		0x00,
+		0x14,
+		0x00,
+		0x01,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0xff,
+		0xc4,
+		0x00,
+		0x14,
+		0x10,
+		0x01,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0xff,
+		0xda,
+		0x00,
+		0x08,
+		0x01,
+		0x01,
+		0x00,
+		0x00,
+		0x3f,
+		0x00,
+		0x00,
+		0xff,
+		0xd9,
+	)
+}
+
+export function decodeRGB24PNGForTest(png: Uint8Array): {
+	readonly width: number
+	readonly height: number
+	readonly pixels: Uint8Array<ArrayBuffer>
+} {
+	if (
+		png[0] !== 137 ||
+		png[1] !== 80 ||
+		png[2] !== 78 ||
+		png[3] !== 71 ||
+		png[4] !== 13 ||
+		png[5] !== 10 ||
+		png[6] !== 26 ||
+		png[7] !== 10
+	) {
+		throw new Error('Invalid PNG signature')
+	}
+	const dv = new DataView(png.buffer, png.byteOffset, png.byteLength)
+	const idatParts: Uint8Array[] = []
+	let pos = 8
+	let width = 0
+	let height = 0
+	for (let step = 0; step < 10_000 && pos + 12 <= png.length; step += 1) {
+		const len = dv.getUint32(pos, false)
+		const tag = String.fromCharCode(
+			png[pos + 4] ?? 0,
+			png[pos + 5] ?? 0,
+			png[pos + 6] ?? 0,
+			png[pos + 7] ?? 0,
+		)
+		const data = png.subarray(pos + 8, pos + 8 + len)
+		if (tag === 'IHDR') {
+			const ihdrDv = new DataView(data.buffer, data.byteOffset, data.byteLength)
+			width = ihdrDv.getUint32(0, false)
+			height = ihdrDv.getUint32(4, false)
+		} else if (tag === 'IDAT') {
+			idatParts.push(data)
+		}
+		pos += 12 + len
+		if (tag === 'IEND') break
+	}
+	const raw = inflateZlib(joinPDFBytes(idatParts), { maxRatio: 10_000 })
+	const stride = width * 3
+	const pixels = new Uint8Array(height * stride)
+	for (let y = 0; y < height; y += 1) {
+		pixels.set(raw.subarray(y * (1 + stride) + 1, (y + 1) * (1 + stride)), y * stride)
+	}
+	return { width, height, pixels }
 }

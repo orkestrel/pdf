@@ -22,6 +22,7 @@ describe('PDFPage', () => {
 		const doc = await openPDF(pdf)
 		const page = await doc.page(0)
 		expect(page).toBeInstanceOf(PDFPage)
+		expect(page.document).toBe(doc)
 		expect(page.width).toBe(588)
 		expect(page.height).toBe(768)
 		expect(await page.resources()).toBeUndefined()

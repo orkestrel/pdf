@@ -4,8 +4,13 @@ import {
 	parseDecodeParms,
 	parseObjStmSlices,
 	parsePDFBox,
+	parsePDFCFFFont,
+	parsePDFColorSpace,
+	parsePDFContentTokens,
 	parsePDFHeader,
 	parsePDFIndirectObject,
+	parsePDFToUnicodeCMap,
+	parsePDFTrueTypeFont,
 	parsePDFValue,
 	parsePDFRangeResponse,
 	parseStartXRef,
@@ -13,7 +18,12 @@ import {
 	parseXRefTable,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { asPDFMap, encodeASCIIBytes } from '../../setup.js'
+import {
+	asPDFMap,
+	buildMinimalCFFFont,
+	buildMinimalTrueTypeSFNT,
+	encodeASCIIBytes,
+} from '../../setup.js'
 
 describe('core PDF parsers', () => {
 	it('parses HTTP Content-Range headers and 206 responses', () => {
@@ -87,5 +97,38 @@ describe('core PDF parsers', () => {
 				]),
 			),
 		).toStrictEqual({ predictor: 12, colors: 3, earlyChange: 0 })
+	})
+
+	it('parses ToUnicode CMaps, content stream tokens with inline images, ColorSpaces, TrueType, and CFF fonts', () => {
+		const cmap = parsePDFToUnicodeCMap(
+			encodeASCIIBytes(
+				'beginbfchar\n<0003> <0020>\nendbfchar\nbeginbfrange\n<000A> <000B> <0030>\nendbfrange',
+			),
+		)
+		expect(cmap.get(3)).toBe(' ')
+		expect(cmap.get(10)).toBe('0')
+		expect(cmap.get(11)).toBe('1')
+
+		const tokens = parsePDFContentTokens(
+			encodeASCIIBytes('q 1 0 0 1 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \xff\nEI Q'),
+		)
+		expect(tokens.some((tok) => tok.category === 'inline-image')).toBe(true)
+		expect(tokens.at(-1)).toStrictEqual({ category: 'op', value: 'Q' })
+
+		const indexed = parsePDFColorSpace([
+			{ category: 'name', value: 'Indexed' },
+			{ category: 'name', value: 'DeviceRGB' },
+			1,
+			Uint8Array.of(255, 0, 0, 0, 255, 0),
+		])
+		expect(indexed.category).toBe('indexed')
+
+		const tt = parsePDFTrueTypeFont(buildMinimalTrueTypeSFNT())
+		expect(tt?.unitsPerEm).toBe(1000)
+		expect(tt?.unicodeToGid.get(65)).toBe(1)
+
+		const cff = parsePDFCFFFont(buildMinimalCFFFont())
+		expect(cff?.glyphCount).toBe(2)
+		expect(cff?.nameToGid.get('A')).toBe(1)
 	})
 })

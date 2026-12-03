@@ -101,6 +101,11 @@ export class PDFPage implements PDFPageInterface {
 		return this.#dictionary
 	}
 
+	/** Holds the owning PDF document used to resolve indirect resources and streams. */
+	get document(): PDFDocumentInterface {
+		return this.#document
+	}
+
 	/**
 	 * Resolves the page's effective `/Resources` dictionary, falling back to inherited `/Pages` resources.
 	 *

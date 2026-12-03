@@ -14,6 +14,8 @@ describe('src core entry', () => {
 				'PDFMeteredSource',
 				'PDFDocument',
 				'PDFPage',
+				'PDFJPEGDecoder',
+				'PDFPageRenderer',
 				'createPDFMemorySource',
 				'createPDFHTTPSource',
 				'openPDF',
@@ -25,6 +27,14 @@ describe('src core entry', () => {
 				'applyPNGPredictor',
 				'applyTIFFPredictor',
 				'decodePDFStream',
+				'computePDFGrid',
+				'computePDFPageTransform',
+				'computePDFCRC32',
+				'encodePDFPNG',
+				'decodePDFJPEG',
+				'extractPDFScannedImage',
+				'streamPDFStrips',
+				'renderPDFPage',
 			]),
 		)
 	})
