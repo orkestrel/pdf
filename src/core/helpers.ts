@@ -1,10 +1,18 @@
 import type {
+	PDFBox,
+	PDFContentToken,
+	PDFDashStart,
 	PDFGrid,
 	PDFGridOptions,
+	PDFJPEGHuffmanTable,
 	PDFLimits,
 	PDFLimitsInput,
+	PDFMatrix,
 	PDFObject,
+	PDFPoint,
 	PDFRasterStrip,
+	PDFResolvedFont,
+	PDFScanState,
 } from './types.js'
 import { decodeLatin1, decodeUTF8 } from '@orkestrel/codec'
 import { isFiniteNumber, isRecord, isString } from '@orkestrel/contract'
@@ -17,7 +25,6 @@ import {
 	PDF_PIECE_LIMIT,
 } from './constants.js'
 import { PDFError, isPDFError } from './errors.js'
-import { parsePDFHexDigit } from './parsers.js'
 import { isPDFNonNegativeInteger, isPDFPositiveInteger, isPDFPositiveNumber } from './validators.js'
 
 /**
@@ -473,7 +480,40 @@ export function snapPDFGridSide(value: number, align: number): number {
 }
 
 /**
- * Computes Qwen3.5 `align`-aligned pixel dimensions and vision token counts for a PDF page size.
+ * Trims a patch grid one column or row at a time until it fits `budget`, keeping the page aspect.
+ *
+ * @param columns - Starting number of grid columns (`>= 1`)
+ * @param rows - Starting number of grid rows (`>= 1`)
+ * @param budget - Maximum `columns * rows` the grid may hold
+ * @param aspect - Page width over height the trimmed grid approaches
+ * @param depth - Number of trims already made; trimming stops at `1024`. Default: `0`
+ * @returns Tuple `[columns, rows]` whose product fits `budget`, or `[1, 1]` when none does
+ *
+ * @example
+ * ```ts
+ * fitPDFGridSides(20, 25, 400, 0.8) // [18, 22]
+ * ```
+ */
+export function fitPDFGridSides(
+	columns: number,
+	rows: number,
+	budget: number,
+	aspect: number,
+	depth = 0,
+): readonly [columns: number, rows: number] {
+	if (depth >= 1024 || columns * rows <= budget || (columns === 1 && rows === 1)) {
+		return [columns, rows]
+	}
+	const dropColumn =
+		columns > 1 ? Math.abs((columns - 1) / rows - aspect) : Number.POSITIVE_INFINITY
+	const dropRow = rows > 1 ? Math.abs(columns / (rows - 1) - aspect) : Number.POSITIVE_INFINITY
+	return dropColumn < dropRow
+		? fitPDFGridSides(columns - 1, rows, budget, aspect, depth + 1)
+		: fitPDFGridSides(columns, rows - 1, budget, aspect, depth + 1)
+}
+
+/**
+ * Computes `align`-aligned pixel dimensions and vision-encoder patch-grid token counts for a PDF page size.
  *
  * @param widthPt - Page width in points (1/72 inch)
  * @param heightPt - Page height in points (1/72 inch)
@@ -566,18 +606,12 @@ export function computePDFGrid(
 	const idealCols = (widthPt * scale) / align
 	const idealRows = (heightPt * scale) / align
 	const aspect = widthPt / heightPt
-	let cols = Math.max(1, Math.round(idealCols))
-	let rows = Math.max(1, Math.round(idealRows))
-	for (let step = 0; step < 1024; step += 1) {
-		if (cols * rows <= budget || (cols === 1 && rows === 1)) break
-		const errDropCol = cols > 1 ? Math.abs((cols - 1) / rows - aspect) : Number.POSITIVE_INFINITY
-		const errDropRow = rows > 1 ? Math.abs(cols / (rows - 1) - aspect) : Number.POSITIVE_INFINITY
-		if (errDropCol < errDropRow) {
-			cols -= 1
-		} else {
-			rows -= 1
-		}
-	}
+	const [cols, rows] = fitPDFGridSides(
+		Math.max(1, Math.round(idealCols)),
+		Math.max(1, Math.round(idealRows)),
+		budget,
+		aspect,
+	)
 	const width = cols * align
 	const height = rows * align
 	return {
@@ -899,4 +933,479 @@ export function readPDFBigEndianUint(bytes: Uint8Array, offset: number, width: n
 		value = value * 256 + (bytes[offset + index] ?? 0)
 	}
 	return value
+}
+
+/**
+ * Parses a single hexadecimal digit byte into its 0..15 nibble value.
+ *
+ * @param byte - ASCII byte code
+ * @returns Nibble value `0..15`, or `undefined` when not a hexadecimal digit
+ *
+ * @example
+ * ```ts
+ * parsePDFHexDigit(65) // 10
+ * parsePDFHexDigit(71) // undefined
+ * ```
+ */
+export function parsePDFHexDigit(byte: number): number | undefined {
+	if (byte >= 48 && byte <= 57) return byte - 48
+	if (byte >= 65 && byte <= 70) return byte - 55
+	if (byte >= 97 && byte <= 102) return byte - 87
+	return undefined
+}
+
+/**
+ * Multiplies two 6-element PDF 2D affine matrices as `left * right`.
+ *
+ * @param left - Matrix applied first
+ * @param right - Matrix applied second
+ * @returns Product matrix in `[a, b, c, d, e, f]` order
+ *
+ * @example
+ * ```ts
+ * multiplyPDFMatrix([2, 0, 0, 2, 0, 0], [1, 0, 0, 1, 5, 7]) // [2, 0, 0, 2, 5, 7]
+ * ```
+ */
+export function multiplyPDFMatrix(left: PDFMatrix, right: PDFMatrix): PDFMatrix {
+	return [
+		left[0] * right[0] + left[2] * right[1],
+		left[1] * right[0] + left[3] * right[1],
+		left[0] * right[2] + left[2] * right[3],
+		left[1] * right[2] + left[3] * right[3],
+		left[0] * right[4] + left[2] * right[5] + left[4],
+		left[1] * right[4] + left[3] * right[5] + left[5],
+	]
+}
+
+/**
+ * Transforms a 2D point by a 6-element PDF affine matrix.
+ *
+ * @param matrix - Affine matrix in `[a, b, c, d, e, f]` order
+ * @param x - Point x coordinate
+ * @param y - Point y coordinate
+ * @returns Transformed point `[x', y']`
+ *
+ * @example
+ * ```ts
+ * transformPDFPoint([2, 0, 0, 3, 10, 20], 1, 1) // [12, 23]
+ * ```
+ */
+export function transformPDFPoint(matrix: PDFMatrix, x: number, y: number): PDFPoint {
+	return [matrix[0] * x + matrix[2] * y + matrix[4], matrix[1] * x + matrix[3] * y + matrix[5]]
+}
+
+/**
+ * Inverts a 6-element PDF affine matrix.
+ *
+ * @param matrix - Affine matrix in `[a, b, c, d, e, f]` order
+ * @returns The inverse matrix, or `undefined` when the matrix is singular
+ *
+ * @example
+ * ```ts
+ * invertPDFMatrix([2, 0, 0, 4, 6, 8]) // [0.5, -0, -0, 0.25, -3, -2]
+ * ```
+ */
+export function invertPDFMatrix(matrix: PDFMatrix): PDFMatrix | undefined {
+	const [a, b, c, d, e, f] = matrix
+	const det = a * d - b * c
+	if (Math.abs(det) < 1e-12) return undefined
+	const invDet = 1 / det
+	return [
+		d * invDet,
+		-b * invDet,
+		-c * invDet,
+		a * invDet,
+		(c * f - d * e) * invDet,
+		(b * e - a * f) * invDet,
+	]
+}
+
+/**
+ * Computes the page-to-pixel transformation matrix for a crop box, a page rotation, and a target buffer size.
+ *
+ * @param cropBox - Visible page rectangle `[x0, y0, x1, y1]` in points
+ * @param rotate - Page rotation in degrees (`0`, `90`, `180`, or `270`)
+ * @param targetWidth - Target buffer width in pixels
+ * @param targetHeight - Target buffer height in pixels
+ * @param isotropic - If `true`, scales both axes by the smaller factor and centers the page; if `false`, stretches each axis to the target. Default: `false`
+ * @returns Matrix mapping page space to pixel space with the origin at the top left
+ *
+ * @example
+ * ```ts
+ * computePDFPageTransform([0, 0, 100, 200], 0, 50, 100) // [0.5, 0, 0, -0.5, 0, 100]
+ * ```
+ */
+export function computePDFPageTransform(
+	cropBox: PDFBox,
+	rotate: number,
+	targetWidth: number,
+	targetHeight: number,
+	isotropic = false,
+): PDFMatrix {
+	const [cx0, cy0, cx1, cy1] = cropBox
+	const rawW = cx1 - cx0
+	const rawH = cy1 - cy0
+	const pageW = rotate === 90 || rotate === 270 ? rawH : rawW
+	const pageH = rotate === 90 || rotate === 270 ? rawW : rawH
+	const sxRaw = targetWidth / pageW
+	const syRaw = targetHeight / pageH
+	const sx = isotropic ? Math.min(sxRaw, syRaw) : sxRaw
+	const sy = isotropic ? Math.min(sxRaw, syRaw) : syRaw
+	const tx = isotropic ? (targetWidth - pageW * sx) * 0.5 : 0
+	const ty = isotropic ? (targetHeight - pageH * sy) * 0.5 : 0
+	const scaleMat: PDFMatrix = [sx, 0, 0, sy, tx, ty]
+	const rotMat: PDFMatrix =
+		rotate === 90
+			? [0, 1, 1, 0, -cy0, -cx0]
+			: rotate === 180
+				? [-1, 0, 0, 1, cx1, -cy0]
+				: rotate === 270
+					? [0, -1, -1, 0, cy1, cx1]
+					: [1, 0, 0, -1, -cx0, cy1]
+	return multiplyPDFMatrix(scaleMat, rotMat)
+}
+
+/**
+ * Advances a page scan by one content token without changing the state it receives.
+ *
+ * @param state - State the scan holds before `token`
+ * @param token - Next content token of the page
+ * @returns The state after `token`: operands collected, matrices saved or restored, and images counted
+ *
+ * @example
+ * ```ts
+ * const tokens: readonly PDFContentToken[] = [{ category: 'name', value: 'Im0' }, { category: 'operator', value: 'Do' }]
+ * tokens.reduce(advancePDFScan, PDF_SCAN_INITIAL).count // 1
+ * ```
+ */
+export function advancePDFScan(state: PDFScanState, token: PDFContentToken): PDFScanState {
+	if (token.category === 'number') return { ...state, numbers: [...state.numbers, token.value] }
+	if (token.category === 'name') return { ...state, last: token.value }
+	if (token.category === 'image') {
+		return {
+			...state,
+			count: state.count + 1,
+			inline: { category: 'stream', dictionary: token.dictionary, raw: token.raw },
+			drawn: state.ctm,
+			numbers: [],
+			last: undefined,
+		}
+	}
+	const cleared: PDFScanState = { ...state, numbers: [], last: undefined }
+	if (token.category !== 'operator') return cleared
+	if (token.value === 'q') return { ...cleared, stack: [...state.stack, state.ctm] }
+	if (token.value === 'Q') {
+		return { ...cleared, ctm: state.stack.at(-1) ?? state.ctm, stack: state.stack.slice(0, -1) }
+	}
+	if (token.value === 'cm' && state.numbers.length >= 6) {
+		const tail = state.numbers.slice(-6)
+		return {
+			...cleared,
+			ctm: multiplyPDFMatrix(state.ctm, [
+				tail[0] ?? 1,
+				tail[1] ?? 0,
+				tail[2] ?? 0,
+				tail[3] ?? 1,
+				tail[4] ?? 0,
+				tail[5] ?? 0,
+			]),
+		}
+	}
+	if (token.value === 'Do' && state.last !== undefined) {
+		return { ...cleared, count: state.count + 1, name: state.last, drawn: state.ctm }
+	}
+	return cleared
+}
+
+/**
+ * Reads up to 24 least-significant-bit-first bits from a deflate stream, zero-padding past its end.
+ *
+ * @param bytes - Deflate byte buffer
+ * @param position - Bit offset of the first bit to read
+ * @param count - Number of bits to read (`0..24`)
+ * @returns Unsigned integer holding the bits, first bit least significant
+ *
+ * @example
+ * ```ts
+ * peekPDFInflateBits(new Uint8Array([0b10110101]), 0, 3) // 5
+ * ```
+ */
+export function peekPDFInflateBits(bytes: Uint8Array, position: number, count: number): number {
+	const index = Math.floor(position / 8)
+	const word =
+		((bytes[index] ?? 0) |
+			((bytes[index + 1] ?? 0) << 8) |
+			((bytes[index + 2] ?? 0) << 16) |
+			((bytes[index + 3] ?? 0) << 24)) >>>
+		0
+	return (word >>> (position % 8)) & ((1 << count) - 1)
+}
+
+/**
+ * Reads up to 16 most-significant-bit-first bits from a byte buffer, zero-padding past its end.
+ *
+ * @param bytes - Byte buffer
+ * @param bitPosition - Bit offset of the first bit to read
+ * @param bitCount - Number of bits to read (`0..16`)
+ * @returns Unsigned integer holding the bits, first bit most significant
+ *
+ * @example
+ * ```ts
+ * readPDFBigEndianBits(new Uint8Array([0b10110101]), 0, 3) // 5
+ * ```
+ */
+export function readPDFBigEndianBits(
+	bytes: Uint8Array,
+	bitPosition: number,
+	bitCount: number,
+): number {
+	const byteIdx = Math.floor(bitPosition / 8)
+	const shift = bitPosition % 8
+	const raw =
+		((bytes[byteIdx] ?? 0) << 16) | ((bytes[byteIdx + 1] ?? 0) << 8) | (bytes[byteIdx + 2] ?? 0)
+	return (raw >>> (24 - shift - bitCount)) & ((1 << bitCount) - 1)
+}
+
+/**
+ * Computes the CFF Type 2 subroutine bias for a subroutine index of `count` entries.
+ *
+ * @param count - Number of subroutines in the index
+ * @returns Bias to add to a subroutine operand: `107`, `1131`, or `32768`
+ *
+ * @example
+ * ```ts
+ * computePDFCFFSubrBias(1239) // 107
+ * computePDFCFFSubrBias(1240) // 1131
+ * ```
+ */
+export function computePDFCFFSubrBias(count: number): number {
+	return count < 1240 ? 107 : count < 33_900 ? 1131 : 32_768
+}
+
+/**
+ * Builds a JPEG canonical Huffman lookup table from per-length code counts and symbol values.
+ *
+ * @param counts - Number of codes of each bit length `1..16`
+ * @param values - Symbols in code order
+ * @returns The table with its 8-bit fast lookup, code list, and per-length decode bounds
+ *
+ * @example
+ * ```ts
+ * const table = buildPDFJPEGHuffmanTable(Uint8Array.of(0, 1), Uint8Array.of(7))
+ * table.fast[0b00] // 114
+ * ```
+ */
+export function buildPDFJPEGHuffmanTable(
+	counts: Uint8Array,
+	values: Uint8Array,
+): PDFJPEGHuffmanTable {
+	const fast = new Int32Array(256)
+	fast.fill(-1)
+	const maxCode = new Int32Array(17)
+	maxCode.fill(-1)
+	const valOffset = new Int32Array(17)
+	const codes: number[] = []
+	let code = 0
+	let valIdx = 0
+	for (let bits = 1; bits <= 16; bits += 1) {
+		const cnt = counts[bits - 1] ?? 0
+		valOffset[bits] = valIdx - code
+		if (cnt > 0) {
+			maxCode[bits] = code + cnt - 1
+			for (let k = 0; k < cnt; k += 1) {
+				const sym = values[valIdx] ?? 0
+				codes.push(code)
+				if (bits <= 8) {
+					const pad = 8 - bits
+					const base = code << pad
+					const span = 1 << pad
+					for (let s = 0; s < span; s += 1) {
+						fast[base | s] = (sym << 4) | bits
+					}
+				}
+				code += 1
+				valIdx += 1
+			}
+		}
+		code <<= 1
+	}
+	return {
+		fast,
+		codes,
+		values: new Uint8Array(values),
+		maxCode,
+		valOffset,
+	}
+}
+
+/**
+ * Finds the dash pattern slot and the length left in it where a dash `phase` begins.
+ *
+ * @param pattern - Alternating on and off lengths
+ * @param dashPhase - Distance into the pattern at which the line starts
+ * @param index - Slot to examine next. Default: `0`
+ * @param remaining - Phase distance not yet consumed by earlier slots. Default: the phase wrapped into one cycle
+ * @returns The slot index and the length left in that slot
+ *
+ * @example
+ * ```ts
+ * resolvePDFDashStart([3, 2], 4) // { index: 1, remaining: 1 }
+ * ```
+ */
+export function resolvePDFDashStart(
+	pattern: readonly number[],
+	dashPhase: number,
+	index = 0,
+	remaining?: number,
+): PDFDashStart {
+	const cycle = pattern.reduce((sum, value) => sum + Math.max(0, value), 0)
+	const left = remaining ?? ((dashPhase % cycle) + cycle) % cycle
+	if (index >= pattern.length) return { index: 0, remaining: Math.max(1e-4, pattern[0] ?? 1) }
+	const length = Math.max(0, pattern[index] ?? 0)
+	if (left < length) return { index, remaining: length - left }
+	return resolvePDFDashStart(pattern, dashPhase, index + 1, left - length)
+}
+
+/**
+ * Extends a JPEG coefficient magnitude of `bits` bits into its signed value.
+ *
+ * @param value - Unsigned magnitude read from the scan
+ * @param bits - Number of bits the magnitude holds (`0..15`)
+ * @returns The signed coefficient: `value` when its top bit is set, otherwise `value - (2^bits - 1)`
+ *
+ * @example
+ * ```ts
+ * extendPDFJPEGValue(0b01, 2) // -2
+ * extendPDFJPEGValue(0b10, 2) // 2
+ * ```
+ */
+export function extendPDFJPEGValue(value: number, bits: number): number {
+	if (bits === 0) return 0
+	const threshold = 1 << (bits - 1)
+	return value < threshold ? value + (-1 << bits) + 1 : value
+}
+
+/**
+ * Builds an RFC 1951 canonical Huffman lookup table from symbol bit lengths.
+ *
+ * @param lengths - Bit length of each symbol, `0` for an unused symbol
+ * @returns Table indexed by the next bits of the stream, each entry `(symbol << 4) | bitLength`
+ * @throws {@link PDFError} With `FORMAT` when more codes claim a bit length than it can hold
+ *
+ * @example
+ * ```ts
+ * buildPDFInflateTable([1, 1])[0] // 1 (symbol 0, one bit)
+ * ```
+ */
+export function buildPDFInflateTable(lengths: ArrayLike<number>): Int32Array {
+	const sizes = Array.from(lengths)
+	const counts = Array.from({ length: 16 }, (_, bits) =>
+		bits === 0 ? 0 : sizes.filter((size) => size === bits).length,
+	)
+	const firsts = new Int32Array(16)
+	for (let bits = 2; bits < 16; bits += 1) {
+		firsts[bits] = ((firsts[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
+	}
+	const crowded = counts.findIndex(
+		(count, bits) => count > 0 && (firsts[bits] ?? 0) + count > 1 << bits,
+	)
+	if (crowded !== -1) {
+		throw new PDFError(
+			`Deflate Huffman table oversubscribed at bit length ${crowded} (${counts[crowded] ?? 0} codes).`,
+			{ code: 'FORMAT', context: { length: crowded, count: counts[crowded] ?? 0 } },
+		)
+	}
+	const order = sizes
+		.flatMap((size, symbol) => (size > 0 ? [symbol] : []))
+		.sort((left, right) => (sizes[left] ?? 0) - (sizes[right] ?? 0))
+	const table = new Int32Array(1 << Math.max(1, ...sizes))
+	for (let rank = 0; rank < order.length; rank += 1) {
+		const symbol = order[rank] ?? 0
+		const bits = sizes[symbol] ?? 0
+		const code =
+			(firsts[bits] ?? 0) + rank - counts.slice(0, bits).reduce((sum, count) => sum + count, 0)
+		const pairs = ((code & 0xaaaa) >>> 1) | ((code & 0x5555) << 1)
+		const nibbles = ((pairs & 0xcccc) >>> 2) | ((pairs & 0x3333) << 2)
+		const octets = ((nibbles & 0xf0f0) >>> 4) | ((nibbles & 0x0f0f) << 4)
+		const reversed = (((octets & 0xff00) >>> 8) | ((octets & 0x00ff) << 8)) >>> (16 - bits)
+		for (let slot = reversed; slot < table.length; slot += 1 << bits) {
+			table[slot] = (symbol << 4) | bits
+		}
+	}
+	return table
+}
+
+/**
+ * Grows an inflate output buffer so `need` more bytes fit after `length`, without exceeding `limit`.
+ *
+ * @param output - Current output buffer
+ * @param length - Number of bytes written into `output`
+ * @param need - Number of bytes about to be written
+ * @param limit - Largest buffer size allowed
+ * @returns `output` itself when it already fits, otherwise a larger copy holding the written bytes
+ *
+ * @example
+ * ```ts
+ * growPDFInflateOutput(new Uint8Array(4), 4, 1, 1024).length // 64
+ * ```
+ */
+export function growPDFInflateOutput(
+	output: Uint8Array<ArrayBuffer>,
+	length: number,
+	need: number,
+	limit: number,
+): Uint8Array<ArrayBuffer> {
+	if (length + need <= output.length) return output
+	const target = Math.min(limit, Math.max(output.length * 2, length + need, 64))
+	const grown = new Uint8Array(target)
+	grown.set(output.subarray(0, length))
+	return grown
+}
+
+/**
+ * Maps a 2-byte CID through a font's `/CIDToGIDMap` to a glyph id, or keeps the CID when the font has none.
+ *
+ * @param font - Resolved composite font
+ * @param code - Character identifier
+ * @returns Glyph id
+ *
+ * @example
+ * ```ts
+ * resolvePDFCIDGlyphId({ ...font, cidToGid: Uint8Array.of(0, 0, 0, 7) }, 1) // 7
+ * ```
+ */
+export function resolvePDFCIDGlyphId(font: PDFResolvedFont, code: number): number {
+	return font.cidToGid !== undefined
+		? ((font.cidToGid[code * 2] ?? 0) << 8) | (font.cidToGid[code * 2 + 1] ?? 0)
+		: code
+}
+
+/**
+ * Decrypts PostScript Type 1 `eexec` or charstring cipher bytes with the standard 52845/22719 key schedule.
+ *
+ * @param bytes - Encrypted bytes
+ * @param initialKey - Starting key: `55665` for `eexec`, `4330` for a charstring
+ * @param skipBytes - Number of leading random plaintext bytes to drop
+ * @returns Plaintext without its first `skipBytes` bytes
+ *
+ * @example
+ * ```ts
+ * decryptPDFType1Cipher(new Uint8Array(4), 55_665, 4).length // 0
+ * ```
+ */
+export function decryptPDFType1Cipher(
+	bytes: Uint8Array,
+	initialKey: number,
+	skipBytes: number,
+): Uint8Array<ArrayBuffer> {
+	if (bytes.length <= skipBytes) return new Uint8Array(0)
+	const out = new Uint8Array(bytes.length - skipBytes)
+	let key = initialKey
+	for (let index = 0; index < bytes.length; index += 1) {
+		const cipher = bytes[index] ?? 0
+		const plain = cipher ^ (key >>> 8)
+		key = ((cipher + key) * 52845 + 22719) & 0xffff
+		if (index >= skipBytes) out[index - skipBytes] = plain
+	}
+	return out
 }

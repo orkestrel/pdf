@@ -85,22 +85,7 @@ export class PDFFileSource implements PDFFileSourceInterface {
 		if (length === 0) return out
 		for (const [first, size] of computePDFPieces(offset, length, this.#piece)) {
 			checkPDFSignal(signal, 'The read')
-			let filled = 0
-			for (let attempt = 0; attempt <= size; attempt += 1) {
-				if (filled === size) break
-				const result = await this.#handle
-					.read(out, first - offset + filled, size - filled, first + filled)
-					.catch((error: unknown) => {
-						throw buildPDFSourceError(error, 'The file handle read failed.', signal)
-					})
-				if (result.bytesRead === 0) {
-					throw new PDFError(
-						`The file returned unexpected EOF at offset ${first + filled} (${filled}/${size} bytes read).`,
-						{ code: 'SOURCE', context: { offset: first + filled, expected: size, read: filled } },
-					)
-				}
-				filled += result.bytesRead
-			}
+			await this.#fillPiece(out, first - offset, first, size, 0, signal)
 		}
 		checkPDFSignal(signal, 'The read')
 		return out
@@ -113,5 +98,29 @@ export class PDFFileSource implements PDFFileSourceInterface {
 		if (this.#destroyed) return
 		this.#destroyed = true
 		await this.#handle.close()
+	}
+
+	// Fills `size` bytes of `out` at `target` from file `position`, repeating short reads from `filled` on.
+	async #fillPiece(
+		out: Uint8Array<ArrayBuffer>,
+		target: number,
+		position: number,
+		size: number,
+		filled: number,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		if (filled === size) return
+		const result = await this.#handle
+			.read(out, target + filled, size - filled, position + filled)
+			.catch((error: unknown) => {
+				throw buildPDFSourceError(error, 'The file handle read failed.', signal)
+			})
+		if (result.bytesRead === 0) {
+			throw new PDFError(
+				`The file returned unexpected EOF at offset ${position + filled} (${filled}/${size} bytes read).`,
+				{ code: 'SOURCE', context: { offset: position + filled, expected: size, read: filled } },
+			)
+		}
+		return this.#fillPiece(out, target, position, size, filled + result.bytesRead, signal)
 	}
 }

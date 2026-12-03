@@ -14,7 +14,13 @@ import {
 	PDF_LENGTH_CODES,
 } from '../constants.js'
 import { PDFError } from '../errors.js'
-import { parsePDFHexDigit } from '../parsers.js'
+import {
+	buildPDFInflateTable,
+	growPDFInflateOutput,
+	parsePDFHexDigit,
+	peekPDFInflateBits,
+	readPDFBigEndianBits,
+} from '../helpers.js'
 import { isPDFDict, isPDFName, isPDFPositiveInteger } from '../validators.js'
 
 /**
@@ -112,18 +118,6 @@ export class PDFInflater implements PDFInflaterInterface {
 		return Math.min(this.#limits.bytes, ratioCap)
 	}
 
-	// Reads up to 24 LSB-first bits from a deflate stream, zero-padding past the end.
-	#peekInflateBits(bytes: Uint8Array, position: number, count: number): number {
-		const index = Math.floor(position / 8)
-		const word =
-			((bytes[index] ?? 0) |
-				((bytes[index + 1] ?? 0) << 8) |
-				((bytes[index + 2] ?? 0) << 16) |
-				((bytes[index + 3] ?? 0) << 24)) >>>
-			0
-		return (word >>> (position % 8)) & ((1 << count) - 1)
-	}
-
 	// Reads `count` LSB-first bits from a deflate stream, refusing reads past the stream end.
 	#readInflateBits(bytes: Uint8Array, position: number, count: number): number {
 		if (position + count > bytes.length * 8) {
@@ -132,51 +126,12 @@ export class PDFInflater implements PDFInflaterInterface {
 				{ code: 'FORMAT', context: { position, count, length: bytes.length } },
 			)
 		}
-		return this.#peekInflateBits(bytes, position, count)
-	}
-
-	// Builds an RFC 1951 canonical Huffman lookup table from symbol bit lengths.
-	#buildInflateTable(lengths: ArrayLike<number>): Int32Array {
-		const sizes = Array.from(lengths)
-		const counts = Array.from({ length: 16 }, (_, bits) =>
-			bits === 0 ? 0 : sizes.filter((size) => size === bits).length,
-		)
-		const firsts = new Int32Array(16)
-		for (let bits = 2; bits < 16; bits += 1) {
-			firsts[bits] = ((firsts[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
-		}
-		const crowded = counts.findIndex(
-			(count, bits) => count > 0 && (firsts[bits] ?? 0) + count > 1 << bits,
-		)
-		if (crowded !== -1) {
-			throw new PDFError(
-				`Deflate Huffman table oversubscribed at bit length ${crowded} (${counts[crowded] ?? 0} codes).`,
-				{ code: 'FORMAT', context: { length: crowded, count: counts[crowded] ?? 0 } },
-			)
-		}
-		const order = sizes
-			.flatMap((size, symbol) => (size > 0 ? [symbol] : []))
-			.sort((left, right) => (sizes[left] ?? 0) - (sizes[right] ?? 0))
-		const table = new Int32Array(1 << Math.max(1, ...sizes))
-		for (let rank = 0; rank < order.length; rank += 1) {
-			const symbol = order[rank] ?? 0
-			const bits = sizes[symbol] ?? 0
-			const code =
-				(firsts[bits] ?? 0) + rank - counts.slice(0, bits).reduce((sum, count) => sum + count, 0)
-			const pairs = ((code & 0xaaaa) >>> 1) | ((code & 0x5555) << 1)
-			const nibbles = ((pairs & 0xcccc) >>> 2) | ((pairs & 0x3333) << 2)
-			const octets = ((nibbles & 0xf0f0) >>> 4) | ((nibbles & 0x0f0f) << 4)
-			const reversed = (((octets & 0xff00) >>> 8) | ((octets & 0x00ff) << 8)) >>> (16 - bits)
-			for (let slot = reversed; slot < table.length; slot += 1 << bits) {
-				table[slot] = (symbol << 4) | bits
-			}
-		}
-		return table
+		return peekPDFInflateBits(bytes, position, count)
 	}
 
 	// Decodes the next Huffman symbol entry `(symbol << 4) | bitLength` at bit offset `position`.
 	#readInflateSymbol(bytes: Uint8Array, position: number, table: Int32Array): number {
-		const entry = table[this.#peekInflateBits(bytes, position, 31 - Math.clz32(table.length))] ?? 0
+		const entry = table[peekPDFInflateBits(bytes, position, 31 - Math.clz32(table.length))] ?? 0
 		if ((entry & 15) === 0) {
 			throw new PDFError(`Deflate stream holds undefined Huffman code at bit ${position}.`, {
 				code: 'FORMAT',
@@ -190,20 +145,6 @@ export class PDFInflater implements PDFInflaterInterface {
 			})
 		}
 		return entry
-	}
-
-	// Grows an inflate output buffer without exceeding `limit` bytes.
-	#growInflateOutput(
-		output: Uint8Array<ArrayBuffer>,
-		length: number,
-		need: number,
-		limit: number,
-	): Uint8Array<ArrayBuffer> {
-		if (length + need <= output.length) return output
-		const target = Math.min(limit, Math.max(output.length * 2, length + need, 64))
-		const grown = new Uint8Array(target)
-		grown.set(output.subarray(0, length))
-		return grown
 	}
 
 	// Inflates one uncompressed RFC 1951 stored deflate block while enforcing `limit` before allocation.
@@ -249,7 +190,7 @@ export class PDFInflater implements PDFInflaterInterface {
 		const literalCount = this.#readInflateBits(bytes, position, 5) + 257
 		const distanceCount = this.#readInflateBits(bytes, position + 5, 5) + 1
 		const codeCount = this.#readInflateBits(bytes, position + 10, 4) + 4
-		const codes = this.#buildInflateTable(
+		const codes = buildPDFInflateTable(
 			Array.from({ length: 19 }, (_, symbol) => {
 				const rank = PDF_CODE_ORDER.findIndex((entry) => entry === symbol)
 				return rank < codeCount ? this.#readInflateBits(bytes, position + 14 + rank * 3, 3) : 0
@@ -257,12 +198,13 @@ export class PDFInflater implements PDFInflaterInterface {
 		)
 		const total = literalCount + distanceCount
 		const lengths = new Uint8Array(total)
-		let cursor = position + 14 + codeCount * 3
+		const tableStart = position + 14 + codeCount * 3
+		let cursor = tableStart
 		let filled = 0
-		for (let step = 0; step < total; step += 1) {
-			const entry = this.#readInflateSymbol(bytes, cursor, codes)
+		for (let at = tableStart; at < bytes.length * 8; at = cursor) {
+			const entry = this.#readInflateSymbol(bytes, at, codes)
 			const symbol = entry >>> 4
-			cursor += entry & 15
+			cursor = at + (entry & 15)
 			if (symbol < 16) {
 				lengths[filled] = symbol
 				filled += 1
@@ -288,8 +230,8 @@ export class PDFInflater implements PDFInflaterInterface {
 			if (filled === total) {
 				return [
 					cursor,
-					this.#buildInflateTable(lengths.subarray(0, literalCount)),
-					this.#buildInflateTable(lengths.subarray(literalCount)),
+					buildPDFInflateTable(lengths.subarray(0, literalCount)),
+					buildPDFInflateTable(lengths.subarray(literalCount)),
 				]
 			}
 		}
@@ -317,11 +259,10 @@ export class PDFInflater implements PDFInflaterInterface {
 		let cursor = position
 		let output: Uint8Array<ArrayBuffer> = initialOutput
 		let end = history.length
-		const steps = bytes.length * 8 - position
-		for (let step = 0; step <= steps; step += 1) {
-			const entry = this.#readInflateSymbol(bytes, cursor, literals)
+		for (let at = position; at < bytes.length * 8; at = cursor) {
+			const entry = this.#readInflateSymbol(bytes, at, literals)
 			const symbol = entry >>> 4
-			cursor += entry & 15
+			cursor = at + (entry & 15)
 			if (symbol === 256) return [cursor, output.slice(0, end)]
 			if (symbol < 256) {
 				if (end + 1 > limit) {
@@ -330,7 +271,7 @@ export class PDFInflater implements PDFInflaterInterface {
 						context: { bytes: end + 1, limit },
 					})
 				}
-				output = this.#growInflateOutput(output, end, 1, limit)
+				output = growPDFInflateOutput(output, end, 1, limit)
 				output[end] = symbol
 				end += 1
 			} else {
@@ -366,7 +307,7 @@ export class PDFInflater implements PDFInflaterInterface {
 						{ code: 'LIMIT', context: { bytes: end + size, limit } },
 					)
 				}
-				output = this.#growInflateOutput(output, end, size, limit)
+				output = growPDFInflateOutput(output, end, size, limit)
 				for (let index = 0; index < size; index += 1) {
 					output[end + index] = output[end + index - distance] ?? 0
 				}
@@ -381,27 +322,27 @@ export class PDFInflater implements PDFInflaterInterface {
 
 	// Inflates an RFC 1951 raw deflate stream while enforcing byte and expansion-ratio limits mid-stream.
 	#inflateRaw(bytes: Uint8Array, limit: number): Uint8Array<ArrayBuffer> {
-		const fixedLiterals = this.#buildInflateTable(PDF_FIXED_LITERAL_LENGTHS)
-		const fixedDistances = this.#buildInflateTable(PDF_FIXED_DISTANCE_LENGTHS)
+		const fixedLiterals = buildPDFInflateTable(PDF_FIXED_LITERAL_LENGTHS)
+		const fixedDistances = buildPDFInflateTable(PDF_FIXED_DISTANCE_LENGTHS)
 		let position = 0
 		let output: Uint8Array<ArrayBuffer> = new Uint8Array(0)
-		for (let block = 0; block <= bytes.length * 8; block += 1) {
-			const final = this.#readInflateBits(bytes, position, 1)
-			const encoding = this.#readInflateBits(bytes, position + 1, 2)
+		for (let at = 0; at < bytes.length * 8; at = position) {
+			const final = this.#readInflateBits(bytes, at, 1)
+			const encoding = this.#readInflateBits(bytes, at + 1, 2)
 			if (encoding === 3) {
-				throw new PDFError(`Deflate stream holds reserved block type 3 at bit ${position}.`, {
+				throw new PDFError(`Deflate stream holds reserved block type 3 at bit ${at}.`, {
 					code: 'FORMAT',
-					context: { position },
+					context: { position: at },
 				})
 			}
 			if (encoding === 0) {
-				const [after, inflated] = this.#inflateStored(bytes, position + 3, output, limit)
+				const [after, inflated] = this.#inflateStored(bytes, at + 3, output, limit)
 				position = after
 				output = inflated
 			} else if (encoding === 1) {
 				const [after, inflated] = this.#inflateBlock(
 					bytes,
-					position + 3,
+					at + 3,
 					fixedLiterals,
 					fixedDistances,
 					output,
@@ -410,7 +351,7 @@ export class PDFInflater implements PDFInflaterInterface {
 				position = after
 				output = inflated
 			} else {
-				const [start, literals, distances] = this.#readInflateTables(bytes, position + 3)
+				const [start, literals, distances] = this.#readInflateTables(bytes, at + 3)
 				const [after, inflated] = this.#inflateBlock(
 					bytes,
 					start,
@@ -577,15 +518,6 @@ export class PDFInflater implements PDFInflaterInterface {
 		return new Uint8Array(out)
 	}
 
-	// Reads `bitCount` MSB-first bits from `bytes` starting at bit offset `bitPosition`.
-	#readBigEndianBits(bytes: Uint8Array, bitPosition: number, bitCount: number): number {
-		const byteIdx = Math.floor(bitPosition / 8)
-		const shift = bitPosition % 8
-		const raw =
-			((bytes[byteIdx] ?? 0) << 16) | ((bytes[byteIdx + 1] ?? 0) << 8) | (bytes[byteIdx + 2] ?? 0)
-		return (raw >>> (24 - shift - bitCount)) & ((1 << bitCount) - 1)
-	}
-
 	// Decodes a PDF/TIFF `LZWDecode` byte stream supporting `EarlyChange` `0` and `1` under limits.
 	#decodeLZW(bytes: Uint8Array, earlyChange: number): Uint8Array<ArrayBuffer> {
 		if (earlyChange !== 0 && earlyChange !== 1) {
@@ -614,10 +546,10 @@ export class PDFInflater implements PDFInflaterInterface {
 			Math.min(limit, Math.max(64, bytes.length * 2)),
 		)
 		let done = false
-		for (let step = 0; step <= totalBits; step += 1) {
-			if (bitPos + codeBits > totalBits) break
-			const code = this.#readBigEndianBits(bytes, bitPos, codeBits)
-			bitPos += codeBits
+		for (let at = 0; at < totalBits; at = bitPos) {
+			if (at + codeBits > totalBits) break
+			const code = readPDFBigEndianBits(bytes, at, codeBits)
+			bitPos = at + codeBits
 			if (code === 257) {
 				done = true
 				break
@@ -642,7 +574,7 @@ export class PDFInflater implements PDFInflaterInterface {
 					{ code: 'LIMIT', context: { bytes: outPos + entryLen, limit } },
 				)
 			}
-			out = this.#growInflateOutput(out, outPos, entryLen, limit)
+			out = growPDFInflateOutput(out, outPos, entryLen, limit)
 			const walkStart = isSpecial ? prevCode : code
 			const walkLen = isSpecial ? entryLen - 1 : entryLen
 			let cur = walkStart

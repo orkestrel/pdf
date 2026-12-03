@@ -24,12 +24,13 @@ import type {
 	PDFScannedImage,
 	PDFStream,
 } from '../types.js'
-import { decodeLatin1 } from '@orkestrel/codec'
 import { isFiniteNumber } from '@orkestrel/contract'
 import {
 	PDF_GLYPH_NAME_UNICODE,
 	PDF_HELVETICA_WIDTHS,
 	PDF_MACROMAN_UNICODE,
+	PDF_SCAN_INITIAL,
+	PDF_SCAN_SAFE_OPERATORS,
 	PDF_STANDARD_ENCODING_NAMES,
 	PDF_STANDARD_GLYPH_STROKES,
 	PDF_WINANSI_UNICODE,
@@ -37,20 +38,18 @@ import {
 import { PDFError, isPDFError } from '../errors.js'
 import { PDFFontProgram } from '../fonts/PDFFontProgram.js'
 import {
+	advancePDFScan,
 	checkPDFSignal,
+	computePDFPageTransform,
 	encodePDFPNG,
-	readPDFName,
+	invertPDFMatrix,
+	multiplyPDFMatrix,
 	renderPDFReceivedValue,
-	skipPDFTrivia,
+	resolvePDFDashStart,
+	transformPDFPoint,
 } from '../helpers.js'
 import { PDFJPEGDecoder } from '../images/PDFJPEGDecoder.js'
-import {
-	parsePDFBox,
-	parsePDFHexString,
-	parsePDFLiteralString,
-	parsePDFToken,
-	parsePDFValue,
-} from '../parsers.js'
+import { parsePDFBox, parsePDFContentTokens, parsePDFToUnicodeCMap } from '../parsers.js'
 import { isPDFDict, isPDFName, isPDFPositiveInteger, isPDFRef, isPDFStream } from '../validators.js'
 
 /**
@@ -123,7 +122,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		this.#height = height
 		this.#rows = rows
 		this.#gs = {
-			ctm: this.#computePageTransform(page.cropBox, page.rotate, width, height),
+			ctm: computePDFPageTransform(page.cropBox, page.rotate, width, height),
 			clips: [],
 			fill: { color: [0, 0, 0], alpha: 1, space: { category: 'rgb' } },
 			stroke: {
@@ -266,88 +265,22 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const resources = await page.resources(signal)
 		const content = await page.contents(signal)
 		if (content.length === 0) return undefined
-		const tokens = this.#parseContentTokens(content)
-		const textOrVectorOps = new Set([
-			'Tj',
-			'TJ',
-			"'",
-			'"',
-			'f',
-			'F',
-			'f*',
-			'S',
-			's',
-			'B',
-			'B*',
-			'b',
-			'b*',
-		])
-		let imageCount = 0
-		let imageName: string | undefined = undefined
-		let inlineStream: PDFStream | undefined = undefined
-		let activeCtm: PDFMatrix = [1, 0, 0, 1, 0, 0]
-		let imageCtm: PDFMatrix = [1, 0, 0, 1, 0, 0]
-		const ctmStack: PDFMatrix[] = []
-		const numStack: number[] = []
-		let lastName: string | undefined = undefined
-
-		for (let i = 0; i < tokens.length; i += 1) {
-			const tok = tokens[i]
-			if (tok === undefined) continue
-			if (tok.category === 'number') {
-				numStack.push(tok.value)
-				continue
-			}
-			if (tok.category === 'name') {
-				lastName = tok.value
-				continue
-			}
-			if (tok.category === 'image') {
-				imageCount += 1
-				inlineStream = { category: 'stream', dictionary: tok.dictionary, raw: tok.raw }
-				imageCtm = activeCtm
-				numStack.length = 0
-				lastName = undefined
-				continue
-			}
-			if (tok.category !== 'operator') {
-				numStack.length = 0
-				lastName = undefined
-				continue
-			}
-			const op = tok.value
-			if (textOrVectorOps.has(op)) return undefined
-			if (op === 'q') {
-				ctmStack.push(activeCtm)
-			} else if (op === 'Q') {
-				activeCtm = ctmStack.pop() ?? activeCtm
-			} else if (op === 'cm' && numStack.length >= 6) {
-				const tail = numStack.slice(numStack.length - 6)
-				activeCtm = this.#multiplyMatrix(activeCtm, [
-					tail[0] ?? 1,
-					tail[1] ?? 0,
-					tail[2] ?? 0,
-					tail[3] ?? 1,
-					tail[4] ?? 0,
-					tail[5] ?? 0,
-				])
-			} else if (op === 'Do' && lastName !== undefined) {
-				imageCount += 1
-				imageName = lastName
-				imageCtm = activeCtm
-			}
-			numStack.length = 0
-			lastName = undefined
-		}
-		if (imageCount !== 1) return undefined
+		const tokens = parsePDFContentTokens(content)
+		const paints = tokens.some(
+			(token) => token.category === 'operator' && PDF_SCAN_SAFE_OPERATORS.includes(token.value),
+		)
+		if (paints) return undefined
+		const scanned = tokens.reduce(advancePDFScan, PDF_SCAN_INITIAL)
+		if (scanned.count !== 1) return undefined
+		const imageCtm = scanned.drawn
 
 		const xobjEntry =
-			inlineStream !== undefined
-				? inlineStream
-				: await this.#resolvePageImageXObject(page, resources, imageName, signal)
+			scanned.inline !== undefined
+				? scanned.inline
+				: await this.#resolvePageImageXObject(page, resources, scanned.name, signal)
 		if (xobjEntry === undefined) return undefined
 		const subtype = xobjEntry.dictionary.get('Subtype')
-		if (inlineStream === undefined && (!isPDFName(subtype) || subtype.value !== 'Image')) {
+		if (scanned.inline === undefined && (!isPDFName(subtype) || subtype.value !== 'Image')) {
 			return undefined
 		}
 		const imgW = xobjEntry.dictionary.get('Width')
@@ -519,7 +452,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const baseFont = isPDFName(baseFontObj) ? baseFontObj.value : 'Helvetica'
 		const toUnicodeObj = await this.#resolveObject(fontDict.get('ToUnicode'), signal)
 		const toUnicode = isPDFStream(toUnicodeObj)
-			? this.#parseToUnicodeCMap(this.#document.decode(toUnicodeObj))
+			? parsePDFToUnicodeCMap(this.#document.decode(toUnicodeObj))
 			: undefined
 
 		if (isPDFName(subtype) && subtype.value === 'Type0') {
@@ -544,11 +477,11 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			const wObj = await this.#resolveObject(firstDesc.get('W'), signal)
 			if (Array.isArray(wObj)) {
 				let wIdx = 0
-				for (let step = 0; step < wObj.length && wIdx < wObj.length; step += 1) {
-					const c0 = wObj[wIdx]
-					const next = wObj[wIdx + 1]
+				for (let at = wIdx; at < wObj.length; at = wIdx) {
+					const c0 = wObj[at]
+					const next = wObj[at + 1]
 					if (!isFiniteNumber(c0)) {
-						wIdx += 1
+						wIdx = at + 1
 						continue
 					}
 					if (Array.isArray(next)) {
@@ -556,18 +489,18 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 							const wVal = next[k]
 							if (isFiniteNumber(wVal)) widths.set(c0 + k, wVal)
 						}
-						wIdx += 2
-					} else if (isFiniteNumber(next) && isFiniteNumber(wObj[wIdx + 2])) {
+						wIdx = at + 2
+					} else if (isFiniteNumber(next) && isFiniteNumber(wObj[at + 2])) {
 						const c1 = next
-						const wVal = wObj[wIdx + 2]
+						const wVal = wObj[at + 2]
 						if (isFiniteNumber(wVal)) {
 							for (let c = c0; c <= Math.min(c0 + 65_535, c1); c += 1) {
 								widths.set(c, wVal)
 							}
 						}
-						wIdx += 3
+						wIdx = at + 3
 					} else {
-						wIdx += 1
+						wIdx = at + 1
 					}
 				}
 			}
@@ -786,7 +719,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	): Promise<void> {
 		if (depth > 8) return
 		const bundle = await this.#resolveResourcesBundle(resources, signal)
-		const tokens = this.#parseContentTokens(bytes)
+		const tokens = parsePDFContentTokens(bytes)
 		const operands: PDFContentToken[] = []
 
 		for (let i = 0; i < tokens.length; i += 1) {
@@ -818,7 +751,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				if (m !== undefined) {
 					this.#gs = {
 						...this.#gs,
-						ctm: this.#multiplyMatrix(this.#gs.ctm, [
+						ctm: multiplyPDFMatrix(this.#gs.ctm, [
 							m[0] ?? 1,
 							m[1] ?? 0,
 							m[2] ?? 0,
@@ -898,7 +831,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					this.#curY = nums[1] ?? 0
 					this.#startX = this.#curX
 					this.#startY = this.#curY
-					this.#curContour = [this.#transformPoint(this.#gs.ctm, this.#curX, this.#curY)]
+					this.#curContour = [transformPDFPoint(this.#gs.ctm, this.#curX, this.#curY)]
 					this.#curClosed = false
 				}
 			} else if (op === 'l' && operands.length >= 2) {
@@ -906,7 +839,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				if (nums !== undefined) {
 					this.#curX = nums[0] ?? 0
 					this.#curY = nums[1] ?? 0
-					this.#curContour.push(this.#transformPoint(this.#gs.ctm, this.#curX, this.#curY))
+					this.#curContour.push(transformPDFPoint(this.#gs.ctm, this.#curX, this.#curY))
 				}
 			} else if (
 				(op === 'c' || op === 'v' || op === 'y') &&
@@ -933,10 +866,10 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					const w = nums[2] ?? 0
 					const h = nums[3] ?? 0
 					this.#pathContours.push([
-						this.#transformPoint(this.#gs.ctm, x, y),
-						this.#transformPoint(this.#gs.ctm, x + w, y),
-						this.#transformPoint(this.#gs.ctm, x + w, y + h),
-						this.#transformPoint(this.#gs.ctm, x, y + h),
+						transformPDFPoint(this.#gs.ctm, x, y),
+						transformPDFPoint(this.#gs.ctm, x + w, y),
+						transformPDFPoint(this.#gs.ctm, x + w, y + h),
+						transformPDFPoint(this.#gs.ctm, x, y + h),
 					])
 					this.#curX = x
 					this.#curY = y
@@ -987,11 +920,11 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					const tx = nums[0] ?? 0
 					const ty = nums[1] ?? 0
 					if (op === 'TD') this.#setText({ leading: -ty })
-					this.#tlm = this.#multiplyMatrix(this.#tlm, [1, 0, 0, 1, tx, ty])
+					this.#tlm = multiplyPDFMatrix(this.#tlm, [1, 0, 0, 1, tx, ty])
 					this.#tm = [...this.#tlm]
 				}
 			} else if (op === 'T*') {
-				this.#tlm = this.#multiplyMatrix(this.#tlm, [1, 0, 0, 1, 0, -this.#gs.text.leading])
+				this.#tlm = multiplyPDFMatrix(this.#tlm, [1, 0, 0, 1, 0, -this.#gs.text.leading])
 				this.#tm = [...this.#tlm]
 			} else if (op === 'Tc' && operands.length >= 1) {
 				const val = this.#lastNumber(operands)
@@ -1024,12 +957,12 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 							this.#drawTextBytes(item.value, bundle.fonts)
 						} else if (item.category === 'number') {
 							const delta = (-item.value / 1000) * this.#gs.text.size * (this.#gs.text.scale / 100)
-							this.#tm = this.#multiplyMatrix(this.#tm, [1, 0, 0, 1, delta, 0])
+							this.#tm = multiplyPDFMatrix(this.#tm, [1, 0, 0, 1, delta, 0])
 						}
 					}
 				}
 			} else if (op === "'" && operands.length >= 1) {
-				this.#tlm = this.#multiplyMatrix(this.#tlm, [1, 0, 0, 1, 0, -this.#gs.text.leading])
+				this.#tlm = multiplyPDFMatrix(this.#tlm, [1, 0, 0, 1, 0, -this.#gs.text.leading])
 				this.#tm = [...this.#tlm]
 				const strTok = operands[operands.length - 1]
 				if (strTok?.category === 'bytes') {
@@ -1045,7 +978,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					strTok?.category === 'bytes'
 				) {
 					this.#setText({ word: aw.value, character: ac.value })
-					this.#tlm = this.#multiplyMatrix(this.#tlm, [1, 0, 0, 1, 0, -this.#gs.text.leading])
+					this.#tlm = multiplyPDFMatrix(this.#tlm, [1, 0, 0, 1, 0, -this.#gs.text.leading])
 					this.#tm = [...this.#tlm]
 					this.#drawTextBytes(strTok.value, bundle.fonts)
 				}
@@ -1065,7 +998,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 								const m = formMatObj.map((v) => (isFiniteNumber(v) ? v : 0))
 								this.#gs = {
 									...this.#gs,
-									ctm: this.#multiplyMatrix(this.#gs.ctm, [
+									ctm: multiplyPDFMatrix(this.#gs.ctm, [
 										m[0] ?? 1,
 										m[1] ?? 0,
 										m[2] ?? 0,
@@ -1078,10 +1011,10 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 							const bbox = parsePDFBox(xobj.dictionary.get('BBox') ?? null)
 							if (bbox !== undefined) {
 								const rectContour: PDFContour = [
-									this.#transformPoint(this.#gs.ctm, bbox[0], bbox[1]),
-									this.#transformPoint(this.#gs.ctm, bbox[2], bbox[1]),
-									this.#transformPoint(this.#gs.ctm, bbox[2], bbox[3]),
-									this.#transformPoint(this.#gs.ctm, bbox[0], bbox[3]),
+									transformPDFPoint(this.#gs.ctm, bbox[0], bbox[1]),
+									transformPDFPoint(this.#gs.ctm, bbox[2], bbox[1]),
+									transformPDFPoint(this.#gs.ctm, bbox[2], bbox[3]),
+									transformPDFPoint(this.#gs.ctm, bbox[0], bbox[3]),
 								]
 								const clip = this.#buildClipRegion([rectContour], 'nonzero')
 								if (clip !== undefined) {
@@ -1166,10 +1099,10 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const y2 = op === 'c' ? (nums[3] ?? 0) : op === 'v' ? (nums[1] ?? 0) : (nums[3] ?? 0)
 		const x3 = op === 'c' ? (nums[4] ?? 0) : (nums[2] ?? 0)
 		const y3 = op === 'c' ? (nums[5] ?? 0) : (nums[3] ?? 0)
-		const p0 = this.#transformPoint(this.#gs.ctm, this.#curX, this.#curY)
-		const p1 = this.#transformPoint(this.#gs.ctm, x1, y1)
-		const p2 = this.#transformPoint(this.#gs.ctm, x2, y2)
-		const p3 = this.#transformPoint(this.#gs.ctm, x3, y3)
+		const p0 = transformPDFPoint(this.#gs.ctm, this.#curX, this.#curY)
+		const p1 = transformPDFPoint(this.#gs.ctm, x1, y1)
+		const p2 = transformPDFPoint(this.#gs.ctm, x2, y2)
+		const p3 = transformPDFPoint(this.#gs.ctm, x3, y3)
 		this.#flattenCubic(
 			p0[0],
 			p0[1],
@@ -1245,9 +1178,9 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const stepBytes = font.composite ? 2 : 1
 		for (let i = 0; i + stepBytes - 1 < bytes.length; i += stepBytes) {
 			const code = font.composite ? ((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0) : (bytes[i] ?? 0)
-			const textMat = this.#multiplyMatrix(
+			const textMat = multiplyPDFMatrix(
 				this.#gs.ctm,
-				this.#multiplyMatrix(this.#tm, [text.size * hScale, 0, 0, text.size, 0, text.rise]),
+				multiplyPDFMatrix(this.#tm, [text.size * hScale, 0, 0, text.size, 0, text.rise]),
 			)
 			const advanceEm =
 				(font.widths.get(code) ?? font.standardWidths?.get(code) ?? font.defaultWidth) / 1000
@@ -1284,7 +1217,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			}
 			const spaceExtra = !font.composite && code === 32 ? text.word : 0
 			const tx = (advanceEm * text.size + text.character + spaceExtra) * hScale
-			this.#tm = this.#multiplyMatrix(this.#tm, [1, 0, 0, 1, tx, 0])
+			this.#tm = multiplyPDFMatrix(this.#tm, [1, 0, 0, 1, tx, 0])
 		}
 	}
 
@@ -1368,10 +1301,10 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	// Records one image command mapping the unit square through the current transformation matrix.
 	#emitImage(image: PDFDecodedImage): void {
 		const corners = [
-			this.#transformPoint(this.#gs.ctm, 0, 0),
-			this.#transformPoint(this.#gs.ctm, 1, 0),
-			this.#transformPoint(this.#gs.ctm, 1, 1),
-			this.#transformPoint(this.#gs.ctm, 0, 1),
+			transformPDFPoint(this.#gs.ctm, 0, 0),
+			transformPDFPoint(this.#gs.ctm, 1, 0),
+			transformPDFPoint(this.#gs.ctm, 1, 1),
+			transformPDFPoint(this.#gs.ctm, 0, 1),
 		]
 		const xs = corners.map((c) => c[0])
 		const ys = corners.map((c) => c[1])
@@ -1488,24 +1421,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		return out
 	}
 
-	// Computes the starting dash pattern index and remaining segment length for `dashPhase`.
-	#resolveDashStart(
-		pattern: readonly number[],
-		dashPhase: number,
-	): { readonly index: number; readonly remaining: number } {
-		const cycle = pattern.reduce((sum, v) => sum + Math.max(0, v), 0)
-		const startOffset = ((dashPhase % cycle) + cycle) % cycle
-		let patIdx = 0
-		let rem = startOffset
-		for (let step = 0; step < pattern.length; step += 1) {
-			const len = Math.max(0, pattern[patIdx] ?? 0)
-			if (rem < len) return { index: patIdx, remaining: len - rem }
-			rem -= len
-			patIdx = (patIdx + 1) % pattern.length
-		}
-		return { index: 0, remaining: Math.max(1e-4, pattern[0] ?? 1) }
-	}
-
 	// Splits polylines according to a PDF dash pattern `[on, off, ...]` and `dashPhase`.
 	#dashContours(
 		contours: readonly PDFContour[],
@@ -1519,7 +1434,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const result: Array<{ readonly poly: PDFContour; readonly closed: boolean }> = []
 		for (const poly of contours) {
 			if (poly.length < 2) continue
-			const startDash = this.#resolveDashStart(pattern, dashPhase)
+			const startDash = resolvePDFDashStart(pattern, dashPhase)
 			const initialCurrent: PDFPoint[] =
 				startDash.index % 2 === 0 && poly[0] !== undefined ? [poly[0]] : []
 			const dashState = {
@@ -1536,14 +1451,16 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				const segLen = Math.hypot(b[0] - a[0], b[1] - a[1])
 				if (segLen < 1e-5) continue
 				let pos = 0
-				for (let guard = 0; guard < 10_000 && pos < segLen - 1e-5; guard += 1) {
-					const stepLen = Math.min(dashState.rem, segLen - pos)
-					const nextPos = pos + stepLen
+				let steps = 0
+				for (let at = pos; at < segLen - 1e-5 && steps < 10_000; at = pos) {
+					const stepLen = Math.min(dashState.rem, segLen - at)
+					const nextPos = at + stepLen
 					const t = nextPos / segLen
 					const pt: PDFPoint = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+					steps += 1
 					if (dashState.drawing) {
 						if (dashState.current.length === 0) {
-							const t0 = pos / segLen
+							const t0 = at / segLen
 							dashState.current.push([a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0])
 						}
 						dashState.current.push(pt)
@@ -1586,7 +1503,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		if (strokes === undefined) return []
 		const widthFactor = Math.max(0.35, Math.min(1.1, advanceEm))
 		const transformed = strokes.map((poly) =>
-			poly.map(([gx, gy]) => this.#transformPoint(matrix, gx * widthFactor, gy)),
+			poly.map(([gx, gy]) => transformPDFPoint(matrix, gx * widthFactor, gy)),
 		)
 		const strokePx = Math.max(0.75, Math.hypot(matrix[0], matrix[1]) * 0.085)
 		return this.#strokeContours(transformed, strokePx, 1, 1, 4, [], 0, false)
@@ -1670,25 +1587,25 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			if (seg === undefined) continue
 			if (seg.command === 'M') {
 				if (current.length >= 3) contours.push(current)
-				const pt = this.#transformPoint(matrix, seg.x, seg.y)
+				const pt = transformPDFPoint(matrix, seg.x, seg.y)
 				curX = pt[0]
 				curY = pt[1]
 				current = [pt]
 			} else if (seg.command === 'L') {
-				const pt = this.#transformPoint(matrix, seg.x, seg.y)
+				const pt = transformPDFPoint(matrix, seg.x, seg.y)
 				curX = pt[0]
 				curY = pt[1]
 				current.push(pt)
 			} else if (seg.command === 'Q') {
-				const c1 = this.#transformPoint(matrix, seg.x1, seg.y1)
-				const end = this.#transformPoint(matrix, seg.x, seg.y)
+				const c1 = transformPDFPoint(matrix, seg.x1, seg.y1)
+				const end = transformPDFPoint(matrix, seg.x, seg.y)
 				this.#flattenQuadratic(curX, curY, c1[0], c1[1], end[0], end[1], tolerance, 0, current)
 				curX = end[0]
 				curY = end[1]
 			} else if (seg.command === 'C') {
-				const c1 = this.#transformPoint(matrix, seg.x1, seg.y1)
-				const c2 = this.#transformPoint(matrix, seg.x2, seg.y2)
-				const end = this.#transformPoint(matrix, seg.x, seg.y)
+				const c1 = transformPDFPoint(matrix, seg.x1, seg.y1)
+				const c2 = transformPDFPoint(matrix, seg.x2, seg.y2)
+				const end = transformPDFPoint(matrix, seg.x, seg.y)
 				this.#flattenCubic(
 					curX,
 					curY,
@@ -1923,13 +1840,13 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		rows: number,
 		strip: Uint8Array,
 	): void {
-		const inv = this.#invertMatrix(matrix)
+		const inv = invertPDFMatrix(matrix)
 		if (inv === undefined || image.width <= 0 || image.height <= 0 || alpha <= 0) return
 		const corners = [
-			this.#transformPoint(matrix, 0, 0),
-			this.#transformPoint(matrix, 1, 0),
-			this.#transformPoint(matrix, 1, 1),
-			this.#transformPoint(matrix, 0, 1),
+			transformPDFPoint(matrix, 0, 0),
+			transformPDFPoint(matrix, 1, 0),
+			transformPDFPoint(matrix, 1, 1),
+			transformPDFPoint(matrix, 0, 1),
 		]
 		const minX = Math.min(...corners.map((c) => c[0]))
 		const maxX = Math.max(...corners.map((c) => c[0]))
@@ -1954,7 +1871,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			const py = y0 + row + 0.5
 			const rowOffset = row * width * 3
 			for (let px = startX; px <= endX; px += 1) {
-				const [u, v] = this.#transformPoint(inv, px + 0.5, py)
+				const [u, v] = transformPDFPoint(inv, px + 0.5, py)
 				if (u < 0 || u >= 1 || v < 0 || v >= 1) continue
 				const ix = Math.min(image.width - 1, Math.floor(u * image.width))
 				const iy = Math.min(image.height - 1, Math.floor((1 - v) * image.height))
@@ -1978,70 +1895,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				}
 			}
 		}
-	}
-
-	// Multiplies two 6-element PDF 2D affine matrices `left * right`.
-	#multiplyMatrix(left: PDFMatrix, right: PDFMatrix): PDFMatrix {
-		return [
-			left[0] * right[0] + left[2] * right[1],
-			left[1] * right[0] + left[3] * right[1],
-			left[0] * right[2] + left[2] * right[3],
-			left[1] * right[2] + left[3] * right[3],
-			left[0] * right[4] + left[2] * right[5] + left[4],
-			left[1] * right[4] + left[3] * right[5] + left[5],
-		]
-	}
-
-	// Transforms a 2D point `(x, y)` by a 6-element PDF affine matrix.
-	#transformPoint(matrix: PDFMatrix, x: number, y: number): PDFPoint {
-		return [matrix[0] * x + matrix[2] * y + matrix[4], matrix[1] * x + matrix[3] * y + matrix[5]]
-	}
-
-	// Inverts a 6-element 2D affine matrix, returning `undefined` when singular.
-	#invertMatrix(matrix: PDFMatrix): PDFMatrix | undefined {
-		const [a, b, c, d, e, f] = matrix
-		const det = a * d - b * c
-		if (Math.abs(det) < 1e-12) return undefined
-		const invDet = 1 / det
-		return [
-			d * invDet,
-			-b * invDet,
-			-c * invDet,
-			a * invDet,
-			(c * f - d * e) * invDet,
-			(b * e - a * f) * invDet,
-		]
-	}
-
-	// Computes the initial page-to-pixel transformation matrix for `cropBox`, `rotate`, and target buffer size.
-	#computePageTransform(
-		cropBox: PDFBox,
-		rotate: number,
-		targetWidth: number,
-		targetHeight: number,
-		isotropic = false,
-	): PDFMatrix {
-		const [cx0, cy0, cx1, cy1] = cropBox
-		const rawW = cx1 - cx0
-		const rawH = cy1 - cy0
-		const pageW = rotate === 90 || rotate === 270 ? rawH : rawW
-		const pageH = rotate === 90 || rotate === 270 ? rawW : rawH
-		const sxRaw = targetWidth / pageW
-		const syRaw = targetHeight / pageH
-		const sx = isotropic ? Math.min(sxRaw, syRaw) : sxRaw
-		const sy = isotropic ? Math.min(sxRaw, syRaw) : syRaw
-		const tx = isotropic ? (targetWidth - pageW * sx) * 0.5 : 0
-		const ty = isotropic ? (targetHeight - pageH * sy) * 0.5 : 0
-		const scaleMat: PDFMatrix = [sx, 0, 0, sy, tx, ty]
-		const rotMat: PDFMatrix =
-			rotate === 90
-				? [0, 1, 1, 0, -cy0, -cx0]
-				: rotate === 180
-					? [-1, 0, 0, 1, cx1, -cy0]
-					: rotate === 270
-						? [0, -1, -1, 0, cy1, cx1]
-						: [1, 0, 0, -1, -cx0, cy1]
-		return this.#multiplyMatrix(scaleMat, rotMat)
 	}
 
 	// Maps a raw PDF color tuple in `[0..1]` under `space` to 8-bit `[r, g, b]`.
@@ -2262,266 +2115,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const rawRef = xobjDict.get(imageName)
 		const resolved = isPDFRef(rawRef) ? await page.document.resolve(rawRef, signal) : rawRef
 		return isPDFStream(resolved) ? resolved : undefined
-	}
-
-	// Parses a hex-encoded UTF-16BE string from a `/ToUnicode` CMap into a JavaScript string.
-	#parseToUnicodeHex(hex: string): string {
-		const units: number[] = []
-		for (let index = 0; index + 3 < hex.length; index += 4) {
-			units.push(Number.parseInt(hex.slice(index, index + 4), 16))
-		}
-		if (units.length === 0 && hex.length > 0) {
-			return String.fromCharCode(Number.parseInt(hex, 16))
-		}
-		return String.fromCharCode(...units)
-	}
-
-	// Parses a PDF `/ToUnicode` CMap stream into a map from character/CID codes to Unicode strings.
-	#parseToUnicodeCMap(bytes: Uint8Array): ReadonlyMap<number, string> {
-		const text = decodeLatin1(bytes)
-		const map = new Map<number, string>()
-		for (const block of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/gu)) {
-			const body = block[1] ?? ''
-			for (const pair of body.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/gu)) {
-				const code = Number.parseInt(pair[1] ?? '0', 16)
-				map.set(code, this.#parseToUnicodeHex(pair[2] ?? ''))
-			}
-		}
-		for (const block of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/gu)) {
-			const body = block[1] ?? ''
-			for (const line of body.split(/\r\n|\r|\n/u)) {
-				const direct = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/u.exec(line)
-				if (direct !== null) {
-					const start = Number.parseInt(direct[1] ?? '0', 16)
-					const end = Number.parseInt(direct[2] ?? '0', 16)
-					const dstHex = direct[3] ?? '0000'
-					const base = Number.parseInt(dstHex, 16)
-					const span = Math.min(4096, end - start)
-					for (let offset = 0; offset <= span; offset += 1) {
-						map.set(start + offset, String.fromCodePoint(base + offset))
-					}
-					continue
-				}
-				const arr = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([\s\S]*?)\]/u.exec(line)
-				if (arr !== null) {
-					const start = Number.parseInt(arr[1] ?? '0', 16)
-					const end = Number.parseInt(arr[2] ?? '0', 16)
-					const entries = [...(arr[3] ?? '').matchAll(/<([0-9A-Fa-f]+)>/gu)]
-					const count = Math.min(entries.length, end - start + 1)
-					for (let offset = 0; offset < count; offset += 1) {
-						const hex = entries[offset]?.[1]
-						if (hex !== undefined) map.set(start + offset, this.#parseToUnicodeHex(hex))
-					}
-				}
-			}
-		}
-		return map
-	}
-
-	// Parses a PDF content stream array literal `[...]` starting at `[` into content tokens.
-	#parseContentArray(
-		bytes: Uint8Array,
-		offset: number,
-	): readonly [token: PDFContentToken, nextOffset: number] | undefined {
-		const items: PDFContentToken[] = []
-		let cursor = offset + 1
-		let closed = false
-		for (let step = 0; step <= bytes.length; step += 1) {
-			const next = skipPDFTrivia(bytes, cursor)
-			if (next >= bytes.length) break
-			const ch = bytes[next] ?? 0
-			if (ch === 93) {
-				cursor = next + 1
-				closed = true
-				break
-			}
-			if (ch === 40) {
-				const str = parsePDFLiteralString(bytes, next)
-				if (str === undefined) break
-				items.push({ category: 'bytes', value: str[0] })
-				cursor = str[1]
-			} else if (ch === 60 && bytes[next + 1] !== 60) {
-				const hex = parsePDFHexString(bytes, next)
-				if (hex === undefined) break
-				items.push({ category: 'bytes', value: hex[0] })
-				cursor = hex[1]
-			} else if (ch === 47) {
-				const name = readPDFName(bytes, next)
-				if (isPDFName(name[0])) items.push({ category: 'name', value: name[0].value })
-				cursor = name[1]
-			} else if (ch === 91) {
-				const nested = this.#parseContentArray(bytes, next)
-				if (nested === undefined) break
-				items.push(nested[0])
-				cursor = nested[1]
-			} else {
-				const tok = parsePDFToken(bytes, next)
-				if (tok === undefined) break
-				if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/u.test(tok[0])) {
-					items.push({ category: 'number', value: Number(tok[0]) })
-				} else {
-					items.push({ category: 'operator', value: tok[0] })
-				}
-				cursor = tok[1]
-			}
-		}
-		return closed ? [{ category: 'array', value: items }, cursor] : undefined
-	}
-
-	// Parses an inline image `BI ... ID <raw> EI` block starting immediately after `BI`.
-	#parseInlineImage(
-		bytes: Uint8Array,
-		offset: number,
-	): readonly [token: PDFContentToken, nextOffset: number] | undefined {
-		const rawDict = new Map<string, PDFObject>()
-		let cursor = offset
-		let sawId = false
-		for (let step = 0; step < 64; step += 1) {
-			const next = skipPDFTrivia(bytes, cursor)
-			if (next >= bytes.length) break
-			if (
-				bytes[next] === 73 &&
-				bytes[next + 1] === 68 &&
-				(next + 2 >= bytes.length ||
-					bytes[next + 2] === 0 ||
-					bytes[next + 2] === 9 ||
-					bytes[next + 2] === 10 ||
-					bytes[next + 2] === 12 ||
-					bytes[next + 2] === 13 ||
-					bytes[next + 2] === 32)
-			) {
-				cursor = next + 2
-				sawId = true
-				break
-			}
-			const parsedKey = parsePDFValue(bytes, next, 8, 0)
-			if (parsedKey === undefined || !isPDFName(parsedKey[0])) break
-			const parsedVal = parsePDFValue(bytes, parsedKey[1], 8, 0)
-			if (parsedVal === undefined) break
-			rawDict.set(parsedKey[0].value, parsedVal[0])
-			cursor = parsedVal[1]
-		}
-		if (!sawId) return undefined
-		const dataStart = cursor < bytes.length ? cursor + 1 : cursor
-		const keyMap: Readonly<Record<string, string>> = {
-			BPC: 'BitsPerComponent',
-			CS: 'ColorSpace',
-			D: 'Decode',
-			DP: 'DecodeParms',
-			F: 'Filter',
-			H: 'Height',
-			IM: 'ImageMask',
-			I: 'Interpolate',
-			W: 'Width',
-		}
-		const valMap: Readonly<Record<string, string>> = {
-			G: 'DeviceGray',
-			RGB: 'DeviceRGB',
-			CMYK: 'DeviceCMYK',
-			I: 'Indexed',
-			AHx: 'ASCIIHexDecode',
-			A85: 'ASCII85Decode',
-			LZW: 'LZWDecode',
-			Fl: 'FlateDecode',
-			DCT: 'DCTDecode',
-		}
-		const normalized = new Map<string, PDFObject>()
-		for (const [key, value] of rawDict) {
-			const mappedKey = keyMap[key] ?? key
-			const mappedVal = isPDFName(value)
-				? { category: 'name' as const, value: valMap[value.value] ?? value.value }
-				: Array.isArray(value)
-					? value.map((entry) =>
-							isPDFName(entry)
-								? { category: 'name' as const, value: valMap[entry.value] ?? entry.value }
-								: entry,
-						)
-					: value
-			normalized.set(mappedKey, mappedVal)
-		}
-		let end = bytes.length
-		let afterEnd = bytes.length
-		for (let pos = dataStart; pos + 2 <= bytes.length; pos += 1) {
-			const prev = pos > dataStart ? (bytes[pos - 1] ?? 0) : 32
-			const prevIsWs =
-				prev === 0 || prev === 9 || prev === 10 || prev === 12 || prev === 13 || prev === 32
-			if (prevIsWs && bytes[pos] === 69 && bytes[pos + 1] === 73) {
-				const next = pos + 2 < bytes.length ? (bytes[pos + 2] ?? 32) : 32
-				const nextIsDelimOrWs =
-					next === 0 ||
-					next === 9 ||
-					next === 10 ||
-					next === 12 ||
-					next === 13 ||
-					next === 32 ||
-					next === 47 ||
-					next === 60 ||
-					next === 91 ||
-					next === 40
-				if (nextIsDelimOrWs) {
-					end = pos > dataStart ? pos - 1 : pos
-					afterEnd = pos + 2
-					break
-				}
-			}
-		}
-		const raw = new Uint8Array(bytes.subarray(dataStart, end))
-		return [{ category: 'image', dictionary: normalized, raw }, afterEnd]
-	}
-
-	// Parses a PDF content stream buffer into a sequence of {@link PDFContentToken} items.
-	#parseContentTokens(bytes: Uint8Array): readonly PDFContentToken[] {
-		const tokens: PDFContentToken[] = []
-		let cursor = 0
-		for (let step = 0; step <= bytes.length; step += 1) {
-			const start = skipPDFTrivia(bytes, cursor)
-			if (start >= bytes.length) break
-			const b = bytes[start] ?? 0
-			if (b === 40) {
-				const str = parsePDFLiteralString(bytes, start)
-				if (str === undefined) break
-				tokens.push({ category: 'bytes', value: str[0] })
-				cursor = str[1]
-			} else if (b === 60 && bytes[start + 1] === 60) {
-				const dict = parsePDFValue(bytes, start, 16, 0)
-				if (dict === undefined) break
-				if (isPDFDict(dict[0])) tokens.push({ category: 'dictionary', value: dict[0] })
-				cursor = dict[1]
-			} else if (b === 60) {
-				const hex = parsePDFHexString(bytes, start)
-				if (hex === undefined) break
-				tokens.push({ category: 'bytes', value: hex[0] })
-				cursor = hex[1]
-			} else if (b === 91) {
-				const arr = this.#parseContentArray(bytes, start)
-				if (arr === undefined) break
-				tokens.push(arr[0])
-				cursor = arr[1]
-			} else if (b === 47) {
-				const name = readPDFName(bytes, start)
-				if (isPDFName(name[0])) tokens.push({ category: 'name', value: name[0].value })
-				cursor = name[1]
-			} else {
-				const tok = parsePDFToken(bytes, start)
-				if (tok === undefined) break
-				const word = tok[0]
-				if (word === 'BI') {
-					const inline = this.#parseInlineImage(bytes, tok[1])
-					if (inline !== undefined) {
-						tokens.push(inline[0])
-						cursor = inline[1]
-						continue
-					}
-				}
-				if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/u.test(word)) {
-					tokens.push({ category: 'number', value: Number(word) })
-				} else {
-					tokens.push({ category: 'operator', value: word })
-				}
-				cursor = tok[1]
-			}
-		}
-		return tokens
 	}
 
 	// Parses a resolved PDF `/ColorSpace` entry into a {@link PDFColorSpace}.

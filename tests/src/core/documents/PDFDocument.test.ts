@@ -34,7 +34,14 @@ describe('PDFDocument', () => {
 		const doc = new PDFDocument(createPDFMemorySource(buildSimpleBlankPDF()))
 		expect(captureThrown(() => doc.count)).toMatchObject({ code: 'STATE' })
 		await expect(doc.page(0)).rejects.toMatchObject({ code: 'STATE' })
+		const stream = {
+			category: 'stream',
+			dictionary: new Map<string, never>(),
+			raw: Uint8Array.of(65),
+		} as const
+		expect(captureThrown(() => doc.decode(stream))).toMatchObject({ code: 'STATE' })
 		await Promise.all([doc.open(), doc.open()])
+		expect(doc.decode(stream)).toStrictEqual(Uint8Array.of(65))
 		const calls = doc.reads.calls
 		await doc.open()
 		expect(doc.reads.calls).toBe(calls)

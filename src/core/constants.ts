@@ -1,4 +1,4 @@
-import type { PDFGridPreset, PDFLimits } from './types.js'
+import type { PDFGridPreset, PDFLimits, PDFMatrix, PDFScanState } from './types.js'
 
 /**
  * Lists the failure condition codes raised by {@link PDFError}.
@@ -137,36 +137,36 @@ export const PDF_CODE_ORDER: readonly number[] = Object.freeze([
  * ```
  */
 export const PDF_LENGTH_CODES: ReadonlyArray<readonly [base: number, extra: number]> =
-	Object.freeze([
-		Object.freeze([3, 0] as const),
-		Object.freeze([4, 0] as const),
-		Object.freeze([5, 0] as const),
-		Object.freeze([6, 0] as const),
-		Object.freeze([7, 0] as const),
-		Object.freeze([8, 0] as const),
-		Object.freeze([9, 0] as const),
-		Object.freeze([10, 0] as const),
-		Object.freeze([11, 1] as const),
-		Object.freeze([13, 1] as const),
-		Object.freeze([15, 1] as const),
-		Object.freeze([17, 1] as const),
-		Object.freeze([19, 2] as const),
-		Object.freeze([23, 2] as const),
-		Object.freeze([27, 2] as const),
-		Object.freeze([31, 2] as const),
-		Object.freeze([35, 3] as const),
-		Object.freeze([43, 3] as const),
-		Object.freeze([51, 3] as const),
-		Object.freeze([59, 3] as const),
-		Object.freeze([67, 4] as const),
-		Object.freeze([83, 4] as const),
-		Object.freeze([99, 4] as const),
-		Object.freeze([115, 4] as const),
-		Object.freeze([131, 5] as const),
-		Object.freeze([163, 5] as const),
-		Object.freeze([195, 5] as const),
-		Object.freeze([227, 5] as const),
-		Object.freeze([258, 0] as const),
+	Object.freeze<ReadonlyArray<readonly [base: number, extra: number]>>([
+		Object.freeze([3, 0]),
+		Object.freeze([4, 0]),
+		Object.freeze([5, 0]),
+		Object.freeze([6, 0]),
+		Object.freeze([7, 0]),
+		Object.freeze([8, 0]),
+		Object.freeze([9, 0]),
+		Object.freeze([10, 0]),
+		Object.freeze([11, 1]),
+		Object.freeze([13, 1]),
+		Object.freeze([15, 1]),
+		Object.freeze([17, 1]),
+		Object.freeze([19, 2]),
+		Object.freeze([23, 2]),
+		Object.freeze([27, 2]),
+		Object.freeze([31, 2]),
+		Object.freeze([35, 3]),
+		Object.freeze([43, 3]),
+		Object.freeze([51, 3]),
+		Object.freeze([59, 3]),
+		Object.freeze([67, 4]),
+		Object.freeze([83, 4]),
+		Object.freeze([99, 4]),
+		Object.freeze([115, 4]),
+		Object.freeze([131, 5]),
+		Object.freeze([163, 5]),
+		Object.freeze([195, 5]),
+		Object.freeze([227, 5]),
+		Object.freeze([258, 0]),
 	])
 
 /**
@@ -178,37 +178,37 @@ export const PDF_LENGTH_CODES: ReadonlyArray<readonly [base: number, extra: numb
  * ```
  */
 export const PDF_DISTANCE_CODES: ReadonlyArray<readonly [base: number, extra: number]> =
-	Object.freeze([
-		Object.freeze([1, 0] as const),
-		Object.freeze([2, 0] as const),
-		Object.freeze([3, 0] as const),
-		Object.freeze([4, 0] as const),
-		Object.freeze([5, 1] as const),
-		Object.freeze([7, 1] as const),
-		Object.freeze([9, 2] as const),
-		Object.freeze([13, 2] as const),
-		Object.freeze([17, 3] as const),
-		Object.freeze([25, 3] as const),
-		Object.freeze([33, 4] as const),
-		Object.freeze([49, 4] as const),
-		Object.freeze([65, 5] as const),
-		Object.freeze([97, 5] as const),
-		Object.freeze([129, 6] as const),
-		Object.freeze([193, 6] as const),
-		Object.freeze([257, 7] as const),
-		Object.freeze([385, 7] as const),
-		Object.freeze([513, 8] as const),
-		Object.freeze([769, 8] as const),
-		Object.freeze([1025, 9] as const),
-		Object.freeze([1537, 9] as const),
-		Object.freeze([2049, 10] as const),
-		Object.freeze([3073, 10] as const),
-		Object.freeze([4097, 11] as const),
-		Object.freeze([6145, 11] as const),
-		Object.freeze([8193, 12] as const),
-		Object.freeze([12289, 12] as const),
-		Object.freeze([16385, 13] as const),
-		Object.freeze([24577, 13] as const),
+	Object.freeze<ReadonlyArray<readonly [base: number, extra: number]>>([
+		Object.freeze([1, 0]),
+		Object.freeze([2, 0]),
+		Object.freeze([3, 0]),
+		Object.freeze([4, 0]),
+		Object.freeze([5, 1]),
+		Object.freeze([7, 1]),
+		Object.freeze([9, 2]),
+		Object.freeze([13, 2]),
+		Object.freeze([17, 3]),
+		Object.freeze([25, 3]),
+		Object.freeze([33, 4]),
+		Object.freeze([49, 4]),
+		Object.freeze([65, 5]),
+		Object.freeze([97, 5]),
+		Object.freeze([129, 6]),
+		Object.freeze([193, 6]),
+		Object.freeze([257, 7]),
+		Object.freeze([385, 7]),
+		Object.freeze([513, 8]),
+		Object.freeze([769, 8]),
+		Object.freeze([1025, 9]),
+		Object.freeze([1537, 9]),
+		Object.freeze([2049, 10]),
+		Object.freeze([3073, 10]),
+		Object.freeze([4097, 11]),
+		Object.freeze([6145, 11]),
+		Object.freeze([8193, 12]),
+		Object.freeze([12289, 12]),
+		Object.freeze([16385, 13]),
+		Object.freeze([24577, 13]),
 	])
 
 /**
@@ -238,7 +238,7 @@ export const PDF_FIXED_DISTANCE_LENGTHS: readonly number[] = Object.freeze(
 )
 
 /**
- * Maps named Qwen3.5 vision token budget presets to target token counts.
+ * Maps named vision-encoder token budget presets to target patch-grid token counts.
  *
  * @example
  * ```ts
@@ -252,7 +252,7 @@ export const PDF_GRID_PRESET_TOKENS: Readonly<Record<PDFGridPreset, number>> = O
 })
 
 /**
- * Defaults the Qwen3.5 pixel grid alignment multiple to 32 pixels.
+ * Defaults the vision-encoder patch-grid alignment multiple to 32 pixels.
  *
  * @example
  * ```ts
@@ -270,6 +270,49 @@ export const PDF_DEFAULT_GRID_ALIGN = 32
  * ```
  */
 export const PDF_DEFAULT_STRIP_ROWS = 64
+
+/**
+ * Lists the text-showing and path-painting operators that rule a page out as a single-image scan.
+ *
+ * @example
+ * ```ts
+ * PDF_SCAN_SAFE_OPERATORS.includes('Tj') // true
+ * ```
+ */
+export const PDF_SCAN_SAFE_OPERATORS: readonly string[] = Object.freeze([
+	'Tj',
+	'TJ',
+	"'",
+	'"',
+	'f',
+	'F',
+	'f*',
+	'S',
+	's',
+	'B',
+	'B*',
+	'b',
+	'b*',
+])
+
+/**
+ * Holds the state a scan of a page's content tokens starts from: no image drawn and the identity matrix.
+ *
+ * @example
+ * ```ts
+ * PDF_SCAN_INITIAL.count // 0
+ * ```
+ */
+export const PDF_SCAN_INITIAL: PDFScanState = Object.freeze({
+	count: 0,
+	name: undefined,
+	inline: undefined,
+	ctm: Object.freeze<PDFMatrix>([1, 0, 0, 1, 0, 0]),
+	drawn: Object.freeze<PDFMatrix>([1, 0, 0, 1, 0, 0]),
+	stack: Object.freeze([]),
+	numbers: Object.freeze([]),
+	last: undefined,
+})
 
 /**
  * Holds the precomputed IEEE 802.3 CRC-32 lookup table used by PNG chunk encoding.

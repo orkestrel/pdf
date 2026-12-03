@@ -55,7 +55,9 @@ await new GuideCommand({
 	const { requireValue } = await import('@orkestrel/test')
 	const { createScratch } = await import('@orkestrel/test/server')
 	const {
+		advancePDFScan,
 		computePDFGrid,
+		computePDFPageTransform,
 		createPDFDocument,
 		createPDFHTTPSource,
 		createPDFPageRenderer,
@@ -64,7 +66,10 @@ await new GuideCommand({
 		isPDFError,
 		isPDFName,
 		isPDFStream,
+		parsePDFContentTokens,
 		PDF_DEFAULT_LIMITS,
+		PDF_SCAN_INITIAL,
+		PDF_SCAN_SAFE_OPERATORS,
 		PDFDocument,
 		PDFError,
 		PDFFontProgram,
@@ -72,6 +77,7 @@ await new GuideCommand({
 		PDFJPEGDecoder,
 		PDFMemorySource,
 		PDFMeteredSource,
+		transformPDFPoint,
 	} = await import('@src/core')
 	const { createPDFBlobSource, PDFBlobSource } = await import('@src/browser')
 	const { createPDFFileSource } = await import('@src/server')
@@ -351,6 +357,24 @@ await new GuideCommand({
 			expect(grid.tokens).toBe(1008)
 
 			expect(createPDFPageRenderer(page, { preset: 'dense' }).width).toBe(896)
+		})
+
+		it('scans content tokens and maps page space to pixels in the scan fence', () => {
+			const tokens = parsePDFContentTokens(new TextEncoder().encode('q 8 0 0 8 0 0 cm /Im1 Do Q'))
+			expect(tokens.length).toBe(11)
+			expect(
+				tokens.some(
+					(token) => token.category === 'operator' && PDF_SCAN_SAFE_OPERATORS.includes(token.value),
+				),
+			).toBe(false)
+
+			const scan = tokens.reduce(advancePDFScan, PDF_SCAN_INITIAL)
+			expect(scan.count).toBe(1)
+			expect(scan.name).toBe('Im1')
+			expect(scan.drawn).toEqual([8, 0, 0, 8, 0, 0])
+
+			const matrix = computePDFPageTransform([0, 0, 100, 200], 0, 50, 100)
+			expect(transformPDFPoint(matrix, 0, 200)).toEqual([0, 0])
 		})
 
 		it('reads over HTTP range requests in the HTTP fence', async () => {

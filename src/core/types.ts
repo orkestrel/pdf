@@ -525,6 +525,36 @@ export interface PDFIndirectObjectResult {
 }
 
 /**
+ * Holds where a dash pattern starts for a phase: the pattern slot and the length left in it.
+ *
+ * @example
+ * ```ts
+ * const start: PDFDashStart = { index: 0, remaining: 3 }
+ * ```
+ */
+export interface PDFDashStart {
+	/** Holds the index of the pattern slot the phase falls in. */
+	readonly index: number
+	/** Holds the length left in that slot after the phase. */
+	readonly remaining: number
+}
+
+/**
+ * Holds one parsed cross-reference section: its object entries and its trailer dictionary.
+ *
+ * @example
+ * ```ts
+ * const section: PDFXRefSection = { entries: new Map(), trailer: new Map() }
+ * ```
+ */
+export interface PDFXRefSection {
+	/** Holds the section's entries keyed by object number. */
+	readonly entries: ReadonlyMap<number, PDFXRefEntry>
+	/** Holds the trailer dictionary that follows or carries the section. */
+	readonly trailer: PDFDict
+}
+
+/**
  * Holds inherited page-tree attributes accumulated while descending `/Pages`.
  *
  * @example
@@ -577,7 +607,7 @@ export interface PDFGridOptions {
 }
 
 /**
- * Describes an aligned pixel buffer geometry and its Qwen3.5 vision token grid.
+ * Describes an aligned pixel buffer geometry and its vision-encoder patch grid.
  *
  * @example
  * ```ts
@@ -738,6 +768,42 @@ export type PDFScannedImage =
 			readonly height: number
 			readonly pixels: Uint8Array<ArrayBuffer>
 	  }
+
+/**
+ * Holds the immutable state a scan of one page's content tokens carries from token to token.
+ *
+ * @example
+ * ```ts
+ * const state: PDFScanState = {
+ *   count: 0,
+ *   name: undefined,
+ *   inline: undefined,
+ *   ctm: [1, 0, 0, 1, 0, 0],
+ *   drawn: [1, 0, 0, 1, 0, 0],
+ *   stack: [],
+ *   numbers: [],
+ *   last: undefined,
+ * }
+ * ```
+ */
+export interface PDFScanState {
+	/** Holds how many images the tokens drew so far. */
+	readonly count: number
+	/** Holds the resource name of the last `Do` image, or `undefined` before one. */
+	readonly name: string | undefined
+	/** Holds the last inline image as a stream, or `undefined` before one. */
+	readonly inline: PDFStream | undefined
+	/** Holds the current transformation matrix. */
+	readonly ctm: PDFMatrix
+	/** Holds the matrix that was current when the last image drew. */
+	readonly drawn: PDFMatrix
+	/** Holds the matrices saved by `q` and not yet restored by `Q`, most recent last. */
+	readonly stack: readonly PDFMatrix[]
+	/** Holds the numeric operands read since the last operator. */
+	readonly numbers: readonly number[]
+	/** Holds the last name operand read since the last operator, or `undefined`. */
+	readonly last: string | undefined
+}
 
 /**
  * Represents a 2D affine matrix `[a, b, c, d, e, f]` matching PDF CTM/Tm order.

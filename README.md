@@ -9,8 +9,8 @@ assembles the strips into one raster with a `png` encoder, and its `scan` method
 dominant image of a scanned page without re-encoding an eligible JPEG. The document reads only the
 bytes a request needs, over a byte array, an HTTP server that honours `Range` requests, a browser
 `Blob`, or a local file. Every refusal is a `PDFError` with a machine-readable `code`, and every
-safety cap is a limit the caller can tighten.
-Part of the `@orkestrel` line.
+safety cap is a limit the caller can tighten. Source: [`src/core`](src/core). Part of the
+`@orkestrel` line.
 
 ## Install
 
@@ -23,6 +23,7 @@ npm install @orkestrel/pdf
 The package runs under these conditions:
 
 - Node.js >= 22.18.0
+- Runtime dependencies: `@orkestrel/codec` and `@orkestrel/contract`
 - ESM and CommonJS builds ship for the core (`.`) and server (`./server`) entry points; an ESM build ships for the browser (`./browser`) entry point
 
 ## Usage

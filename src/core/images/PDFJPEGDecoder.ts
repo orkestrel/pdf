@@ -1,6 +1,7 @@
 import type { PDFDecodedImage, PDFJPEGComponent, PDFJPEGHuffmanTable } from '../types.js'
 import { PDF_JPEG_ZIGZAG } from '../constants.js'
 import { PDFError } from '../errors.js'
+import { buildPDFJPEGHuffmanTable, extendPDFJPEGValue } from '../helpers.js'
 
 /**
  * Decodes baseline, extended sequential, and progressive JPEG byte streams into RGB24 pixels.
@@ -64,8 +65,8 @@ export class PDFJPEGDecoder {
 		const coefficients: Int16Array[] = []
 		const blockDims: Array<readonly [cols: number, rows: number]> = []
 
-		for (let step = 0; step < 10_000 && this.#pos < this.#bytes.length; step += 1) {
-			const marker = this.#nextMarker()
+		for (let at = this.#pos; at < this.#bytes.length; at = this.#pos) {
+			const marker = this.#nextMarker(at)
 			if (marker === -1 || marker === 0xd9) break
 			if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7)) continue
 			if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
@@ -141,21 +142,16 @@ export class PDFJPEGDecoder {
 		return (hi << 8) | lo
 	}
 
-	#nextMarker(): number {
-		for (let guard = 0; guard < this.#bytes.length && this.#pos < this.#bytes.length; guard += 1) {
-			const b = this.#bytes[this.#pos] ?? 0
-			this.#pos += 1
-			if (b === 0xff) {
-				for (let skip = 0; skip < 16 && this.#pos < this.#bytes.length; skip += 1) {
-					const m = this.#bytes[this.#pos] ?? 0
-					if (m !== 0xff) {
-						this.#pos += 1
-						return m
-					}
-					this.#pos += 1
-				}
-			}
+	// Finds the next marker code at or after `from`, skipping up to 16 fill `0xff` bytes, and moves past it.
+	#nextMarker(from: number): number {
+		for (let index = from; index < this.#bytes.length; index += 1) {
+			if (this.#bytes[index] !== 0xff) continue
+			const skipped = this.#bytes.subarray(index + 1, index + 17).findIndex((byte) => byte !== 0xff)
+			if (skipped === -1) continue
+			this.#pos = index + 2 + skipped
+			return this.#bytes[index + 1 + skipped] ?? -1
 		}
+		this.#pos = this.#bytes.length
 		return -1
 	}
 
@@ -186,11 +182,11 @@ export class PDFJPEGDecoder {
 		this.#components.length = 0
 		this.#maxH = 1
 		this.#maxV = 1
-		for (let i = 0; i < nComp && this.#pos + 3 <= end; i += 1) {
-			const id = this.#bytes[this.#pos] ?? 0
-			const hv = this.#bytes[this.#pos + 1] ?? 0x11
-			const quantizer = this.#bytes[this.#pos + 2] ?? 0
-			this.#pos += 3
+		for (let at = this.#pos; at + 3 <= end && this.#components.length < nComp; at = this.#pos) {
+			const id = this.#bytes[at] ?? 0
+			const hv = this.#bytes[at + 1] ?? 0x11
+			const quantizer = this.#bytes[at + 2] ?? 0
+			this.#pos = at + 3
 			const hSample = Math.max(1, Math.min(4, hv >>> 4))
 			const vSample = Math.max(1, Math.min(4, hv & 0x0f))
 			if (hSample > this.#maxH) this.#maxH = hSample
@@ -210,9 +206,9 @@ export class PDFJPEGDecoder {
 	#parseDHT(): void {
 		const len = this.#readUint16()
 		const end = Math.min(this.#bytes.length, this.#pos + Math.max(0, len - 2))
-		for (let guard = 0; guard < 16 && this.#pos + 17 <= end; guard += 1) {
-			const info = this.#bytes[this.#pos] ?? 0
-			this.#pos += 1
+		for (let at = this.#pos; at + 17 <= end; at = this.#pos) {
+			const info = this.#bytes[at] ?? 0
+			this.#pos = at + 1
 			const tableClass = info >>> 4
 			const tableId = info & 0x0f
 			const counts = this.#bytes.subarray(this.#pos, this.#pos + 16)
@@ -221,7 +217,7 @@ export class PDFJPEGDecoder {
 			if (this.#pos + total > end) break
 			const values = this.#bytes.subarray(this.#pos, this.#pos + total)
 			this.#pos += total
-			const table = this.#buildJPEGHuffmanTable(counts, values)
+			const table = buildPDFJPEGHuffmanTable(counts, values)
 			if (tableClass === 0 && tableId < 4) this.#dcTables[tableId] = table
 			else if (tableClass === 1 && tableId < 4) this.#acTables[tableId] = table
 		}
@@ -231,9 +227,9 @@ export class PDFJPEGDecoder {
 	#parseDQT(): void {
 		const len = this.#readUint16()
 		const end = Math.min(this.#bytes.length, this.#pos + Math.max(0, len - 2))
-		for (let guard = 0; guard < 8 && this.#pos < end; guard += 1) {
-			const info = this.#bytes[this.#pos] ?? 0
-			this.#pos += 1
+		for (let at = this.#pos; at < end; at = this.#pos) {
+			const info = this.#bytes[at] ?? 0
+			this.#pos = at + 1
 			const precision = info >>> 4
 			const id = info & 0x0f
 			const elemSize = precision === 0 ? 1 : 2
@@ -302,10 +298,11 @@ export class PDFJPEGDecoder {
 		const scanCompCount = this.#bytes[this.#pos] ?? 0
 		this.#pos += 1
 		const scanIndices: number[] = []
-		for (let i = 0; i < scanCompCount && this.#pos + 2 <= headerEnd; i += 1) {
-			const compId = this.#bytes[this.#pos] ?? 0
-			const sel = this.#bytes[this.#pos + 1] ?? 0
-			this.#pos += 2
+		const selectorsEnd = Math.min(headerEnd, this.#pos + scanCompCount * 2)
+		for (let at = this.#pos; at + 2 <= selectorsEnd; at = this.#pos) {
+			const compId = this.#bytes[at] ?? 0
+			const sel = this.#bytes[at + 1] ?? 0
+			this.#pos = at + 2
 			const compIdx = this.#components.findIndex((c) => c.id === compId)
 			if (compIdx !== -1) {
 				const existing = this.#components[compIdx]
@@ -399,7 +396,7 @@ export class PDFJPEGDecoder {
 	}
 
 	#fillBits(): void {
-		for (let guard = 0; guard < 4 && this.#bitCount <= 24; guard += 1) {
+		for (let slot = this.#bitCount; slot <= 24; slot = this.#bitCount) {
 			if (this.#pos >= this.#bytes.length) {
 				this.#bitBuf = (this.#bitBuf << 8) >>> 0
 				this.#bitCount += 8
@@ -418,7 +415,7 @@ export class PDFJPEGDecoder {
 			} else {
 				this.#pos += 1
 			}
-			this.#bitBuf = (this.#bitBuf | (byte << (24 - this.#bitCount))) >>> 0
+			this.#bitBuf = (this.#bitBuf | (byte << (24 - slot))) >>> 0
 			this.#bitCount += 8
 		}
 	}
@@ -430,12 +427,6 @@ export class PDFJPEGDecoder {
 		this.#bitBuf = (this.#bitBuf << count) >>> 0
 		this.#bitCount = Math.max(0, this.#bitCount - count)
 		return val
-	}
-
-	#extend(val: number, bits: number): number {
-		if (bits === 0) return 0
-		const threshold = 1 << (bits - 1)
-		return val < threshold ? val + (-1 << bits) + 1 : val
 	}
 
 	#decodeHuffman(table: PDFJPEGHuffmanTable | undefined): number {
@@ -476,28 +467,27 @@ export class PDFJPEGDecoder {
 		const dcTable = this.#dcTables[comp.dcTable]
 		const acTable = this.#acTables[comp.acTable]
 		const dcBits = this.#decodeHuffman(dcTable)
-		const dcDiff = dcBits > 0 ? this.#extend(this.#readBits(dcBits), dcBits) : 0
+		const dcDiff = dcBits > 0 ? extendPDFJPEGValue(this.#readBits(dcBits), dcBits) : 0
 		const dcVal = (dcPreds[compIdx] ?? 0) + dcDiff
 		dcPreds[compIdx] = dcVal
 		coeffs[offset] = dcVal
 
-		let k = 1
-		for (let step = 0; step < 64 && k < 64; step += 1) {
+		let next = 1
+		for (let k = next; k < 64; k = next) {
 			const rs = this.#decodeHuffman(acTable)
 			const run = rs >>> 4
 			const size = rs & 0x0f
 			if (size === 0) {
 				if (run === 15) {
-					k += 16
+					next = k + 16
 					continue
 				}
 				break
 			}
-			k += run
-			if (k >= 64) break
-			const acVal = this.#extend(this.#readBits(size), size)
-			coeffs[offset + (PDF_JPEG_ZIGZAG[k] ?? k)] = acVal
-			k += 1
+			const at = k + run
+			if (at >= 64) break
+			coeffs[offset + (PDF_JPEG_ZIGZAG[at] ?? at)] = extendPDFJPEGValue(this.#readBits(size), size)
+			next = at + 1
 		}
 	}
 
@@ -515,7 +505,7 @@ export class PDFJPEGDecoder {
 		if (ss === 0) {
 			if (ah === 0) {
 				const bits = this.#decodeHuffman(this.#dcTables[comp.dcTable])
-				const diff = bits > 0 ? this.#extend(this.#readBits(bits), bits) : 0
+				const diff = bits > 0 ? extendPDFJPEGValue(this.#readBits(bits), bits) : 0
 				const val = (dcPreds[compIdx] ?? 0) + diff
 				dcPreds[compIdx] = val
 				coeffs[offset] = val << al
@@ -530,23 +520,24 @@ export class PDFJPEGDecoder {
 				this.#eobRun -= 1
 				return
 			}
-			let k = ss
-			for (let step = 0; step < 64 && k <= se; step += 1) {
+			let next = ss
+			for (let k = next; k <= se; k = next) {
 				const rs = this.#decodeHuffman(acTable)
 				const run = rs >>> 4
 				const size = rs & 0x0f
 				if (size === 0) {
 					if (run === 15) {
-						k += 16
+						next = k + 16
 						continue
 					}
 					this.#eobRun = (1 << run) + this.#readBits(run) - 1
 					break
 				}
-				k += run
-				if (k > se) break
-				coeffs[offset + (PDF_JPEG_ZIGZAG[k] ?? k)] = this.#extend(this.#readBits(size), size) << al
-				k += 1
+				const at = k + run
+				if (at > se) break
+				coeffs[offset + (PDF_JPEG_ZIGZAG[at] ?? at)] =
+					extendPDFJPEGValue(this.#readBits(size), size) << al
+				next = at + 1
 			}
 			return
 		}
@@ -562,8 +553,8 @@ export class PDFJPEGDecoder {
 			}
 			return
 		}
-		let k = ss
-		for (let step = 0; step < 64 && k <= se; step += 1) {
+		let next = ss
+		for (let k = next; k <= se; k = next) {
 			const rs = this.#decodeHuffman(acTable)
 			const run = rs >>> 4
 			const size = rs & 0x0f
@@ -580,21 +571,19 @@ export class PDFJPEGDecoder {
 				break
 			}
 			let zerosToSkip = run
-			for (let sub = 0; sub < 64 && k <= se; sub += 1) {
-				const z = PDF_JPEG_ZIGZAG[k] ?? k
+			for (let j = k; j <= se; j = next) {
+				const z = PDF_JPEG_ZIGZAG[j] ?? j
 				const cur = coeffs[offset + z] ?? 0
+				next = j + 1
 				if (cur !== 0) {
 					if (this.#readBits(1) !== 0) {
 						coeffs[offset + z] = cur + (cur > 0 ? bit : -bit)
 					}
-					k += 1
 				} else if (zerosToSkip === 0) {
 					if (size === 1) coeffs[offset + z] = newVal
-					k += 1
 					break
 				} else {
 					zerosToSkip -= 1
-					k += 1
 				}
 			}
 		}
@@ -745,47 +734,6 @@ export class PDFJPEGDecoder {
 		const fn = plane[farRow * planeW + nearCol] ?? 0
 		const ff = plane[farRow * planeW + farCol] ?? 0
 		return (9 * nn + 3 * nf + 3 * fn + ff + 8) >> 4
-	}
-
-	// Builds a JPEG canonical Huffman lookup table from 16-bit-length counts and symbol values.
-	#buildJPEGHuffmanTable(counts: Uint8Array, values: Uint8Array): PDFJPEGHuffmanTable {
-		const fast = new Int32Array(256)
-		fast.fill(-1)
-		const maxCode = new Int32Array(17)
-		maxCode.fill(-1)
-		const valOffset = new Int32Array(17)
-		const codes: number[] = []
-		let code = 0
-		let valIdx = 0
-		for (let bits = 1; bits <= 16; bits += 1) {
-			const cnt = counts[bits - 1] ?? 0
-			valOffset[bits] = valIdx - code
-			if (cnt > 0) {
-				maxCode[bits] = code + cnt - 1
-				for (let k = 0; k < cnt; k += 1) {
-					const sym = values[valIdx] ?? 0
-					codes.push(code)
-					if (bits <= 8) {
-						const pad = 8 - bits
-						const base = code << pad
-						const span = 1 << pad
-						for (let s = 0; s < span; s += 1) {
-							fast[base | s] = (sym << 4) | bits
-						}
-					}
-					code += 1
-					valIdx += 1
-				}
-			}
-			code <<= 1
-		}
-		return {
-			fast,
-			codes,
-			values: new Uint8Array(values),
-			maxCode,
-			valOffset,
-		}
 	}
 
 	// Runs an 8x8 JPEG inverse discrete cosine transform over dequantized DCT coefficients into `out`.

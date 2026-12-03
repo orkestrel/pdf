@@ -1,5 +1,24 @@
-import type { PDFRasterStrip } from '@src/core'
+import type { PDFContentToken, PDFMatrix, PDFResolvedFont, PDFRasterStrip } from '@src/core'
 import {
+	advancePDFScan,
+	buildPDFInflateTable,
+	buildPDFJPEGHuffmanTable,
+	computePDFCFFSubrBias,
+	computePDFPageTransform,
+	decryptPDFType1Cipher,
+	extendPDFJPEGValue,
+	fitPDFGridSides,
+	growPDFInflateOutput,
+	invertPDFMatrix,
+	multiplyPDFMatrix,
+	parsePDFHexDigit,
+	PDF_SCAN_INITIAL,
+	PDF_SCAN_SAFE_OPERATORS,
+	peekPDFInflateBits,
+	readPDFBigEndianBits,
+	resolvePDFCIDGlyphId,
+	resolvePDFDashStart,
+	transformPDFPoint,
 	buildPDFPNGChunk,
 	buildPDFRangeHeaders,
 	buildPDFSourceError,
@@ -38,7 +57,7 @@ import {
 } from '../../setup.js'
 
 describe('computePDFGrid', () => {
-	it('computes 32-aligned Qwen3.5 vision grids for presets, DPI, and token caps', () => {
+	it('computes 32-aligned vision-encoder patch grids for presets, DPI, and token caps', () => {
 		const fast = computePDFGrid(612, 792, { preset: 'fast' })
 		expect([fast.width, fast.height, fast.tokens]).toStrictEqual([480, 640, 300])
 		expect(fast.scale).toStrictEqual([480 / 612, 640 / 792])
@@ -420,5 +439,208 @@ describe('PDF byte scanning helpers', () => {
 		expect(readPDFBigEndianUint(Uint8Array.of(1, 2, 3), 1, 2)).toBe(0x0203)
 		expect(readPDFBigEndianUint(Uint8Array.of(1), 0, 2)).toBe(0x0100)
 		expect(readPDFBigEndianUint(Uint8Array.of(255, 255, 255, 255), 0, 4)).toBe(0xffffffff)
+	})
+})
+
+describe('parsePDFHexDigit', () => {
+	it('maps upper- and lowercase hex digits and refuses other bytes', () => {
+		expect(parsePDFHexDigit(48)).toBe(0)
+		expect(parsePDFHexDigit(70)).toBe(15)
+		expect(parsePDFHexDigit(102)).toBe(15)
+		expect(parsePDFHexDigit(71)).toBeUndefined()
+		expect(parsePDFHexDigit(Number.NaN)).toBeUndefined()
+	})
+})
+
+describe('fitPDFGridSides', () => {
+	it('trims one side at a time toward the aspect until the grid fits the budget', () => {
+		expect(fitPDFGridSides(20, 25, 400, 0.8)).toStrictEqual([18, 22])
+		expect(fitPDFGridSides(4, 4, 16, 1)).toStrictEqual([4, 4])
+		expect(fitPDFGridSides(3, 3, 0, 1)).toStrictEqual([1, 1])
+	})
+
+	it('stops after 1024 trims', () => {
+		const [columns, rows] = fitPDFGridSides(5000, 5000, 1, 1)
+		expect(columns + rows).toBe(10_000 - 1024)
+	})
+})
+
+describe('PDF matrix helpers', () => {
+	it('multiplies, transforms, and inverts affine matrices', () => {
+		expect(multiplyPDFMatrix([2, 0, 0, 2, 0, 0], [1, 0, 0, 1, 5, 7])).toStrictEqual([
+			2, 0, 0, 2, 10, 14,
+		])
+		expect(transformPDFPoint([2, 0, 0, 3, 10, 20], 1, 1)).toStrictEqual([12, 23])
+		const scale: PDFMatrix = [2, 0, 0, 4, 6, 8]
+		const inverse = invertPDFMatrix(scale)
+		expect(inverse).toBeDefined()
+		const identity = inverse === undefined ? [] : multiplyPDFMatrix(scale, inverse)
+		for (const [index, expected] of [1, 0, 0, 1, 0, 0].entries()) {
+			expect(identity[index]).toBeCloseTo(expected, 12)
+		}
+		expect(invertPDFMatrix([1, 2, 2, 4, 0, 0])).toBeUndefined()
+	})
+
+	it('maps page space to a top-left pixel origin for each rotation', () => {
+		const upright = computePDFPageTransform([0, 0, 100, 200], 0, 50, 100)
+		expect(transformPDFPoint(upright, 0, 200)).toStrictEqual([0, 0])
+		expect(transformPDFPoint(upright, 100, 0)).toStrictEqual([50, 100])
+		const turned = computePDFPageTransform([0, 0, 100, 200], 90, 200, 100)
+		expect(transformPDFPoint(turned, 0, 0)).toStrictEqual([0, 0])
+		expect(transformPDFPoint(turned, 100, 200)).toStrictEqual([200, 100])
+		const half = computePDFPageTransform([0, 0, 100, 200], 180, 100, 200)
+		expect(transformPDFPoint(half, 100, 0)).toStrictEqual([0, 0])
+		const quarter = computePDFPageTransform([0, 0, 100, 200], 270, 200, 100)
+		expect(transformPDFPoint(quarter, 100, 200)).toStrictEqual([0, 0])
+	})
+
+	it('scales by the smaller factor and centers when isotropic', () => {
+		const fitted = computePDFPageTransform([0, 0, 100, 100], 0, 200, 100, true)
+		expect(transformPDFPoint(fitted, 0, 100)).toStrictEqual([50, 0])
+		expect(transformPDFPoint(fitted, 100, 0)).toStrictEqual([150, 100])
+	})
+})
+
+describe('advancePDFScan', () => {
+	it('counts a Do image drawn under the saved and restored matrices without changing its input', () => {
+		const tokens: readonly PDFContentToken[] = [
+			{ category: 'operator', value: 'q' },
+			...[2, 0, 0, 2, 10, 20].map((value): PDFContentToken => ({ category: 'number', value })),
+			{ category: 'operator', value: 'cm' },
+			{ category: 'name', value: 'Im0' },
+			{ category: 'operator', value: 'Do' },
+			{ category: 'operator', value: 'Q' },
+		]
+		const state = tokens.reduce(advancePDFScan, PDF_SCAN_INITIAL)
+		expect(state.count).toBe(1)
+		expect(state.name).toBe('Im0')
+		expect(state.drawn).toStrictEqual([2, 0, 0, 2, 10, 20])
+		expect(state.ctm).toStrictEqual([1, 0, 0, 1, 0, 0])
+		expect(state.stack).toHaveLength(0)
+		expect(state.numbers).toHaveLength(0)
+		expect(PDF_SCAN_INITIAL.count).toBe(0)
+		expect(PDF_SCAN_INITIAL.stack).toHaveLength(0)
+	})
+
+	it('records an inline image, ignores Do without a name, and keeps cm short of six operands', () => {
+		const dictionary = new Map<string, never>()
+		const raw = Uint8Array.of(1)
+		const inline = advancePDFScan(PDF_SCAN_INITIAL, { category: 'image', dictionary, raw })
+		expect(inline.count).toBe(1)
+		expect(inline.inline).toStrictEqual({ category: 'stream', dictionary, raw })
+		const bare = advancePDFScan(PDF_SCAN_INITIAL, { category: 'operator', value: 'Do' })
+		expect(bare.count).toBe(0)
+		const numbers = advancePDFScan(PDF_SCAN_INITIAL, { category: 'number', value: 3 })
+		expect(numbers.numbers).toStrictEqual([3])
+		const short = advancePDFScan(numbers, { category: 'operator', value: 'cm' })
+		expect(short.ctm).toStrictEqual([1, 0, 0, 1, 0, 0])
+		expect(short.numbers).toHaveLength(0)
+		const restored = advancePDFScan(PDF_SCAN_INITIAL, { category: 'operator', value: 'Q' })
+		expect(restored.ctm).toStrictEqual([1, 0, 0, 1, 0, 0])
+		const cleared = advancePDFScan(numbers, { category: 'bytes', value: Uint8Array.of(65) })
+		expect(cleared.numbers).toHaveLength(0)
+	})
+
+	it('lists the text-showing and path-painting operators', () => {
+		expect(PDF_SCAN_SAFE_OPERATORS).toContain('Tj')
+		expect(PDF_SCAN_SAFE_OPERATORS).toContain('b*')
+		expect(PDF_SCAN_SAFE_OPERATORS).not.toContain('Do')
+	})
+})
+
+describe('deflate helpers', () => {
+	it('peeks least-significant-bit-first bits and pads past the end with zero', () => {
+		expect(peekPDFInflateBits(Uint8Array.of(0b10110101), 0, 3)).toBe(5)
+		expect(peekPDFInflateBits(Uint8Array.of(0b10110101), 3, 5)).toBe(22)
+		expect(peekPDFInflateBits(Uint8Array.of(0xff), 4, 8)).toBe(15)
+	})
+
+	it('reads most-significant-bit-first bits for LZW codes', () => {
+		expect(readPDFBigEndianBits(Uint8Array.of(0b10110101), 0, 3)).toBe(5)
+		expect(readPDFBigEndianBits(Uint8Array.of(0b10110101), 3, 5)).toBe(21)
+		expect(readPDFBigEndianBits(Uint8Array.of(0xff), 4, 9)).toBe(0b111100000)
+	})
+
+	it('builds a canonical Huffman table and refuses an oversubscribed one with FORMAT', () => {
+		expect(Array.from(buildPDFInflateTable([1, 1]))).toStrictEqual([1, 17])
+		expect(Array.from(buildPDFInflateTable([2, 1, 0, 2]))).toStrictEqual([
+			(1 << 4) | 1,
+			(0 << 4) | 2,
+			(1 << 4) | 1,
+			(3 << 4) | 2,
+		])
+		expect(captureThrown(() => buildPDFInflateTable([1, 1, 1]))).toMatchObject({ code: 'FORMAT' })
+	})
+
+	it('returns the buffer when it fits, grows it to the limit, and keeps the written bytes', () => {
+		const output = Uint8Array.of(1, 2, 3, 4)
+		expect(growPDFInflateOutput(output, 2, 2, 100)).toBe(output)
+		const grown = growPDFInflateOutput(output, 4, 1, 1024)
+		expect(grown.length).toBe(64)
+		expect(Array.from(grown.subarray(0, 4))).toStrictEqual([1, 2, 3, 4])
+		expect(growPDFInflateOutput(output, 4, 1, 10).length).toBe(10)
+	})
+})
+
+describe('font and image helpers', () => {
+	it('picks the CFF subroutine bias at each size boundary', () => {
+		expect(computePDFCFFSubrBias(0)).toBe(107)
+		expect(computePDFCFFSubrBias(1239)).toBe(107)
+		expect(computePDFCFFSubrBias(1240)).toBe(1131)
+		expect(computePDFCFFSubrBias(33_899)).toBe(1131)
+		expect(computePDFCFFSubrBias(33_900)).toBe(32_768)
+	})
+
+	it('maps a CID through /CIDToGIDMap or keeps it when the font has none', () => {
+		const font: PDFResolvedFont = {
+			composite: true,
+			baseFont: 'F',
+			defaultWidth: 1000,
+			widths: new Map(),
+			codeToName: new Map(),
+			codeToUnicode: new Map(),
+		}
+		expect(resolvePDFCIDGlyphId(font, 5)).toBe(5)
+		const mapped = { ...font, cidToGid: Uint8Array.of(0, 0, 1, 2) }
+		expect(resolvePDFCIDGlyphId(mapped, 1)).toBe(0x0102)
+		expect(resolvePDFCIDGlyphId(mapped, 9)).toBe(0)
+	})
+
+	it('decrypts Type 1 cipher bytes, dropping the leading random bytes', () => {
+		expect(Array.from(decryptPDFType1Cipher(Uint8Array.of(0, 0), 55_665, 0))).toStrictEqual([
+			217, 219,
+		])
+		expect(decryptPDFType1Cipher(Uint8Array.of(0, 0, 0, 0), 55_665, 4)).toHaveLength(0)
+		expect(decryptPDFType1Cipher(Uint8Array.of(0, 0, 0), 55_665, 1)).toHaveLength(2)
+	})
+
+	it('extends JPEG magnitudes into signed coefficients', () => {
+		expect(extendPDFJPEGValue(0, 0)).toBe(0)
+		expect(extendPDFJPEGValue(0, 1)).toBe(-1)
+		expect(extendPDFJPEGValue(1, 1)).toBe(1)
+		expect(extendPDFJPEGValue(0b01, 2)).toBe(-2)
+		expect(extendPDFJPEGValue(0b10, 2)).toBe(2)
+	})
+
+	it('builds a JPEG Huffman table with fast entries, code bounds, and offsets', () => {
+		const table = buildPDFJPEGHuffmanTable(Uint8Array.of(0, 2), Uint8Array.of(5, 9))
+		expect(table.fast[0]).toBe((5 << 4) | 2)
+		expect(table.fast[63]).toBe((5 << 4) | 2)
+		expect(table.fast[64]).toBe((9 << 4) | 2)
+		expect(table.fast[128]).toBe(-1)
+		expect(table.codes).toStrictEqual([0, 1])
+		expect(table.maxCode[2]).toBe(1)
+		expect(table.maxCode[1]).toBe(-1)
+		expect(Array.from(table.values)).toStrictEqual([5, 9])
+	})
+})
+
+describe('resolvePDFDashStart', () => {
+	it('finds the pattern slot and the length left in it for a phase', () => {
+		expect(resolvePDFDashStart([3, 2], 0)).toStrictEqual({ index: 0, remaining: 3 })
+		expect(resolvePDFDashStart([3, 2], 4)).toStrictEqual({ index: 1, remaining: 1 })
+		expect(resolvePDFDashStart([3, 2], 5)).toStrictEqual({ index: 0, remaining: 3 })
+		expect(resolvePDFDashStart([3, 2], -1)).toStrictEqual({ index: 1, remaining: 1 })
+		expect(resolvePDFDashStart([0, 2], 0)).toStrictEqual({ index: 1, remaining: 2 })
 	})
 })
