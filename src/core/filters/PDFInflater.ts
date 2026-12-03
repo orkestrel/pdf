@@ -18,12 +18,11 @@ import {
 	applyPDFTIFFPredictor,
 	buildPDFInflateTable,
 	growPDFInflateOutput,
-	parsePDFHexDigit,
 	readPDFBigEndianBits,
 	readPDFInflateBits,
 	readPDFInflateSymbol,
 } from '../helpers.js'
-import { parsePDFDecodeParms } from '../parsers.js'
+import { parsePDFDecodeParms, parsePDFHexDigit } from '../parsers.js'
 import { isPDFName } from '../validators.js'
 
 /**

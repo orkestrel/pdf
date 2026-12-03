@@ -1386,7 +1386,7 @@ export interface PDFTextRun {
 	readonly text: string
 	/** Holds the effective font size in page points. */
 	readonly size: number
-	/** If `true`, the text paints nothing (rendering mode `3`, or the clip-only mode `7`); if `false`, it paints. */
+	/** If `true`, the text paints nothing (invisible rendering mode `3`); if `false`, it shows, clipping mode `7` included. */
 	readonly hidden: boolean
 }
 
@@ -1460,7 +1460,7 @@ export interface PDFPageProfile {
 	readonly glyphs: number
 	/** Holds the number of shown glyphs with no Unicode mapping. */
 	readonly unmapped: number
-	/** Holds the number of shown glyphs that paint nothing (rendering mode `3` or `7`). */
+	/** Holds the number of shown glyphs that paint nothing (invisible rendering mode `3`). */
 	readonly hidden: number
 	/** Holds the number of images drawn, inline images included. */
 	readonly images: number

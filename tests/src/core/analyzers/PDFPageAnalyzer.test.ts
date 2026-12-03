@@ -51,6 +51,11 @@ const PAGES = [
 		entries: '/MediaBox [0 0 200 200]',
 		content: 'q 100 0 0 200 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID A\nEI Q',
 	},
+	{
+		entries: '/MediaBox [0 0 200 200]',
+		content: 'BT /F1 10 Tf 0 0 Td (A) Tj ET /Fm2 Do BT /F1 10 Tf 0 0 Td (C) Tj ET',
+	},
+	{ entries: '/MediaBox [0 0 200 200]', content: '/Fm3 Do' },
 ] as const
 const ANALYZER_PDF = buildClassicPDF(
 	[
@@ -64,9 +69,20 @@ const ANALYZER_PDF = buildClassicPDF(
 		{
 			id: 5,
 			body: encodeASCIIBytes(
-				'<< /Font << /F1 6 0 R /F2 7 0 R >> /XObject << /Im1 8 0 R /Fm1 9 0 R /Loop 10 0 R >> >>',
+				'<< /Font << /F1 6 0 R /F2 7 0 R >> /XObject << /Im1 8 0 R /Fm1 9 0 R /Loop 10 0 R /Fm2 12 0 R /Fm3 13 0 R >> >>',
 			),
 		},
+		{ id: 11, body: encodeASCIIBytes('[1 0 0 1 30 0]') },
+		buildPDFStreamObject(
+			12,
+			'/Type /XObject /Subtype /Form /BBox [0 0 100 100]',
+			encodeASCIIBytes('BT /F1 10 Tf 0 0 Td (B) Tj ET'),
+		),
+		buildPDFStreamObject(
+			13,
+			'/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix 11 0 R',
+			encodeASCIIBytes('BT /F1 10 Tf 0 0 Td (Moved) Tj ET'),
+		),
 		{ id: 6, body: encodeASCIIBytes('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>') },
 		{
 			id: 7,
@@ -172,6 +188,36 @@ describe('PDFPageAnalyzer', () => {
 		expect(box?.[0]).toBeCloseTo(10)
 		const loop = await createPDFPageAnalyzer(await document.page(6)).profile()
 		expect(loop.paths).toBe(PDF_MAX_FORM_DEPTH)
+	})
+
+	it('keeps content stream order across a form XObject and reads an indirect /Matrix', async () => {
+		const document = await createPDFDocument(ANALYZER_PDF)
+		// Three glyphs at one position: only the mark order separates them, so the text reads in stream order.
+		const ordered = await createPDFPageAnalyzer(await document.page(9)).text()
+		expect(renderPDFText(ordered)).toBe('ABC')
+		const moved = await createPDFPageAnalyzer(await document.page(10)).text()
+		expect(renderPDFText(moved)).toBe('Moved')
+		expect(moved.blocks[0]?.box[0]).toBeCloseTo(30)
+	})
+
+	it('refuses a page without a positive extent with FORMAT', async () => {
+		const page = await (await createPDFDocument(buildSimpleBlankPDF())).page(0)
+		const flat = createPDFPageAnalyzer({
+			index: page.index,
+			number: page.number,
+			reference: page.reference,
+			mediaBox: page.mediaBox,
+			cropBox: page.cropBox,
+			width: 0,
+			height: page.height,
+			rotate: page.rotate,
+			dictionary: page.dictionary,
+			document: page.document,
+			resources: (signal) => page.resources(signal),
+			contents: (signal) => page.contents(signal),
+		})
+		const refused = await flat.profile().catch((error: unknown) => error)
+		expect(isPDFError(refused) ? refused.code : undefined).toBe('FORMAT')
 	})
 
 	it('counts unmapped composite codes and an inline image half covering the page', async () => {

@@ -9,7 +9,6 @@ import type {
 	PDFDrawCommand,
 	PDFFillRule,
 	PDFGraphicsState,
-	PDFMatrix,
 	PDFObject,
 	PDFOutline,
 	PDFPageInterface,
@@ -30,7 +29,6 @@ import {
 	PDF_MAX_GRAPHICS_DEPTH,
 	PDF_SCAN_INITIAL,
 	PDF_SCAN_SAFE_OPERATORS,
-	PDF_STANDARD_GLYPH_STROKES,
 	PDF_TEXT_INITIAL,
 	PDF_WINANSI_UNICODE,
 } from '../constants.js'
@@ -39,30 +37,33 @@ import { PDFFontProgram } from '../fonts/PDFFontProgram.js'
 import {
 	advancePDFScan,
 	advancePDFText,
+	applyPDFFormMatrix,
 	buildPDFClipRegion,
 	buildPDFDecodedImage,
+	checkPDFPageExtent,
 	checkPDFSignal,
 	compositePDFImageIntoStrip,
 	computePDFPageTransform,
 	convertPDFColorToRGB,
 	encodePDFPNG,
+	extractPDFStandardContours,
+	flattenPDFCubic,
+	flattenPDFOutline,
 	groupPDFContentTokens,
 	measurePDFContours,
 	measurePDFUnitSquare,
 	multiplyPDFMatrix,
 	popPDFNumbers,
 	rasterizePDFContoursIntoStrip,
-	readPDFColorSpace,
 	readPDFLastNumber,
-	readPDFObject,
-	readPDFResources,
 	renderPDFReceivedValue,
 	strokePDFContours,
 	transformPDFPoint,
 } from '../helpers.js'
 import { PDFJPEGDecoder } from '../images/PDFJPEGDecoder.js'
 import { parsePDFBox, parsePDFColorSpace, parsePDFContentTokens } from '../parsers.js'
-import { isPDFDict, isPDFName, isPDFPositiveInteger, isPDFRef, isPDFStream } from '../validators.js'
+import { readPDFColorSpace, readPDFObject, readPDFResources } from '../shapers.js'
+import { isPDFDict, isPDFName, isPDFPositiveInteger, isPDFStream } from '../validators.js'
 
 /**
  * Interprets a page's content streams and rasterizes its vector, text, and image commands in strips.
@@ -91,10 +92,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	readonly #gsStack: PDFGraphicsState[] = []
 	readonly #outlineCache = new Map<string, PDFOutline>()
 	readonly #bundles = new WeakMap<PDFDict, PDFResourceBundle>()
-	readonly #standardStrokes: ReadonlyMap<
-		number,
-		ReadonlyArray<ReadonlyArray<readonly [number, number]>>
-	> = new Map(PDF_STANDARD_GLYPH_STROKES)
 	#prepared: Promise<void> | undefined = undefined
 	#gs: PDFGraphicsState
 	#text: PDFTextState = PDF_TEXT_INITIAL
@@ -112,7 +109,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	 *
 	 * @param page - Resolved PDF page handle
 	 * @param options - Raster width and height in pixels and strip height in rows
-	 * @throws {@link PDFError} With `FORMAT` when `width`, `height`, or `rows` is not a positive integer
+	 * @throws {@link PDFError} With `FORMAT` when `width`, `height`, or `rows` is not a positive integer, or the page has no positive finite extent
 	 */
 	constructor(page: PDFPageInterface, options: PDFPageRendererOptions) {
 		const { width, height, rows } = options
@@ -126,6 +123,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				{ code: 'FORMAT', context: { width, height, rows } },
 			)
 		}
+		checkPDFPageExtent(page.width, page.height)
 		this.#page = page
 		this.#document = page.document
 		this.#width = width
@@ -274,10 +272,15 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		if (scanned.count !== 1) return undefined
 		const imageCtm = scanned.drawn
 
-		const xobjEntry =
-			scanned.inline !== undefined
-				? scanned.inline
-				: await this.#resolvePageImageXObject(page, resources, scanned.name, signal)
+		const xobjects =
+			scanned.inline === undefined
+				? await readPDFObject(this.#document, resources?.get('XObject'), signal)
+				: null
+		const named =
+			isPDFDict(xobjects) && scanned.name !== undefined
+				? await readPDFObject(this.#document, xobjects.get(scanned.name), signal)
+				: null
+		const xobjEntry = scanned.inline ?? (isPDFStream(named) ? named : undefined)
 		if (xobjEntry === undefined) return undefined
 		const subtype = xobjEntry.dictionary.get('Subtype')
 		if (scanned.inline === undefined && (!isPDFName(subtype) || subtype.value !== 'Image')) {
@@ -505,6 +508,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		signal?: AbortSignal,
 	): Promise<void> {
 		if (depth > PDF_MAX_FORM_DEPTH) return
+		checkPDFSignal(signal, 'Interpreting PDF page content')
 		const bundle = await this.#resolveResourcesBundle(resources, signal)
 		for (const step of groupPDFContentTokens(parsePDFContentTokens(bytes))) {
 			this.#text = advancePDFText(this.#text, step, bundle.fonts)
@@ -686,21 +690,12 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 							if (decoded !== undefined) this.#emitImage(decoded)
 						} else if (isPDFName(subtype) && subtype.value === 'Form') {
 							this.#saveGraphics()
-							const formMatObj = xobj.dictionary.get('Matrix')
-							if (Array.isArray(formMatObj) && formMatObj.length === 6) {
-								const m = formMatObj.map((v) => (isFiniteNumber(v) ? v : 0))
-								this.#gs = {
-									...this.#gs,
-									ctm: multiplyPDFMatrix(this.#gs.ctm, [
-										m[0] ?? 1,
-										m[1] ?? 0,
-										m[2] ?? 0,
-										m[3] ?? 1,
-										m[4] ?? 0,
-										m[5] ?? 0,
-									]),
-								}
-							}
+							const formMatrix = await readPDFObject(
+								this.#document,
+								xobj.dictionary.get('Matrix'),
+								signal,
+							)
+							this.#gs = { ...this.#gs, ctm: applyPDFFormMatrix(this.#gs.ctm, formMatrix) }
 							const bbox = parsePDFBox(xobj.dictionary.get('BBox') ?? null)
 							if (bbox !== undefined) {
 								const rectContour: PDFContour = [
@@ -791,19 +786,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const p1 = transformPDFPoint(this.#gs.ctm, x1, y1)
 		const p2 = transformPDFPoint(this.#gs.ctm, x2, y2)
 		const p3 = transformPDFPoint(this.#gs.ctm, x3, y3)
-		this.#flattenCubic(
-			p0[0],
-			p0[1],
-			p1[0],
-			p1[1],
-			p2[0],
-			p2[1],
-			p3[0],
-			p3[1],
-			0.15,
-			0,
-			this.#curContour,
-		)
+		this.#curContour.push(...flattenPDFCubic(p0, p1, p2, p3, 0.15))
 		this.#curX = x3
 		this.#curY = y3
 	}
@@ -869,9 +852,9 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			const outline = this.#getGlyphOutline(style.font, font, code)
 			const contours =
 				outline.length > 0
-					? this.#flattenOutline(outline, textMat, 0.12)
+					? flattenPDFOutline(outline, textMat, 0.12)
 					: font.program === undefined
-						? this.#extractStandardContours(
+						? extractPDFStandardContours(
 								font.codeToUnicode.get(code) ?? PDF_WINANSI_UNICODE[code] ?? code,
 								textMat,
 								glyph.width,
@@ -946,158 +929,5 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			clips: this.#gs.clips,
 			bounds: [Math.floor(box[0]), Math.floor(box[1]), Math.ceil(box[2]), Math.ceil(box[3])],
 		})
-	}
-
-	// Builds stroked filled contours for a printable ASCII code point from Standard-14 stroke tables.
-	#extractStandardContours(
-		codePoint: number,
-		matrix: PDFMatrix,
-		advanceEm: number,
-	): readonly PDFContour[] {
-		const strokes = this.#standardStrokes.get(codePoint)
-		if (strokes === undefined) return []
-		const widthFactor = Math.max(0.35, Math.min(1.1, advanceEm))
-		const transformed = strokes.map((poly) =>
-			poly.map(([gx, gy]) => transformPDFPoint(matrix, gx * widthFactor, gy)),
-		)
-		const strokePx = Math.max(0.75, Math.hypot(matrix[0], matrix[1]) * 0.085)
-		return strokePDFContours(transformed, strokePx, 1, 1, 4, [], 0, false)
-	}
-
-	// Flattens a quadratic Bézier curve adaptively into `out` within pixel flatness `tolerance`.
-	#flattenQuadratic(
-		p0x: number,
-		p0y: number,
-		p1x: number,
-		p1y: number,
-		p2x: number,
-		p2y: number,
-		tolerance: number,
-		depth: number,
-		out: PDFPoint[],
-	): void {
-		const midChordX = (p0x + p2x) * 0.5
-		const midChordY = (p0y + p2y) * 0.5
-		const qx = (p0x + 2 * p1x + p2x) * 0.25
-		const qy = (p0y + 2 * p1y + p2y) * 0.25
-		if (depth >= 6 || Math.hypot(qx - midChordX, qy - midChordY) <= tolerance) {
-			out.push([p2x, p2y])
-			return
-		}
-		const m01x = (p0x + p1x) * 0.5
-		const m01y = (p0y + p1y) * 0.5
-		const m12x = (p1x + p2x) * 0.5
-		const m12y = (p1y + p2y) * 0.5
-		this.#flattenQuadratic(p0x, p0y, m01x, m01y, qx, qy, tolerance, depth + 1, out)
-		this.#flattenQuadratic(qx, qy, m12x, m12y, p2x, p2y, tolerance, depth + 1, out)
-	}
-
-	// Flattens a cubic Bézier curve adaptively into `out` within pixel flatness `tolerance`.
-	#flattenCubic(
-		p0x: number,
-		p0y: number,
-		p1x: number,
-		p1y: number,
-		p2x: number,
-		p2y: number,
-		p3x: number,
-		p3y: number,
-		tolerance: number,
-		depth: number,
-		out: PDFPoint[],
-	): void {
-		const dx = p3x - p0x
-		const dy = p3y - p0y
-		const d2 = Math.abs((p1x - p3x) * dy - (p1y - p3y) * dx)
-		const d3 = Math.abs((p2x - p3x) * dy - (p2y - p3y) * dx)
-		const lenSq = dx * dx + dy * dy
-		if (depth >= 6 || (d2 + d3) * (d2 + d3) <= tolerance * tolerance * (lenSq + 1)) {
-			out.push([p3x, p3y])
-			return
-		}
-		const p01x = (p0x + p1x) * 0.5
-		const p01y = (p0y + p1y) * 0.5
-		const p12x = (p1x + p2x) * 0.5
-		const p12y = (p1y + p2y) * 0.5
-		const p23x = (p2x + p3x) * 0.5
-		const p23y = (p2y + p3y) * 0.5
-		const p012x = (p01x + p12x) * 0.5
-		const p012y = (p01y + p12y) * 0.5
-		const p123x = (p12x + p23x) * 0.5
-		const p123y = (p12y + p23y) * 0.5
-		const midX = (p012x + p123x) * 0.5
-		const midY = (p012y + p123y) * 0.5
-		this.#flattenCubic(p0x, p0y, p01x, p01y, p012x, p012y, midX, midY, tolerance, depth + 1, out)
-		this.#flattenCubic(midX, midY, p123x, p123y, p23x, p23y, p3x, p3y, tolerance, depth + 1, out)
-	}
-
-	// Transforms and adaptively flattens a {@link PDFOutline} into pixel-space polyline contours.
-	#flattenOutline(outline: PDFOutline, matrix: PDFMatrix, tolerance = 0.15): readonly PDFContour[] {
-		const contours: PDFContour[] = []
-		let current: PDFPoint[] = []
-		let curX = 0
-		let curY = 0
-		for (let i = 0; i < outline.length; i += 1) {
-			const seg = outline[i]
-			if (seg === undefined) continue
-			if (seg.command === 'M') {
-				if (current.length >= 3) contours.push(current)
-				const pt = transformPDFPoint(matrix, seg.x, seg.y)
-				curX = pt[0]
-				curY = pt[1]
-				current = [pt]
-			} else if (seg.command === 'L') {
-				const pt = transformPDFPoint(matrix, seg.x, seg.y)
-				curX = pt[0]
-				curY = pt[1]
-				current.push(pt)
-			} else if (seg.command === 'Q') {
-				const c1 = transformPDFPoint(matrix, seg.x1, seg.y1)
-				const end = transformPDFPoint(matrix, seg.x, seg.y)
-				this.#flattenQuadratic(curX, curY, c1[0], c1[1], end[0], end[1], tolerance, 0, current)
-				curX = end[0]
-				curY = end[1]
-			} else if (seg.command === 'C') {
-				const c1 = transformPDFPoint(matrix, seg.x1, seg.y1)
-				const c2 = transformPDFPoint(matrix, seg.x2, seg.y2)
-				const end = transformPDFPoint(matrix, seg.x, seg.y)
-				this.#flattenCubic(
-					curX,
-					curY,
-					c1[0],
-					c1[1],
-					c2[0],
-					c2[1],
-					end[0],
-					end[1],
-					tolerance,
-					0,
-					current,
-				)
-				curX = end[0]
-				curY = end[1]
-			} else if (seg.command === 'Z') {
-				if (current.length >= 3) contours.push(current)
-				current = []
-			}
-		}
-		if (current.length >= 3) contours.push(current)
-		return contours
-	}
-
-	// Resolves a named `/Image` XObject stream from a page's `/Resources` dictionary.
-	async #resolvePageImageXObject(
-		page: PDFPageInterface,
-		resources: PDFDict | undefined,
-		imageName: string | undefined,
-		signal?: AbortSignal,
-	): Promise<PDFStream | undefined> {
-		if (resources === undefined || imageName === undefined) return undefined
-		const rawXObjs = resources.get('XObject')
-		const xobjDict = isPDFRef(rawXObjs) ? await page.document.resolve(rawXObjs, signal) : rawXObjs
-		if (!isPDFDict(xobjDict)) return undefined
-		const rawRef = xobjDict.get(imageName)
-		const resolved = isPDFRef(rawRef) ? await page.document.resolve(rawRef, signal) : rawRef
-		return isPDFStream(resolved) ? resolved : undefined
 	}
 }

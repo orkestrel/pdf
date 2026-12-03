@@ -409,6 +409,90 @@ describe('PDFPageRenderer', () => {
 		await expect(pastCap?.render()).rejects.toMatchObject({ code: 'LIMIT' })
 	})
 
+	it('applies a form XObject /Matrix stored as an indirect object', async () => {
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 8] /Resources << /XObject << /Fm1 5 0 R >> >> /Contents 4 0 R >>',
+					),
+				},
+				buildPDFStreamObject(4, '', encodeASCIIBytes('/Fm1 Do\n')),
+				buildPDFStreamObject(
+					5,
+					'/Type /XObject /Subtype /Form /BBox [0 0 16 8] /Matrix 6 0 R',
+					encodeASCIIBytes('1 0 0 rg\n0 0 4 4 re f\n'),
+				),
+				{ id: 6, body: encodeASCIIBytes('[1 0 0 1 8 0]') },
+			],
+			1,
+		)
+		const page = await (await createPDFDocument(pdf)).page(0)
+		const raster = await createPDFPageRenderer(page, { width: 16, height: 8 }).render()
+		const sampled = [
+			[1, 6],
+			[9, 6],
+		].map(([x = 0, y = 0]) =>
+			Array.from(raster.pixels.slice((y * 16 + x) * 3, (y * 16 + x) * 3 + 3)),
+		)
+		expect(sampled).toStrictEqual([
+			[255, 255, 255],
+			[255, 0, 0],
+		])
+	})
+
+	it('refuses a page without a positive extent and stops interpreting once the signal aborts after the read', async () => {
+		const page = await (await createPDFDocument(buildSimpleBlankPDF())).page(0)
+		expect(
+			captureThrown(
+				() =>
+					new PDFPageRenderer(
+						{
+							index: page.index,
+							number: page.number,
+							reference: page.reference,
+							mediaBox: page.mediaBox,
+							cropBox: page.cropBox,
+							width: page.width,
+							height: 0,
+							rotate: page.rotate,
+							dictionary: page.dictionary,
+							document: page.document,
+							resources: (signal) => page.resources(signal),
+							contents: (signal) => page.contents(signal),
+						},
+						{ width: 8, height: 8, rows: 8 },
+					),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		const controller = new AbortController()
+		const renderer = new PDFPageRenderer(
+			{
+				index: page.index,
+				number: page.number,
+				reference: page.reference,
+				mediaBox: page.mediaBox,
+				cropBox: page.cropBox,
+				width: page.width,
+				height: page.height,
+				rotate: page.rotate,
+				dictionary: page.dictionary,
+				document: page.document,
+				resources: (signal) => page.resources(signal),
+				contents: async (signal) => {
+					const bytes = await page.contents(signal)
+					controller.abort()
+					return bytes
+				},
+			},
+			{ width: 8, height: 8, rows: 8 },
+		)
+		await expect(renderer.render(controller.signal)).rejects.toMatchObject({ code: 'ABORT' })
+	})
+
 	it('paints a form XObject drawn twice from the same resources', async () => {
 		const pdf = buildClassicPDF(
 			[

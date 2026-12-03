@@ -16,10 +16,12 @@ import {
 	parsePDFDecodeParms,
 	parsePDFHeader,
 	parsePDFHexBytes,
+	parsePDFHexDigit,
 	parsePDFHexString,
 	parsePDFIndirectObject,
 	parsePDFInlineImage,
 	parsePDFLiteralString,
+	parsePDFName,
 	parsePDFObjectStreamSlices,
 	parsePDFRangeResponse,
 	parsePDFStartXRef,
@@ -798,5 +800,52 @@ describe('parsePDFCIDWidths', () => {
 	it('caps a range at 65 536 CIDs and gives an inverted range none', () => {
 		expect(parsePDFCIDWidths([0, 1_000_000, 500]).size).toBe(65_536)
 		expect(parsePDFCIDWidths([10, 5, 500]).size).toBe(0)
+	})
+
+	it('reads a range ahead of an array and keeps the numbers a run leaves for the array', () => {
+		expect([...parsePDFCIDWidths([1, 2, 3, 4, [700, 800]])]).toStrictEqual([
+			[1, 3],
+			[2, 3],
+			[4, 700],
+			[5, 800],
+		])
+		expect([...parsePDFCIDWidths([1, 2, 3, [700]])]).toStrictEqual([
+			[1, 3],
+			[2, 3],
+		])
+		expect([...parsePDFCIDWidths([[700], 5, 6, 7, 9])]).toStrictEqual([
+			[5, 7],
+			[6, 7],
+		])
+	})
+})
+
+describe('parsePDFHexDigit', () => {
+	it('maps upper- and lowercase hex digits and refuses other bytes', () => {
+		expect(parsePDFHexDigit(48)).toBe(0)
+		expect(parsePDFHexDigit(70)).toBe(15)
+		expect(parsePDFHexDigit(102)).toBe(15)
+		expect(parsePDFHexDigit(71)).toBeUndefined()
+		expect(parsePDFHexDigit(Number.NaN)).toBeUndefined()
+	})
+})
+
+describe('parsePDFName', () => {
+	it('reads a name up to a delimiter, decodes #xx escapes, and refuses a malformed escape with FORMAT', () => {
+		expect(parsePDFName(encodeASCIIBytes('/A#20B rest'), 0)).toStrictEqual([
+			{ category: 'name', value: 'A B' },
+			6,
+		])
+		expect(parsePDFName(encodeASCIIBytes('/Name(x)'), 0)).toStrictEqual([
+			{ category: 'name', value: 'Name' },
+			5,
+		])
+		expect(parsePDFName(encodeASCIIBytes('/'), 0)).toStrictEqual([
+			{ category: 'name', value: '' },
+			1,
+		])
+		expect(captureThrown(() => parsePDFName(encodeASCIIBytes('/A#2'), 0))).toMatchObject({
+			code: 'FORMAT',
+		})
 	})
 })

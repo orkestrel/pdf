@@ -15,7 +15,7 @@ import type {
 	PDFXRefEntry,
 	PDFXRefSection,
 } from './types.js'
-import { decodeLatin1 } from '@orkestrel/codec'
+import { decodeLatin1, decodeUTF8 } from '@orkestrel/codec'
 import { isFiniteNumber } from '@orkestrel/contract'
 import {
 	PDF_CFF_STANDARD_STRINGS,
@@ -30,9 +30,7 @@ import { PDFError } from './errors.js'
 import {
 	decryptPDFType1Cipher,
 	findPDFCMapRunEnd,
-	parsePDFHexDigit,
 	readPDFBigEndianUint,
-	readPDFName,
 	scanPDFCMapTokens,
 	skipPDFTrivia,
 } from './helpers.js'
@@ -239,6 +237,93 @@ export function parsePDFLiteralString(
 }
 
 /**
+ * Parses a single hexadecimal digit byte into its 0..15 nibble value.
+ *
+ * @param byte - ASCII byte code
+ * @returns Nibble value `0..15`, or `undefined` when not a hexadecimal digit
+ *
+ * @example
+ * ```ts
+ * parsePDFHexDigit(65) // 10
+ * parsePDFHexDigit(71) // undefined
+ * ```
+ */
+export function parsePDFHexDigit(byte: number): number | undefined {
+	if (byte >= 48 && byte <= 57) return byte - 48
+	if (byte >= 65 && byte <= 70) return byte - 55
+	if (byte >= 97 && byte <= 102) return byte - 87
+	return undefined
+}
+
+/**
+ * Parses a PDF `/Name` token starting at its leading `/` byte.
+ *
+ * @param bytes - Source byte buffer
+ * @param offset - Byte offset of the `/` delimiter
+ * @returns Tuple `[nameObject, nextOffset]`
+ * @throws {@link PDFError} When a `#XX` hex escape in the name is malformed
+ *
+ * @example
+ * ```ts
+ * parsePDFName(new TextEncoder().encode('/A#20B '), 0) // [{ category: 'name', value: 'A B' }, 6]
+ * ```
+ */
+export function parsePDFName(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [value: PDFObject, nextOffset: number] {
+	const rawBytes: number[] = []
+	let end = offset + 1
+	let skip = 0
+	for (let step = offset + 1; step < bytes.length; step += 1) {
+		if (skip > 0) {
+			skip -= 1
+			continue
+		}
+		const b = bytes[step] ?? 0
+		if (
+			b === 0 ||
+			b === 9 ||
+			b === 10 ||
+			b === 12 ||
+			b === 13 ||
+			b === 32 ||
+			b === 40 ||
+			b === 41 ||
+			b === 60 ||
+			b === 62 ||
+			b === 91 ||
+			b === 93 ||
+			b === 123 ||
+			b === 125 ||
+			b === 47 ||
+			b === 37
+		) {
+			break
+		}
+		if (b === 35) {
+			const hi = parsePDFHexDigit(bytes[step + 1] ?? -1)
+			const lo = parsePDFHexDigit(bytes[step + 2] ?? -1)
+			if (hi === undefined || lo === undefined) {
+				throw new PDFError(`Malformed hex escape in PDF name at offset ${step}.`, {
+					code: 'FORMAT',
+					context: { offset: step },
+				})
+			}
+			rawBytes.push((hi << 4) | lo)
+			skip = 2
+			end = step + 3
+		} else {
+			rawBytes.push(b)
+			end = step + 1
+		}
+	}
+	const raw = new Uint8Array(rawBytes)
+	const value = decodeUTF8(raw) ?? decodeLatin1(raw)
+	return [{ category: 'name', value }, end]
+}
+
+/**
  * Parses a PDF hex string `<...>` starting at its opening `<` byte.
  *
  * @param bytes - Source byte buffer
@@ -318,7 +403,7 @@ export function parsePDFValue(
 	const start = skipPDFTrivia(bytes, offset)
 	if (start >= bytes.length) return undefined
 	const first = bytes[start] ?? 0
-	if (first === 47) return readPDFName(bytes, start)
+	if (first === 47) return parsePDFName(bytes, start)
 	if (first === 40) return parsePDFLiteralString(bytes, start)
 	if (first === 60 && bytes[start + 1] === 60) {
 		const entries = new Map<string, PDFObject>()
@@ -1086,7 +1171,7 @@ export function parsePDFContentArray(
 			items.push({ category: 'bytes', value: hex[0] })
 			cursor = hex[1]
 		} else if (ch === 47) {
-			const name = readPDFName(bytes, next)
+			const name = parsePDFName(bytes, next)
 			if (isPDFName(name[0])) items.push({ category: 'name', value: name[0].value })
 			cursor = name[1]
 		} else if (ch === 91) {
@@ -1260,7 +1345,7 @@ export function parsePDFContentTokens(bytes: Uint8Array): readonly PDFContentTok
 			tokens.push(arr[0])
 			cursor = arr[1]
 		} else if (b === 47) {
-			const name = readPDFName(bytes, start)
+			const name = parsePDFName(bytes, start)
 			if (isPDFName(name[0])) tokens.push({ category: 'name', value: name[0].value })
 			cursor = name[1]
 		} else {
@@ -1885,25 +1970,28 @@ export function parsePDFGlyphName(name: string): number | undefined {
  */
 export function parsePDFCIDWidths(value: PDFObject): ReadonlyMap<number, number> {
 	if (!Array.isArray(value)) return new Map()
-	const groups: Array<ReadonlyArray<readonly [cid: number, width: number]>> = []
-	value.reduce<readonly number[]>((pending, item) => {
-		if (Array.isArray(item)) {
-			const first = pending.at(-1)
-			if (first !== undefined) {
-				groups.push(
-					item.flatMap((width, offset) =>
-						isFiniteNumber(width) ? [[first + offset, width] as const] : [],
-					),
-				)
-			}
-			return []
-		}
-		if (!isFiniteNumber(item)) return []
-		const [first, last, width] = [...pending, item]
-		if (first === undefined || last === undefined || width === undefined) return [...pending, item]
-		const count = Math.max(0, Math.floor(Math.min(first + 65_535, last) - first) + 1)
-		groups.push(Array.from({ length: count }, (_, offset) => [first + offset, width] as const))
-		return []
-	}, [])
-	return new Map(groups.flat())
+	// A run of numbers ends at the next array or other non-number entry, or at the end of `/W`.
+	const stops = [
+		...value.flatMap((item, index) => (isFiniteNumber(item) ? [] : [index])),
+		value.length,
+	]
+	return new Map(
+		stops.flatMap((stop, position) => {
+			const run = value.slice((stops[position - 1] ?? -1) + 1, stop).filter(isFiniteNumber)
+			const ranges = Array.from({ length: Math.floor(run.length / 3) }, (_slot, index) => {
+				const [first = 0, last = 0, width = 0] = run.slice(index * 3, index * 3 + 3)
+				const count = Math.max(0, Math.floor(Math.min(first + 65_535, last) - first) + 1)
+				return Array.from({ length: count }, (_cid, offset) => [first + offset, width] as const)
+			}).flat()
+			const next = value[stop]
+			const start = run.length % 3 === 0 ? undefined : run.at(-1)
+			const listed =
+				Array.isArray(next) && start !== undefined
+					? next.flatMap((width, offset) =>
+							isFiniteNumber(width) ? [[start + offset, width] as const] : [],
+						)
+					: []
+			return [...ranges, ...listed]
+		}),
+	)
 }

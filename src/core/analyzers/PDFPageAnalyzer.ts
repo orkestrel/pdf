@@ -12,22 +12,21 @@ import type {
 	PDFTextLayoutOptions,
 	PDFTextPage,
 } from '../types.js'
-import { isFiniteNumber } from '@orkestrel/contract'
 import { PDF_MAX_FORM_DEPTH, PDF_TEXT_INITIAL } from '../constants.js'
 import { PDFFontProgram } from '../fonts/PDFFontProgram.js'
 import {
 	advancePDFAnalysis,
+	applyPDFFormMatrix,
+	checkPDFPageExtent,
 	checkPDFSignal,
 	collectPDFTextBlocks,
 	computePDFPageAnalysis,
 	computePDFPageTransform,
 	groupPDFContentTokens,
-	multiplyPDFMatrix,
-	readPDFObject,
-	readPDFResources,
 	resolvePDFTextLayout,
 } from '../helpers.js'
 import { parsePDFContentTokens } from '../parsers.js'
+import { readPDFObject, readPDFResources } from '../shapers.js'
 import { isPDFDict } from '../validators.js'
 
 /**
@@ -109,6 +108,7 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 	// Reads the page content and resources and interprets them into text runs and a profile.
 	async #analyzePage(signal: AbortSignal | undefined): Promise<PDFPageAnalysis> {
 		const page = this.#page
+		checkPDFPageExtent(page.width, page.height)
 		const resources = await page.resources(signal)
 		const content = await page.contents(signal)
 		const start: PDFAnalysisState = {
@@ -136,42 +136,32 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 		for (const step of groupPDFContentTokens(parsePDFContentTokens(bytes))) {
 			states.push(advancePDFAnalysis(states.at(-1) ?? start, step, bundle))
 		}
-		const marks = states.flatMap((state) => state.marks)
-		const nested: Array<readonly PDFPageMark[]> = []
-		for (const mark of marks) {
+		// Each mark is followed by the marks of the form it invokes, which keeps content stream order.
+		const ordered: Array<readonly PDFPageMark[]> = []
+		for (const mark of states.flatMap((state) => state.marks)) {
+			ordered.push([mark])
 			if (mark.category !== 'form') continue
-			const matrix = mark.stream.dictionary.get('Matrix')
-			const values =
-				Array.isArray(matrix) && matrix.length === 6
-					? matrix.map((value) => (isFiniteNumber(value) ? value : 0))
-					: undefined
-			const ctm =
-				values === undefined
-					? mark.ctm
-					: multiplyPDFMatrix(mark.ctm, [
-							values[0] ?? 1,
-							values[1] ?? 0,
-							values[2] ?? 0,
-							values[3] ?? 1,
-							values[4] ?? 0,
-							values[5] ?? 0,
-						])
+			const matrix = await readPDFObject(
+				this.#document,
+				mark.stream.dictionary.get('Matrix'),
+				signal,
+			)
 			const own = await readPDFObject(
 				this.#document,
 				mark.stream.dictionary.get('Resources'),
 				signal,
 			)
-			nested.push(
+			ordered.push(
 				await this.#interpretStream(
 					this.#document.decode(mark.stream),
 					isPDFDict(own) ? own : resources,
-					{ ctm, stack: [], text: mark.text, marks: [] },
+					{ ctm: applyPDFFormMatrix(mark.ctm, matrix), stack: [], text: mark.text, marks: [] },
 					depth + 1,
 					signal,
 				),
 			)
 		}
-		return [...marks, ...nested.flat()]
+		return ordered.flat()
 	}
 
 	// Reads a resource dictionary once per pass, so repeated forms reuse its fonts and images.

@@ -2980,6 +2980,19 @@ export const PDF_STANDARD_GLYPH_STROKES: ReadonlyArray<
 ])
 
 /**
+ * Maps printable ASCII code points to their {@link PDF_STANDARD_GLYPH_STROKES} polylines for constant-time lookup.
+ *
+ * @example
+ * ```ts
+ * PDF_STANDARD_STROKES.get(65)?.length // 2
+ * ```
+ */
+export const PDF_STANDARD_STROKES: ReadonlyMap<
+	number,
+	ReadonlyArray<ReadonlyArray<readonly [number, number]>>
+> = Object.freeze(new Map(PDF_STANDARD_GLYPH_STROKES))
+
+/**
  * Maps Adobe Glyph List names to Unicode code points for constant-time lookup.
  *
  * @example
