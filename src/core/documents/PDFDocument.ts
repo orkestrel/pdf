@@ -1,5 +1,4 @@
 import type {
-	PDFBox,
 	PDFDict,
 	PDFDocumentInterface,
 	PDFDocumentOptions,
@@ -17,7 +16,6 @@ import type {
 	PDFXRefSection,
 } from '../types.js'
 import { decodeLatin1 } from '@orkestrel/codec'
-import { isFiniteNumber } from '@orkestrel/contract'
 import {
 	PDF_HEADER_SCAN_BYTES,
 	PDF_OBJECT_STREAM_CACHE_LIMIT,
@@ -28,7 +26,13 @@ import {
 } from '../constants.js'
 import { PDFError } from '../errors.js'
 import { PDFInflater } from '../filters/PDFInflater.js'
-import { checkPDFSignal, resolvePDFLimits } from '../helpers.js'
+import {
+	checkPDFSignal,
+	intersectPDFBox,
+	normalizePDFRotate,
+	resolvePDFLimits,
+	validatePDFBox,
+} from '../helpers.js'
 import {
 	parsePDFBox,
 	parsePDFHeader,
@@ -375,16 +379,13 @@ export class PDFDocument implements PDFDocumentInterface {
 					context: { index: pageIndex },
 				})
 			}
-			const mediaBox = this.#validateBox(
+			const mediaBox = validatePDFBox(
 				nextInherited.mediaBox ?? [0, 0, 612, 792],
 				this.#limits.extent,
 			)
 			const cropBox =
 				nextInherited.cropBox !== undefined
-					? this.#intersectBox(
-							mediaBox,
-							this.#validateBox(nextInherited.cropBox, this.#limits.extent),
-						)
+					? intersectPDFBox(mediaBox, validatePDFBox(nextInherited.cropBox, this.#limits.extent))
 					: mediaBox
 			const rotate = nextInherited.rotate ?? 0
 			return new PDFPage(this, {
@@ -558,7 +559,7 @@ export class PDFDocument implements PDFDocumentInterface {
 		}
 		const rawRotate = node.get('Rotate')
 		const resolvedRotate = isPDFRef(rawRotate) ? await this.resolve(rawRotate, signal) : rawRotate
-		const rotate = this.#normalizeRotate(resolvedRotate, inherited.rotate ?? 0)
+		const rotate = normalizePDFRotate(resolvedRotate, inherited.rotate ?? 0)
 		const resources = node.get('Resources') ?? inherited.resources
 		return {
 			...(mediaBox !== undefined ? { mediaBox } : {}),
@@ -602,57 +603,6 @@ export class PDFDocument implements PDFDocumentInterface {
 			this.#objectStreamCache.delete(oldest)
 		}
 		this.#objectStreamCache.set(id, value)
-	}
-
-	// Validates that a {@link PDFBox} has positive extent and stays within `maxExtent`.
-	#validateBox(box: PDFBox, maxExtent: number): PDFBox {
-		const width = box[2] - box[0]
-		const height = box[3] - box[1]
-		if (!(width > 0 && height > 0)) {
-			throw new PDFError(`Invalid non-positive PDF page box dimensions ${width}x${height}.`, {
-				code: 'FORMAT',
-				context: { box },
-			})
-		}
-		if (width > maxExtent || height > maxExtent) {
-			throw new PDFError(
-				`PDF page box extent ${width}x${height} exceeds limit of ${maxExtent} pt.`,
-				{
-					code: 'LIMIT',
-					context: { width, height, maxExtent },
-				},
-			)
-		}
-		return box
-	}
-
-	// Intersects `/CropBox` with `/MediaBox` and validates the resulting rectangle.
-	#intersectBox(mediaBox: PDFBox, cropBox: PDFBox): PDFBox {
-		const clipped: PDFBox = [
-			Math.max(mediaBox[0], cropBox[0]),
-			Math.max(mediaBox[1], cropBox[1]),
-			Math.min(mediaBox[2], cropBox[2]),
-			Math.min(mediaBox[3], cropBox[3]),
-		]
-		if (clipped[2] - clipped[0] <= 0 || clipped[3] - clipped[1] <= 0) {
-			throw new PDFError('PDF /CropBox intersection with /MediaBox is empty.', {
-				code: 'FORMAT',
-				context: { mediaBox, cropBox },
-			})
-		}
-		return clipped
-	}
-
-	// Normalizes a PDF `/Rotate` value to `0`, `90`, `180`, or `270`.
-	#normalizeRotate(value: PDFObject | undefined, fallback: number): number {
-		if (value === undefined) return fallback
-		if (!isFiniteNumber(value) || !Number.isInteger(value) || value % 90 !== 0) {
-			throw new PDFError(`Invalid PDF /Rotate value ${String(value)}.`, {
-				code: 'FORMAT',
-				context: { rotate: value },
-			})
-		}
-		return ((value % 360) + 360) % 360
 	}
 
 	// Reads an indirect object at `offset` from `source`, growing the read window if truncated before `endobj`.

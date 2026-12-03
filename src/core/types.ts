@@ -836,6 +836,21 @@ export type PDFPoint = readonly [x: number, y: number]
 export type PDFContour = readonly PDFPoint[]
 
 /**
+ * Holds one dash of a stroked path: the polyline it follows and whether it closes on itself.
+ *
+ * @example
+ * ```ts
+ * const dash: PDFDashedContour = { poly: [[0, 0], [3, 0]], closed: false }
+ * ```
+ */
+export interface PDFDashedContour {
+	/** Holds the polyline points the dash follows. */
+	readonly poly: PDFContour
+	/** Holds whether the polyline joins its last point back to its first. */
+	readonly closed: boolean
+}
+
+/**
  * Represents one vector outline command in font or path space.
  *
  * @example
@@ -932,6 +947,21 @@ export type PDFContentToken =
 			readonly dictionary: PDFDict
 			readonly raw: Uint8Array<ArrayBuffer>
 	  }
+
+/**
+ * Holds one content stream operator or inline image with the operands that precede it.
+ *
+ * @example
+ * ```ts
+ * const step: PDFContentStep = { token: { category: 'operator', value: 'rg' }, operands: [] }
+ * ```
+ */
+export interface PDFContentStep {
+	/** Holds the operator or inline image token that ends the step. */
+	readonly token: Extract<PDFContentToken, { readonly category: 'operator' | 'image' }>
+	/** Holds the operand tokens between the previous step and this one; an inline image takes none. */
+	readonly operands: readonly PDFContentToken[]
+}
 
 /**
  * Names the PDF fill rule that decides which points a path covers.

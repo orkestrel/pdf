@@ -1,16 +1,39 @@
-import type { PDFContentToken, PDFMatrix, PDFResolvedFont, PDFRasterStrip } from '@src/core'
+import type {
+	PDFBox,
+	PDFContentToken,
+	PDFContour,
+	PDFMatrix,
+	PDFObject,
+	PDFResolvedFont,
+	PDFRasterStrip,
+} from '@src/core'
 import {
+	accumulatePDFScanlineCoverage,
 	advancePDFScan,
+	applyPDFPNGPredictor,
+	applyPDFTIFFPredictor,
+	buildPDFCircleContour,
 	buildPDFInflateTable,
 	buildPDFJPEGHuffmanTable,
 	computePDFCFFSubrBias,
+	computePDFChromaRowPair,
+	computePDFJPEGIDCTBlock,
 	computePDFPageTransform,
+	dashPDFContours,
 	decryptPDFType1Cipher,
 	extendPDFJPEGValue,
 	fitPDFGridSides,
+	groupPDFContentTokens,
 	growPDFInflateOutput,
+	intersectPDFBox,
 	invertPDFMatrix,
+	measurePDFContours,
 	multiplyPDFMatrix,
+	normalizePDFRotate,
+	popPDFNumbers,
+	readPDFLastNumber,
+	readPDFTrueTypeCoords,
+	validatePDFBox,
 	parsePDFHexDigit,
 	PDF_SCAN_INITIAL,
 	PDF_SCAN_SAFE_OPERATORS,
@@ -642,5 +665,390 @@ describe('resolvePDFDashStart', () => {
 		expect(resolvePDFDashStart([3, 2], 5)).toStrictEqual({ index: 0, remaining: 3 })
 		expect(resolvePDFDashStart([3, 2], -1)).toStrictEqual({ index: 1, remaining: 1 })
 		expect(resolvePDFDashStart([0, 2], 0)).toStrictEqual({ index: 1, remaining: 2 })
+	})
+
+	it('falls back to the first slot for a pattern with no length or a non-finite phase', () => {
+		expect(resolvePDFDashStart([0, 0], 3)).toStrictEqual({ index: 0, remaining: 1e-4 })
+		expect(resolvePDFDashStart([], 3)).toStrictEqual({ index: 0, remaining: 1 })
+		expect(resolvePDFDashStart([3, 2], Number.POSITIVE_INFINITY)).toStrictEqual({
+			index: 0,
+			remaining: 3,
+		})
+	})
+
+	it('resolves a 50 000 element dash array under a very large phase without recursing', () => {
+		const pattern = Array.from({ length: 50_000 }, (_, index) => (index % 2 === 0 ? 2 : 1))
+		const started = performance.now()
+		const start = resolvePDFDashStart(pattern, 1e9)
+		expect(performance.now() - started).toBeLessThan(1000)
+		const cycle = 75_000
+		const phase = 1e9 % cycle
+		const walked = Math.floor(phase / 3) * 2
+		const into = phase - Math.floor(phase / 3) * 3
+		expect(start.index).toBe(into < 2 ? walked : walked + 1)
+		expect(start.remaining).toBeCloseTo(into < 2 ? 2 - into : 3 - into, 6)
+	})
+})
+
+describe('dashPDFContours', () => {
+	it('splits a line into dashes and carries the pattern across segments', () => {
+		const line: PDFContour = [
+			[0, 0],
+			[10, 0],
+		]
+		expect(dashPDFContours([line], [4, 2], 0, false)).toStrictEqual([
+			{
+				poly: [
+					[0, 0],
+					[4, 0],
+				],
+				closed: false,
+			},
+			{
+				poly: [
+					[6, 0],
+					[10, 0],
+				],
+				closed: false,
+			},
+		])
+		const bent: PDFContour = [
+			[0, 0],
+			[3, 0],
+			[3, 3],
+		]
+		const dashes = dashPDFContours([bent], [2, 1], 0, false)
+		expect(dashes).toHaveLength(2)
+		expect(dashes[0]?.poly).toStrictEqual([
+			[0, 0],
+			[2, 0],
+		])
+		expect(dashes[1]?.poly).toStrictEqual([
+			[3, 0],
+			[3, 2],
+		])
+	})
+
+	it('honors a dash phase that starts inside a gap', () => {
+		const line: PDFContour = [
+			[0, 0],
+			[10, 0],
+		]
+		const dashes = dashPDFContours([line], [4, 2], 4, false)
+		expect(dashes[0]?.poly[0]).toStrictEqual([2, 0])
+	})
+
+	it('returns the polylines unchanged for a pattern with no length', () => {
+		const line: PDFContour = [
+			[0, 0],
+			[10, 0],
+		]
+		expect(dashPDFContours([line], [0, 0], 0, true)).toStrictEqual([{ poly: line, closed: true }])
+	})
+
+	it('dashes a 50 000 element pattern over a long polyline in linear passes', () => {
+		const pattern = Array.from({ length: 50_000 }, (_, index) => (index % 2 === 0 ? 2 : 1))
+		const line: PDFContour = [
+			[0, 0],
+			[100, 0],
+		]
+		const dashes = dashPDFContours([line], pattern, 1e9, false)
+		expect(dashes.length).toBeGreaterThan(0)
+	})
+})
+
+describe('applyPDFPNGPredictor', () => {
+	it('reverses every PNG row filter type', () => {
+		const filtered = Uint8Array.of(
+			...[0, 10, 20, 30],
+			...[1, 5, 5, 5],
+			...[2, 1, 1, 1],
+			...[3, 2, 2, 2],
+			...[4, 1, 1, 1],
+		)
+		expect(Array.from(applyPDFPNGPredictor(filtered, { columns: 3 }))).toStrictEqual([
+			...[10, 20, 30],
+			...[5, 10, 15],
+			...[6, 11, 16],
+			...[5, 10, 15],
+			...[6, 11, 16],
+		])
+	})
+
+	it('refuses an unknown row filter type and invalid geometry with FORMAT', () => {
+		expect(
+			captureThrown(() => applyPDFPNGPredictor(Uint8Array.of(5, 1, 1), { columns: 2 })),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureThrown(() => applyPDFPNGPredictor(new Uint8Array(4), { columns: 0 })),
+		).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('applyPDFTIFFPredictor', () => {
+	it('sums 8-bit samples with the sample one pixel to the left, per color channel', () => {
+		expect(Array.from(applyPDFTIFFPredictor(Uint8Array.of(1, 1, 1), { columns: 3 }))).toStrictEqual(
+			[1, 2, 3],
+		)
+		const rgb = Uint8Array.of(1, 2, 3, 1, 1, 1)
+		expect(Array.from(applyPDFTIFFPredictor(rgb, { colors: 3, columns: 2 }))).toStrictEqual([
+			...[1, 2, 3],
+			...[2, 3, 4],
+		])
+	})
+
+	it('sums 16-bit samples', () => {
+		const out = applyPDFTIFFPredictor(Uint8Array.of(0, 1, 0, 1), {
+			bitsPerComponent: 16,
+			columns: 2,
+		})
+		expect(Array.from(out)).toStrictEqual([0, 1, 0, 2])
+	})
+
+	it('packs each sub-byte output byte once, keeping padding bits zero', () => {
+		const nibbles = applyPDFTIFFPredictor(Uint8Array.of(0x11, 0x11), {
+			bitsPerComponent: 4,
+			columns: 4,
+		})
+		expect(Array.from(nibbles)).toStrictEqual([0x12, 0x34])
+		const bits = applyPDFTIFFPredictor(Uint8Array.of(0xff), { bitsPerComponent: 1, columns: 8 })
+		expect(Array.from(bits)).toStrictEqual([0xaa])
+		const padded = applyPDFTIFFPredictor(Uint8Array.of(0x54), { bitsPerComponent: 2, columns: 3 })
+		expect(Array.from(padded)).toStrictEqual([0x6c])
+	})
+
+	it('refuses invalid geometry with FORMAT and an unsupported depth with UNSUPPORTED', () => {
+		expect(
+			captureThrown(() => applyPDFTIFFPredictor(new Uint8Array(4), { columns: 0 })),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureThrown(() => applyPDFTIFFPredictor(new Uint8Array(4), { bitsPerComponent: 3 })),
+		).toMatchObject({ code: 'UNSUPPORTED' })
+	})
+})
+
+describe('page box helpers', () => {
+	it('validates a box with positive extent inside the limit and returns it', () => {
+		const box: PDFBox = [0, 0, 612, 792]
+		expect(validatePDFBox(box, 14_400)).toBe(box)
+		expect(captureThrown(() => validatePDFBox([0, 0, 0, 10], 100))).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(captureThrown(() => validatePDFBox([0, 0, 500, 10], 100))).toMatchObject({
+			code: 'LIMIT',
+		})
+	})
+
+	it('intersects a crop box with a media box and refuses an empty overlap', () => {
+		expect(intersectPDFBox([0, 0, 100, 100], [10, 20, 200, 80])).toStrictEqual([10, 20, 100, 80])
+		expect(captureThrown(() => intersectPDFBox([0, 0, 10, 10], [20, 20, 30, 30]))).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+
+	it('normalizes /Rotate into 0..359 and falls back when absent', () => {
+		expect(normalizePDFRotate(undefined, 90)).toBe(90)
+		expect(normalizePDFRotate(-90, 0)).toBe(270)
+		expect(normalizePDFRotate(450, 0)).toBe(90)
+		const name: PDFObject = { category: 'name', value: 'x' }
+		expect(captureThrown(() => normalizePDFRotate(45, 0))).toMatchObject({ code: 'FORMAT' })
+		expect(captureThrown(() => normalizePDFRotate(name, 0))).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('content operand helpers', () => {
+	const one: PDFContentToken = { category: 'number', value: 1 }
+	const two: PDFContentToken = { category: 'number', value: 2 }
+	const label: PDFContentToken = { category: 'name', value: 'N' }
+
+	it('reads the trailing numeric operands or undefined', () => {
+		expect(popPDFNumbers([label, one, two], 2)).toStrictEqual([1, 2])
+		expect(popPDFNumbers([one, label], 2)).toBeUndefined()
+		expect(popPDFNumbers([one], 2)).toBeUndefined()
+		expect(readPDFLastNumber([label, two])).toBe(2)
+		expect(readPDFLastNumber([two, label])).toBeUndefined()
+		expect(readPDFLastNumber([])).toBeUndefined()
+	})
+
+	it('groups tokens into operator and image steps with their operands', () => {
+		const image: PDFContentToken = {
+			category: 'image',
+			dictionary: new Map(),
+			raw: new Uint8Array(0),
+		}
+		const steps = groupPDFContentTokens([
+			one,
+			two,
+			{ category: 'operator', value: 'm' },
+			label,
+			image,
+			one,
+			{ category: 'operator', value: 'g' },
+			two,
+		])
+		expect(steps.map((step) => step.token.category)).toStrictEqual([
+			'operator',
+			'image',
+			'operator',
+		])
+		expect(steps.map((step) => step.operands.length)).toStrictEqual([2, 0, 1])
+	})
+
+	it('groups a 100 000 token stream in one pass', () => {
+		const tokens = Array.from({ length: 100_000 }, (_, index): PDFContentToken =>
+			index % 2 === 0 ? one : { category: 'operator', value: 'g' },
+		)
+		expect(groupPDFContentTokens(tokens)).toHaveLength(50_000)
+	})
+})
+
+describe('contour helpers', () => {
+	it('measures the bounds of contours or returns undefined without points', () => {
+		expect(
+			measurePDFContours([
+				[
+					[1, 2],
+					[5, 4],
+				],
+				[[-1, 9]],
+			]),
+		).toStrictEqual([-1, 2, 5, 9])
+		expect(measurePDFContours([])).toBeUndefined()
+		expect(measurePDFContours([[]])).toBeUndefined()
+	})
+
+	it('builds a regular polygon around a center', () => {
+		const circle = buildPDFCircleContour(1, 1, 2, 4)
+		expect(circle).toHaveLength(4)
+		expect(circle[0]).toStrictEqual([3, 1])
+		expect(circle[1]?.[0]).toBeCloseTo(1, 9)
+		expect(circle[1]?.[1]).toBeCloseTo(3, 9)
+		expect(circle[2]?.[0]).toBeCloseTo(-1, 9)
+	})
+
+	it('adds scanline coverage by the nonzero and even-odd rules', () => {
+		const outer: PDFContour = [
+			[0, 0],
+			[4, 0],
+			[4, 4],
+			[0, 4],
+		]
+		const sameWay: PDFContour = [
+			[1, 1],
+			[3, 1],
+			[3, 3],
+			[1, 3],
+		]
+		const reversed: PDFContour = [
+			[1, 1],
+			[1, 3],
+			[3, 3],
+			[3, 1],
+		]
+		const cases: ReadonlyArray<readonly [readonly PDFContour[], boolean, readonly number[]]> = [
+			[[outer, sameWay], false, [1, 1, 1, 1]],
+			[[outer, sameWay], true, [1, 0, 0, 1]],
+			[[outer, reversed], false, [1, 0, 0, 1]],
+		]
+		const rows = cases.map(([contours, evenOdd]) => {
+			const row = new Float32Array(4)
+			accumulatePDFScanlineCoverage(contours, 2, 1, evenOdd, 4, row)
+			return Array.from(row)
+		})
+		expect(rows).toStrictEqual(cases.map(([, , expected]) => expected))
+	})
+
+	it('weights partial pixels, drops spans outside the row, and skips open polylines', () => {
+		const half: PDFContour = [
+			[0.5, 0],
+			[1.5, 0],
+			[1.5, 2],
+			[0.5, 2],
+		]
+		const row = new Float32Array(4)
+		accumulatePDFScanlineCoverage([half], 1, 0.5, false, 4, row)
+		accumulatePDFScanlineCoverage([half], 1, 0.5, false, 4, row)
+		expect(Array.from(row)).toStrictEqual([0.5, 0.5, 0, 0])
+		const wide: PDFContour = [
+			[-5, 0],
+			[9, 0],
+			[9, 2],
+			[-5, 2],
+		]
+		const clipped = new Float32Array(4)
+		accumulatePDFScanlineCoverage(
+			[
+				wide,
+				[
+					[0, 0],
+					[4, 4],
+				],
+			],
+			1,
+			1,
+			false,
+			4,
+			clipped,
+		)
+		expect(Array.from(clipped)).toStrictEqual([1, 1, 1, 1])
+	})
+})
+
+describe('font and image leaf helpers', () => {
+	it('reads delta-encoded TrueType coordinates and returns the next offset', () => {
+		const sfnt = Uint8Array.of(5, 0xff, 0xfe)
+		const dv = new DataView(sfnt.buffer)
+		const [coords, next] = readPDFTrueTypeCoords(sfnt, dv, [18, 0], 0, 2, 16, 1)
+		expect(Array.from(coords)).toStrictEqual([5, 3])
+		expect(next).toBe(3)
+		const negative = Uint8Array.of(2)
+		const [down] = readPDFTrueTypeCoords(
+			negative,
+			new DataView(negative.buffer),
+			[2],
+			0,
+			2,
+			16,
+			0.5,
+		)
+		expect(Array.from(down)).toStrictEqual([-1])
+		const [repeat, stay] = readPDFTrueTypeCoords(
+			negative,
+			new DataView(negative.buffer),
+			[16, 16],
+			0,
+			2,
+			16,
+			1,
+		)
+		expect(Array.from(repeat)).toStrictEqual([0, 0])
+		expect(stay).toBe(0)
+	})
+
+	it('inverts an 8x8 DCT block into level-shifted samples', () => {
+		const ones = new Int32Array(64).fill(1)
+		expect(
+			Array.from(computePDFJPEGIDCTBlock(new Int16Array(64), ones)).every((v) => v === 128),
+		).toBe(true)
+		const dc = new Int16Array(64)
+		dc[0] = 8
+		expect(Array.from(computePDFJPEGIDCTBlock(dc, ones)).every((v) => v === 129)).toBe(true)
+		const horizontal = new Int16Array(64)
+		horizontal[1] = 64
+		const block = computePDFJPEGIDCTBlock(horizontal, ones)
+		expect(block).toHaveLength(64)
+		expect(block[0]).toBeGreaterThan(128)
+		expect(block[7]).toBeLessThan(128)
+		expect(Array.from(block.subarray(0, 8))).toStrictEqual(Array.from(block.subarray(56, 64)))
+	})
+
+	it('picks the near and far chroma rows for each subsampling scale', () => {
+		expect(computePDFChromaRowPair(3, 1, 8)).toStrictEqual([3, 3])
+		expect(computePDFChromaRowPair(20, 1, 8)).toStrictEqual([7, 7])
+		expect(computePDFChromaRowPair(0, 0.5, 8)).toStrictEqual([0, 0])
+		expect(computePDFChromaRowPair(3, 0.5, 8)).toStrictEqual([1, 2])
+		expect(computePDFChromaRowPair(4, 0.5, 8)).toStrictEqual([2, 1])
+		expect(computePDFChromaRowPair(15, 0.5, 8)).toStrictEqual([7, 7])
+		expect(computePDFChromaRowPair(10, 0.25, 8)).toStrictEqual([2, 2])
 	})
 })

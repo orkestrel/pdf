@@ -1,7 +1,11 @@
 import type {
 	PDFBox,
+	PDFContentStep,
 	PDFContentToken,
+	PDFContour,
 	PDFDashStart,
+	PDFDashedContour,
+	PDFDecodeParms,
 	PDFGrid,
 	PDFGridOptions,
 	PDFJPEGHuffmanTable,
@@ -1213,19 +1217,19 @@ export function buildPDFJPEGHuffmanTable(
 		if (cnt > 0) {
 			maxCode[bits] = code + cnt - 1
 			for (let k = 0; k < cnt; k += 1) {
-				const sym = values[valIdx] ?? 0
-				codes.push(code)
+				const sym = values[valIdx + k] ?? 0
+				codes.push(code + k)
 				if (bits <= 8) {
 					const pad = 8 - bits
-					const base = code << pad
+					const base = (code + k) << pad
 					const span = 1 << pad
 					for (let s = 0; s < span; s += 1) {
 						fast[base | s] = (sym << 4) | bits
 					}
 				}
-				code += 1
-				valIdx += 1
 			}
+			code += cnt
+			valIdx += cnt
 		}
 		code <<= 1
 	}
@@ -1242,28 +1246,27 @@ export function buildPDFJPEGHuffmanTable(
  * Finds the dash pattern slot and the length left in it where a dash `phase` begins.
  *
  * @param pattern - Alternating on and off lengths
- * @param dashPhase - Distance into the pattern at which the line starts
- * @param index - Slot to examine next. Default: `0`
- * @param remaining - Phase distance not yet consumed by earlier slots. Default: the phase wrapped into one cycle
- * @returns The slot index and the length left in that slot
+ * @param dashPhase - Distance into the pattern at which the line starts; wrapped once into one cycle
+ * @returns The slot index and the length left in that slot; the first slot when the pattern has no length
  *
  * @example
  * ```ts
  * resolvePDFDashStart([3, 2], 4) // { index: 1, remaining: 1 }
  * ```
  */
-export function resolvePDFDashStart(
-	pattern: readonly number[],
-	dashPhase: number,
-	index = 0,
-	remaining?: number,
-): PDFDashStart {
-	const cycle = pattern.reduce((sum, value) => sum + Math.max(0, value), 0)
-	const left = remaining ?? ((dashPhase % cycle) + cycle) % cycle
-	if (index >= pattern.length) return { index: 0, remaining: Math.max(1e-4, pattern[0] ?? 1) }
-	const length = Math.max(0, pattern[index] ?? 0)
-	if (left < length) return { index, remaining: length - left }
-	return resolvePDFDashStart(pattern, dashPhase, index + 1, left - length)
+export function resolvePDFDashStart(pattern: readonly number[], dashPhase: number): PDFDashStart {
+	const total = pattern.reduce((sum, value) => sum + Math.max(0, value), 0)
+	const fallback: PDFDashStart = { index: 0, remaining: Math.max(1e-4, pattern[0] ?? 1) }
+	if (!(total > 0)) return fallback
+	const phase = ((dashPhase % total) + total) % total
+	let consumed = 0
+	for (let index = 0; index < pattern.length; index += 1) {
+		const length = Math.max(0, pattern[index] ?? 0)
+		const left = phase - consumed
+		if (left < length) return { index, remaining: length - left }
+		consumed += length
+	}
+	return fallback
 }
 
 /**
@@ -1408,4 +1411,652 @@ export function decryptPDFType1Cipher(
 		if (index >= skipBytes) out[index - skipBytes] = plain
 	}
 	return out
+}
+
+/**
+ * Reverses PNG scanline filtering (`Predictor` `10` through `15`) on decoded stream bytes.
+ *
+ * @param bytes - Filtered bytes: one filter-type byte then one row of samples, repeated per row
+ * @param parms - Predictor geometry from `/DecodeParms`; each of `colors`, `bitsPerComponent`, and `columns` defaults to the PDF default
+ * @returns The unfiltered rows without their filter-type bytes
+ * @throws {@link PDFError} With `FORMAT` on invalid geometry or an unknown row filter type
+ *
+ * @example
+ * ```ts
+ * applyPDFPNGPredictor(Uint8Array.of(0, 7, 9), { columns: 2 }) // Uint8Array [7, 9]
+ * ```
+ */
+export function applyPDFPNGPredictor(
+	bytes: Uint8Array,
+	parms?: PDFDecodeParms,
+): Uint8Array<ArrayBuffer> {
+	const colors = parms?.colors ?? 1
+	const bpc = parms?.bitsPerComponent ?? 8
+	const columns = parms?.columns ?? 1
+	if (
+		!isPDFPositiveInteger(colors) ||
+		!isPDFPositiveInteger(bpc) ||
+		!isPDFPositiveInteger(columns)
+	) {
+		throw new PDFError('Invalid PNG predictor /DecodeParms geometry.', { code: 'FORMAT' })
+	}
+	const bpp = Math.max(1, Math.ceil((colors * bpc) / 8))
+	const rowBytes = Math.ceil((colors * bpc * columns) / 8)
+	const stride = 1 + rowBytes
+	const rows = Math.floor(bytes.length / stride)
+	const out = new Uint8Array(rows * rowBytes)
+	for (let y = 0; y < rows; y += 1) {
+		const filterType = bytes[y * stride] ?? 0
+		if (filterType > 4) {
+			throw new PDFError(`Invalid PNG row predictor type ${filterType} at row ${y}.`, {
+				code: 'FORMAT',
+				context: { filterType, row: y },
+			})
+		}
+		const src = y * stride + 1
+		const dst = y * rowBytes
+		for (let x = 0; x < rowBytes; x += 1) {
+			const raw = bytes[src + x] ?? 0
+			const a = x >= bpp ? (out[dst + x - bpp] ?? 0) : 0
+			const b = y > 0 ? (out[dst - rowBytes + x] ?? 0) : 0
+			const c = y > 0 && x >= bpp ? (out[dst - rowBytes + x - bpp] ?? 0) : 0
+			if (filterType === 0) {
+				out[dst + x] = raw
+			} else if (filterType === 1) {
+				out[dst + x] = (raw + a) & 0xff
+			} else if (filterType === 2) {
+				out[dst + x] = (raw + b) & 0xff
+			} else if (filterType === 3) {
+				out[dst + x] = (raw + ((a + b) >> 1)) & 0xff
+			} else {
+				const p = a + b - c
+				const pa = Math.abs(p - a)
+				const pb = Math.abs(p - b)
+				const pc = Math.abs(p - c)
+				const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c
+				out[dst + x] = (raw + pr) & 0xff
+			}
+		}
+	}
+	return out
+}
+
+/**
+ * Reverses TIFF Predictor 2 horizontal differencing on decoded stream bytes.
+ *
+ * @param bytes - Differenced rows
+ * @param parms - Predictor geometry from `/DecodeParms`; each of `colors`, `bitsPerComponent`, and `columns` defaults to the PDF default
+ * @returns A copy of `bytes` with every sample summed with the sample one pixel to its left
+ * @throws {@link PDFError} With `FORMAT` on invalid geometry or `UNSUPPORTED` on a `bitsPerComponent` other than `1`, `2`, `4`, `8`, or `16`
+ *
+ * @example
+ * ```ts
+ * applyPDFTIFFPredictor(Uint8Array.of(1, 1, 1), { columns: 3 }) // Uint8Array [1, 2, 3]
+ * ```
+ */
+export function applyPDFTIFFPredictor(
+	bytes: Uint8Array,
+	parms?: PDFDecodeParms,
+): Uint8Array<ArrayBuffer> {
+	const colors = parms?.colors ?? 1
+	const bpc = parms?.bitsPerComponent ?? 8
+	const columns = parms?.columns ?? 1
+	if (!isPDFPositiveInteger(colors) || !isPDFPositiveInteger(columns)) {
+		throw new PDFError('Invalid TIFF predictor /DecodeParms geometry.', { code: 'FORMAT' })
+	}
+	if (bpc !== 1 && bpc !== 2 && bpc !== 4 && bpc !== 8 && bpc !== 16) {
+		throw new PDFError(`Unsupported TIFF predictor BitsPerComponent ${String(bpc)}.`, {
+			code: 'UNSUPPORTED',
+			context: { bpc },
+		})
+	}
+	const samplesPerRow = colors * columns
+	const rowBytes = Math.ceil((samplesPerRow * bpc) / 8)
+	const rows = Math.floor(bytes.length / rowBytes)
+	const out = new Uint8Array(bytes)
+	if (bpc === 8) {
+		for (let y = 0; y < rows; y += 1) {
+			const rowStart = y * rowBytes
+			for (let x = colors; x < rowBytes; x += 1) {
+				out[rowStart + x] = ((out[rowStart + x] ?? 0) + (out[rowStart + x - colors] ?? 0)) & 0xff
+			}
+		}
+		return out
+	}
+	if (bpc === 16) {
+		for (let y = 0; y < rows; y += 1) {
+			const rowStart = y * rowBytes
+			for (let s = colors; s < samplesPerRow; s += 1) {
+				const curOff = rowStart + s * 2
+				const prevOff = rowStart + (s - colors) * 2
+				const curVal = ((out[curOff] ?? 0) << 8) | (out[curOff + 1] ?? 0)
+				const prevVal = ((out[prevOff] ?? 0) << 8) | (out[prevOff + 1] ?? 0)
+				const sum = (curVal + prevVal) & 0xffff
+				out[curOff] = sum >>> 8
+				out[curOff + 1] = sum & 0xff
+			}
+		}
+		return out
+	}
+	const mask = (1 << bpc) - 1
+	const perByte = 8 / bpc
+	for (let y = 0; y < rows; y += 1) {
+		const rowStart = y * rowBytes
+		const samples = new Uint8Array(samplesPerRow)
+		for (let s = 0; s < samplesPerRow; s += 1) {
+			const byteIdx = rowStart + Math.floor(s / perByte)
+			const shift = (perByte - 1 - (s % perByte)) * bpc
+			const raw = ((out[byteIdx] ?? 0) >>> shift) & mask
+			const prev = s >= colors ? (samples[s - colors] ?? 0) : 0
+			samples[s] = (raw + prev) & mask
+		}
+		for (let b = 0; b < rowBytes; b += 1) {
+			let packed = 0
+			for (let slot = 0; slot < perByte; slot += 1) {
+				packed |= (samples[b * perByte + slot] ?? 0) << ((perByte - 1 - slot) * bpc)
+			}
+			out[rowStart + b] = packed
+		}
+	}
+	return out
+}
+
+/**
+ * Checks that a page box has positive extent and stays within `maxExtent`.
+ *
+ * @param box - Page rectangle `[x0, y0, x1, y1]`
+ * @param maxExtent - Largest width or height allowed, in points
+ * @returns The same box when it passes
+ * @throws {@link PDFError} With `FORMAT` on a non-positive width or height, or `LIMIT` past `maxExtent`
+ *
+ * @example
+ * ```ts
+ * validatePDFBox([0, 0, 612, 792], 14_400) // [0, 0, 612, 792]
+ * ```
+ */
+export function validatePDFBox(box: PDFBox, maxExtent: number): PDFBox {
+	const width = box[2] - box[0]
+	const height = box[3] - box[1]
+	if (!(width > 0 && height > 0)) {
+		throw new PDFError(`Invalid non-positive PDF page box dimensions ${width}x${height}.`, {
+			code: 'FORMAT',
+			context: { box },
+		})
+	}
+	if (width > maxExtent || height > maxExtent) {
+		throw new PDFError(`PDF page box extent ${width}x${height} exceeds limit of ${maxExtent} pt.`, {
+			code: 'LIMIT',
+			context: { width, height, maxExtent },
+		})
+	}
+	return box
+}
+
+/**
+ * Intersects a `/CropBox` with a `/MediaBox`.
+ *
+ * @param mediaBox - Page media rectangle `[x0, y0, x1, y1]`
+ * @param cropBox - Page crop rectangle `[x0, y0, x1, y1]`
+ * @returns The rectangle both boxes cover
+ * @throws {@link PDFError} With `FORMAT` when the boxes do not overlap
+ *
+ * @example
+ * ```ts
+ * intersectPDFBox([0, 0, 100, 100], [10, 20, 200, 80]) // [10, 20, 100, 80]
+ * ```
+ */
+export function intersectPDFBox(mediaBox: PDFBox, cropBox: PDFBox): PDFBox {
+	const clipped: PDFBox = [
+		Math.max(mediaBox[0], cropBox[0]),
+		Math.max(mediaBox[1], cropBox[1]),
+		Math.min(mediaBox[2], cropBox[2]),
+		Math.min(mediaBox[3], cropBox[3]),
+	]
+	if (clipped[2] - clipped[0] <= 0 || clipped[3] - clipped[1] <= 0) {
+		throw new PDFError('PDF /CropBox intersection with /MediaBox is empty.', {
+			code: 'FORMAT',
+			context: { mediaBox, cropBox },
+		})
+	}
+	return clipped
+}
+
+/**
+ * Normalizes a PDF `/Rotate` value to `0`, `90`, `180`, or `270`.
+ *
+ * @param value - Resolved `/Rotate` object, or `undefined` when the page sets none
+ * @param fallback - Rotation to use when `value` is `undefined`
+ * @returns The rotation wrapped into `0..359`, or `fallback` when `value` is `undefined`
+ * @throws {@link PDFError} With `FORMAT` when `value` is not an integer multiple of `90`
+ *
+ * @example
+ * ```ts
+ * normalizePDFRotate(-90, 0) // 270
+ * ```
+ */
+export function normalizePDFRotate(value: PDFObject | undefined, fallback: number): number {
+	if (value === undefined) return fallback
+	if (!isFiniteNumber(value) || !Number.isInteger(value) || value % 90 !== 0) {
+		throw new PDFError(`Invalid PDF /Rotate value ${String(value)}.`, {
+			code: 'FORMAT',
+			context: { rotate: value },
+		})
+	}
+	return ((value % 360) + 360) % 360
+}
+
+/**
+ * Reads the last `count` content stream operands as numbers.
+ *
+ * @param operands - Operand tokens collected before an operator
+ * @param count - Number of trailing operands to read
+ * @returns The numbers in stream order, or `undefined` when fewer than `count` operands exist or any of them is not a number
+ *
+ * @example
+ * ```ts
+ * popPDFNumbers([{ category: 'number', value: 1 }, { category: 'number', value: 2 }], 2) // [1, 2]
+ * ```
+ */
+export function popPDFNumbers(
+	operands: readonly PDFContentToken[],
+	count: number,
+): readonly number[] | undefined {
+	if (operands.length < count) return undefined
+	const nums = operands
+		.slice(operands.length - count)
+		.flatMap((item) => (item.category === 'number' ? [item.value] : []))
+	return nums.length === count ? nums : undefined
+}
+
+/**
+ * Reads the final content stream operand as a number.
+ *
+ * @param operands - Operand tokens collected before an operator
+ * @returns The last operand's value, or `undefined` when there is none or it is not a number
+ *
+ * @example
+ * ```ts
+ * readPDFLastNumber([{ category: 'number', value: 4 }]) // 4
+ * ```
+ */
+export function readPDFLastNumber(operands: readonly PDFContentToken[]): number | undefined {
+	const last = operands[operands.length - 1]
+	return last?.category === 'number' ? last.value : undefined
+}
+
+/**
+ * Splits content stream tokens into operator and inline image steps with their operands.
+ *
+ * @param tokens - Tokens in stream order
+ * @returns One step per operator or inline image; operands after the last step are dropped, and an inline image discards the operands before it
+ *
+ * @example
+ * ```ts
+ * groupPDFContentTokens([{ category: 'number', value: 1 }, { category: 'operator', value: 'g' }]).length // 1
+ * ```
+ */
+export function groupPDFContentTokens(
+	tokens: readonly PDFContentToken[],
+): readonly PDFContentStep[] {
+	const steps: PDFContentStep[] = []
+	let start = 0
+	for (let index = 0; index < tokens.length; index += 1) {
+		const token = tokens[index]
+		if (token?.category === 'operator') {
+			steps.push({ token, operands: tokens.slice(start, index) })
+			start = index + 1
+		} else if (token?.category === 'image') {
+			steps.push({ token, operands: [] })
+			start = index + 1
+		}
+	}
+	return steps
+}
+
+/**
+ * Measures the bounds `[x0, y0, x1, y1]` of contours.
+ *
+ * @param contours - Polylines in pixel space
+ * @returns The smallest box holding every point, or `undefined` when the contours hold no point
+ *
+ * @example
+ * ```ts
+ * measurePDFContours([[[1, 2], [5, 4]]]) // [1, 2, 5, 4]
+ * ```
+ */
+export function measurePDFContours(contours: readonly PDFContour[]): PDFBox | undefined {
+	let minX = Number.POSITIVE_INFINITY
+	let minY = Number.POSITIVE_INFINITY
+	let maxX = Number.NEGATIVE_INFINITY
+	let maxY = Number.NEGATIVE_INFINITY
+	for (let c = 0; c < contours.length; c += 1) {
+		const poly = contours[c]
+		if (poly === undefined) continue
+		for (let p = 0; p < poly.length; p += 1) {
+			const pt = poly[p]
+			if (pt === undefined) continue
+			if (pt[0] < minX) minX = pt[0]
+			if (pt[0] > maxX) maxX = pt[0]
+			if (pt[1] < minY) minY = pt[1]
+			if (pt[1] > maxY) maxY = pt[1]
+		}
+	}
+	if (minX > maxX || minY > maxY) return undefined
+	return [minX, minY, maxX, maxY]
+}
+
+/**
+ * Builds a regular polygon that approximates a circle.
+ *
+ * @param cx - Center x
+ * @param cy - Center y
+ * @param radius - Circle radius
+ * @param sides - Number of polygon vertices
+ * @returns The vertices in increasing angle order, starting at angle `0`
+ *
+ * @example
+ * ```ts
+ * buildPDFCircleContour(0, 0, 1, 4).length // 4
+ * ```
+ */
+export function buildPDFCircleContour(
+	cx: number,
+	cy: number,
+	radius: number,
+	sides: number,
+): PDFContour {
+	return Array.from({ length: sides }, (_, idx): PDFPoint => {
+		const theta = (idx / sides) * Math.PI * 2
+		return [cx + Math.cos(theta) * radius, cy + Math.sin(theta) * radius]
+	})
+}
+
+/**
+ * Splits polylines by a PDF dash pattern `[on, off, ...]` and `dashPhase`.
+ *
+ * @param contours - Polylines in pixel space
+ * @param dashArray - Alternating on and off lengths; an odd count repeats to an even one
+ * @param dashPhase - Distance into the pattern at which each polyline starts
+ * @param closed - If `true`, each polyline joins its last point back to its first; if `false`, it stays open
+ * @returns One open polyline per dash, or every input polyline unchanged when the pattern has no length
+ *
+ * @example
+ * ```ts
+ * dashPDFContours([[[0, 0], [10, 0]]], [4, 2], 0, false).length // 2
+ * ```
+ */
+export function dashPDFContours(
+	contours: readonly PDFContour[],
+	dashArray: readonly number[],
+	dashPhase: number,
+	closed: boolean,
+): readonly PDFDashedContour[] {
+	const pattern = dashArray.length % 2 === 1 ? [...dashArray, ...dashArray] : dashArray
+	const cycle = pattern.reduce((sum, v) => sum + Math.max(0, v), 0)
+	if (cycle <= 1e-4) return contours.map((poly) => ({ poly, closed }))
+	const startDash = resolvePDFDashStart(pattern, dashPhase)
+	const result: PDFDashedContour[] = []
+	for (const poly of contours) {
+		if (poly.length < 2) continue
+		const first = poly[0]
+		// Appends only drawn points; `from` marks where the dash in progress begins.
+		const trail: PDFPoint[] = first !== undefined && startDash.index % 2 === 0 ? [first] : []
+		let state = { index: startDash.index, remaining: startDash.remaining, from: 0 }
+		const segCount = closed ? poly.length : poly.length - 1
+		for (let i = 0; i < segCount; i += 1) {
+			const a = poly[i]
+			const b = poly[(i + 1) % poly.length]
+			if (a === undefined || b === undefined) continue
+			const segLen = Math.hypot(b[0] - a[0], b[1] - a[1])
+			if (segLen < 1e-5) continue
+			let pos = 0
+			let steps = 0
+			for (let at = pos; at < segLen - 1e-5 && steps < 10_000; at = pos) {
+				const drawing = state.index % 2 === 0
+				const stepLen = Math.min(state.remaining, segLen - at)
+				const nextPos = at + stepLen
+				const t = nextPos / segLen
+				steps += 1
+				if (drawing) {
+					if (trail.length === state.from) {
+						const t0 = at / segLen
+						trail.push([a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0])
+					}
+					trail.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+				}
+				pos = nextPos
+				const remaining = state.remaining - stepLen
+				if (remaining > 1e-5) {
+					state = { ...state, remaining }
+					continue
+				}
+				if (drawing && trail.length - state.from >= 2) {
+					result.push({ poly: trail.slice(state.from), closed: false })
+				}
+				const index = (state.index + 1) % pattern.length
+				state = { index, remaining: Math.max(1e-4, pattern[index] ?? 1), from: trail.length }
+			}
+		}
+		if (state.index % 2 === 0 && trail.length - state.from >= 2) {
+			result.push({ poly: trail.slice(state.from), closed: false })
+		}
+	}
+	return result
+}
+
+/**
+ * Adds the fractional coverage of one sub-scanline over filled contours into a coverage row.
+ *
+ * @param contours - Polylines in pixel space; a polyline of fewer than three points is skipped
+ * @param scanY - Vertical position of the sub-scanline
+ * @param weight - Share of a pixel row this sub-scanline stands for
+ * @param evenOdd - If `true`, fills by the even-odd rule; if `false`, by the nonzero winding rule
+ * @param width - Row width in pixels; coverage outside `0..width` is dropped
+ * @param coverage - Per-pixel coverage row that each covered span adds into
+ *
+ * @example
+ * ```ts
+ * const row = new Float32Array(4)
+ * accumulatePDFScanlineCoverage([[[0, 0], [2, 0], [2, 2], [0, 2]]], 1, 1, false, 4, row)
+ * row[0] // 1
+ * ```
+ */
+export function accumulatePDFScanlineCoverage(
+	contours: readonly PDFContour[],
+	scanY: number,
+	weight: number,
+	evenOdd: boolean,
+	width: number,
+	coverage: Float32Array,
+): void {
+	const crossings: Array<readonly [x: number, dir: number]> = []
+	for (const poly of contours) {
+		if (poly.length < 3) continue
+		for (let i = 0; i < poly.length; i += 1) {
+			const p1 = poly[i]
+			const p2 = poly[(i + 1) % poly.length]
+			if (p1 === undefined || p2 === undefined) continue
+			const y1 = p1[1]
+			const y2 = p2[1]
+			if ((y1 <= scanY && y2 > scanY) || (y2 <= scanY && y1 > scanY)) {
+				crossings.push([p1[0] + ((scanY - y1) * (p2[0] - p1[0])) / (y2 - y1), y2 > y1 ? 1 : -1])
+			}
+		}
+	}
+	if (crossings.length < 2) return
+	crossings.sort((a, b) => a[0] - b[0])
+	const spans: Array<readonly [x0: number, x1: number]> = []
+	let winding = 0
+	for (let i = 0; i + 1 < crossings.length; i += evenOdd ? 2 : 1) {
+		winding += crossings[i]?.[1] ?? 0
+		if (!evenOdd && winding === 0) continue
+		spans.push([crossings[i]?.[0] ?? 0, crossings[i + 1]?.[0] ?? 0])
+	}
+	for (const span of spans) {
+		const x0 = Math.max(0, span[0])
+		const x1 = Math.min(width, span[1])
+		if (x1 <= x0) continue
+		const px0 = Math.floor(x0)
+		const px1 = Math.floor(Math.max(x0, x1 - 1e-6))
+		if (px0 === px1) {
+			if (px0 >= 0 && px0 < width) coverage[px0] = (coverage[px0] ?? 0) + (x1 - x0) * weight
+			continue
+		}
+		if (px0 >= 0 && px0 < width) coverage[px0] = (coverage[px0] ?? 0) + (px0 + 1 - x0) * weight
+		for (let px = px0 + 1; px < px1; px += 1) {
+			if (px >= 0 && px < width) coverage[px] = (coverage[px] ?? 0) + weight
+		}
+		if (px1 >= 0 && px1 < width) coverage[px1] = (coverage[px1] ?? 0) + (x1 - px1) * weight
+	}
+}
+
+/**
+ * Reads delta-encoded TrueType `glyf` X or Y coordinates into normalized 1-em units.
+ *
+ * @param sfnt - Font program bytes
+ * @param dv - View over `sfnt`
+ * @param flags - Per-point outline flags
+ * @param startPos - Byte offset of the first coordinate
+ * @param shortMask - Flag bit that marks a one-byte delta (`2` for X, `4` for Y)
+ * @param sameMask - Flag bit that marks a positive short delta or a repeated value (`16` for X, `32` for Y)
+ * @param invEm - Reciprocal of the font's units per em
+ * @returns The coordinates and the byte offset after the last one read
+ *
+ * @example
+ * ```ts
+ * const sfnt = Uint8Array.of(5)
+ * readPDFTrueTypeCoords(sfnt, new DataView(sfnt.buffer), [2 | 16], 0, 2, 16, 0.5)[0][0] // 2.5
+ * ```
+ */
+export function readPDFTrueTypeCoords(
+	sfnt: Uint8Array,
+	dv: DataView,
+	flags: readonly number[],
+	startPos: number,
+	shortMask: number,
+	sameMask: number,
+	invEm: number,
+): readonly [coords: Float64Array, nextOffset: number] {
+	const numPts = flags.length
+	const coords = new Float64Array(numPts)
+	let pos = startPos
+	let acc = 0
+	for (let i = 0; i < numPts && pos <= sfnt.length; i += 1) {
+		const fl = flags[i] ?? 0
+		if ((fl & shortMask) !== 0) {
+			const delta = sfnt[pos] ?? 0
+			pos += 1
+			acc += (fl & sameMask) !== 0 ? delta : -delta
+		} else if ((fl & sameMask) === 0 && pos + 2 <= sfnt.length) {
+			acc += dv.getInt16(pos, false)
+			pos += 2
+		}
+		coords[i] = acc * invEm
+	}
+	return [coords, pos]
+}
+
+/**
+ * Runs an 8x8 JPEG inverse discrete cosine transform over quantized DCT coefficients.
+ *
+ * @param coeffs - 64 quantized coefficients in row-major order
+ * @param quant - 64 quantization table entries in the same order
+ * @returns 64 level-shifted samples clamped to `0..255` in row-major order
+ *
+ * @example
+ * ```ts
+ * computePDFJPEGIDCTBlock(new Int16Array(64), new Int32Array(64).fill(1))[0] // 128
+ * ```
+ */
+export function computePDFJPEGIDCTBlock(
+	coeffs: Int16Array,
+	quant: Int32Array,
+): Uint8Array<ArrayBuffer> {
+	const tmp = new Float64Array(64)
+	const block = new Uint8Array(64)
+	for (let x = 0; x < 8; x += 1) {
+		const s0 = (coeffs[x] ?? 0) * (quant[x] ?? 1)
+		const s1 = (coeffs[8 + x] ?? 0) * (quant[8 + x] ?? 1)
+		const s2 = (coeffs[16 + x] ?? 0) * (quant[16 + x] ?? 1)
+		const s3 = (coeffs[24 + x] ?? 0) * (quant[24 + x] ?? 1)
+		const s4 = (coeffs[32 + x] ?? 0) * (quant[32 + x] ?? 1)
+		const s5 = (coeffs[40 + x] ?? 0) * (quant[40 + x] ?? 1)
+		const s6 = (coeffs[48 + x] ?? 0) * (quant[48 + x] ?? 1)
+		const s7 = (coeffs[56 + x] ?? 0) * (quant[56 + x] ?? 1)
+		if (s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0) {
+			const dc = s0 * 0.3535533905932738
+			for (let y = 0; y < 8; y += 1) tmp[y * 8 + x] = dc
+			continue
+		}
+		for (let y = 0; y < 8; y += 1) {
+			const angleBase = ((2 * y + 1) * Math.PI) / 16
+			tmp[y * 8 + x] =
+				s0 * 0.3535533905932738 +
+				0.5 *
+					(s1 * Math.cos(angleBase) +
+						s2 * Math.cos(2 * angleBase) +
+						s3 * Math.cos(3 * angleBase) +
+						s4 * Math.cos(4 * angleBase) +
+						s5 * Math.cos(5 * angleBase) +
+						s6 * Math.cos(6 * angleBase) +
+						s7 * Math.cos(7 * angleBase))
+		}
+	}
+	for (let y = 0; y < 8; y += 1) {
+		const rowOff = y * 8
+		const t0 = tmp[rowOff] ?? 0
+		const t1 = tmp[rowOff + 1] ?? 0
+		const t2 = tmp[rowOff + 2] ?? 0
+		const t3 = tmp[rowOff + 3] ?? 0
+		const t4 = tmp[rowOff + 4] ?? 0
+		const t5 = tmp[rowOff + 5] ?? 0
+		const t6 = tmp[rowOff + 6] ?? 0
+		const t7 = tmp[rowOff + 7] ?? 0
+		for (let x = 0; x < 8; x += 1) {
+			const angleBase = ((2 * x + 1) * Math.PI) / 16
+			const val =
+				t0 * 0.3535533905932738 +
+				0.5 *
+					(t1 * Math.cos(angleBase) +
+						t2 * Math.cos(2 * angleBase) +
+						t3 * Math.cos(3 * angleBase) +
+						t4 * Math.cos(4 * angleBase) +
+						t5 * Math.cos(5 * angleBase) +
+						t6 * Math.cos(6 * angleBase) +
+						t7 * Math.cos(7 * angleBase))
+			block[rowOff + x] = Math.max(0, Math.min(255, Math.round(val + 128)))
+		}
+	}
+	return block
+}
+
+/**
+ * Picks the near and far chroma plane rows an output row blends for upsampling.
+ *
+ * @param y - Output row
+ * @param scaleY - Chroma plane height divided by luma plane height
+ * @param planeH - Chroma plane height in rows
+ * @returns The nearest row and the neighboring row to blend with; both equal when no blend applies
+ *
+ * @example
+ * ```ts
+ * computePDFChromaRowPair(3, 0.5, 8) // [1, 2]
+ * ```
+ */
+export function computePDFChromaRowPair(
+	y: number,
+	scaleY: number,
+	planeH: number,
+): readonly [nearRow: number, farRow: number] {
+	if (scaleY >= 1) {
+		const row = Math.min(planeH - 1, Math.floor(y))
+		return [row, row]
+	}
+	if (scaleY === 0.5) {
+		const near = Math.min(planeH - 1, y >> 1)
+		const far = y === 0 ? 0 : y % 2 === 0 ? Math.max(0, near - 1) : Math.min(planeH - 1, near + 1)
+		return [near, far]
+	}
+	const row = Math.min(planeH - 1, Math.floor(y * scaleY))
+	return [row, row]
 }

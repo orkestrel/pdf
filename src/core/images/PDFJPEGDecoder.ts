@@ -1,7 +1,12 @@
 import type { PDFDecodedImage, PDFJPEGComponent, PDFJPEGHuffmanTable } from '../types.js'
 import { PDF_JPEG_ZIGZAG } from '../constants.js'
 import { PDFError } from '../errors.js'
-import { buildPDFJPEGHuffmanTable, extendPDFJPEGValue } from '../helpers.js'
+import {
+	buildPDFJPEGHuffmanTable,
+	computePDFChromaRowPair,
+	computePDFJPEGIDCTBlock,
+	extendPDFJPEGValue,
+} from '../helpers.js'
 
 /**
  * Decodes baseline, extended sequential, and progressive JPEG byte streams into RGB24 pixels.
@@ -116,13 +121,10 @@ export class PDFJPEGDecoder {
 			for (let by = 0; by < dims[1]; by += 1) {
 				for (let bx = 0; bx < dims[0]; bx += 1) {
 					const blockIdx = (by * dims[0] + bx) * 64
-					this.#computeJPEGIDCTBlock(
-						coeffs.subarray(blockIdx, blockIdx + 64),
-						quant,
-						plane,
-						by * 8 * planeW + bx * 8,
-						planeW,
-					)
+					const block = computePDFJPEGIDCTBlock(coeffs.subarray(blockIdx, blockIdx + 64), quant)
+					for (let row = 0; row < 8; row += 1) {
+						plane.set(block.subarray(row * 8, row * 8 + 8), (by * 8 + row) * planeW + bx * 8)
+					}
 				}
 			}
 			return { plane, planeW, planeH, hSample: comp.hSample, vSample: comp.vSample }
@@ -636,8 +638,8 @@ export class PDFJPEGDecoder {
 
 		for (let y = 0; y < h; y += 1) {
 			const y0 = Math.floor(y * sy0) * p0.planeW
-			const y1Pair = this.#chromaRowPair(y, sy1, p1.planeH)
-			const y2Pair = this.#chromaRowPair(y, sy2, p2.planeH)
+			const y1Pair = computePDFChromaRowPair(y, sy1, p1.planeH)
+			const y2Pair = computePDFChromaRowPair(y, sy2, p2.planeH)
 			const y3 = p3 !== undefined ? Math.floor(y * sy3) * p3.planeW : 0
 			for (let x = 0; x < w; x += 1) {
 				const c0 = p0.plane[y0 + Math.floor(x * sx0)] ?? 0
@@ -675,24 +677,6 @@ export class PDFJPEGDecoder {
 			}
 		}
 		return out
-	}
-
-	#chromaRowPair(
-		y: number,
-		scaleY: number,
-		planeH: number,
-	): readonly [nearRow: number, farRow: number] {
-		if (scaleY >= 1) {
-			const row = Math.min(planeH - 1, Math.floor(y))
-			return [row, row]
-		}
-		if (scaleY === 0.5) {
-			const near = Math.min(planeH - 1, y >> 1)
-			const far = y === 0 ? 0 : y % 2 === 0 ? Math.max(0, near - 1) : Math.min(planeH - 1, near + 1)
-			return [near, far]
-		}
-		const row = Math.min(planeH - 1, Math.floor(y * scaleY))
-		return [row, row]
 	}
 
 	#sampleChroma(
@@ -734,71 +718,5 @@ export class PDFJPEGDecoder {
 		const fn = plane[farRow * planeW + nearCol] ?? 0
 		const ff = plane[farRow * planeW + farCol] ?? 0
 		return (9 * nn + 3 * nf + 3 * fn + ff + 8) >> 4
-	}
-
-	// Runs an 8x8 JPEG inverse discrete cosine transform over dequantized DCT coefficients into `out`.
-	#computeJPEGIDCTBlock(
-		coeffs: Int16Array,
-		quant: Int32Array,
-		out: Uint8Array,
-		outOffset: number,
-		stride: number,
-	): void {
-		const tmp = new Float64Array(64)
-		for (let x = 0; x < 8; x += 1) {
-			const s0 = (coeffs[x] ?? 0) * (quant[x] ?? 1)
-			const s1 = (coeffs[8 + x] ?? 0) * (quant[8 + x] ?? 1)
-			const s2 = (coeffs[16 + x] ?? 0) * (quant[16 + x] ?? 1)
-			const s3 = (coeffs[24 + x] ?? 0) * (quant[24 + x] ?? 1)
-			const s4 = (coeffs[32 + x] ?? 0) * (quant[32 + x] ?? 1)
-			const s5 = (coeffs[40 + x] ?? 0) * (quant[40 + x] ?? 1)
-			const s6 = (coeffs[48 + x] ?? 0) * (quant[48 + x] ?? 1)
-			const s7 = (coeffs[56 + x] ?? 0) * (quant[56 + x] ?? 1)
-			if (s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0) {
-				const dc = s0 * 0.3535533905932738
-				for (let y = 0; y < 8; y += 1) tmp[y * 8 + x] = dc
-				continue
-			}
-			for (let y = 0; y < 8; y += 1) {
-				const angleBase = ((2 * y + 1) * Math.PI) / 16
-				tmp[y * 8 + x] =
-					s0 * 0.3535533905932738 +
-					0.5 *
-						(s1 * Math.cos(angleBase) +
-							s2 * Math.cos(2 * angleBase) +
-							s3 * Math.cos(3 * angleBase) +
-							s4 * Math.cos(4 * angleBase) +
-							s5 * Math.cos(5 * angleBase) +
-							s6 * Math.cos(6 * angleBase) +
-							s7 * Math.cos(7 * angleBase))
-			}
-		}
-		for (let y = 0; y < 8; y += 1) {
-			const rowOff = y * 8
-			const dstOff = outOffset + y * stride
-			const t0 = tmp[rowOff] ?? 0
-			const t1 = tmp[rowOff + 1] ?? 0
-			const t2 = tmp[rowOff + 2] ?? 0
-			const t3 = tmp[rowOff + 3] ?? 0
-			const t4 = tmp[rowOff + 4] ?? 0
-			const t5 = tmp[rowOff + 5] ?? 0
-			const t6 = tmp[rowOff + 6] ?? 0
-			const t7 = tmp[rowOff + 7] ?? 0
-			for (let x = 0; x < 8; x += 1) {
-				const angleBase = ((2 * x + 1) * Math.PI) / 16
-				const val =
-					t0 * 0.3535533905932738 +
-					0.5 *
-						(t1 * Math.cos(angleBase) +
-							t2 * Math.cos(2 * angleBase) +
-							t3 * Math.cos(3 * angleBase) +
-							t4 * Math.cos(4 * angleBase) +
-							t5 * Math.cos(5 * angleBase) +
-							t6 * Math.cos(6 * angleBase) +
-							t7 * Math.cos(7 * angleBase))
-				const clamped = Math.max(0, Math.min(255, Math.round(val + 128)))
-				out[dstOff + x] = clamped
-			}
-		}
 	}
 }

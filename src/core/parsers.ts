@@ -1,6 +1,7 @@
 import type {
 	PDFBox,
 	PDFContentToken,
+	PDFDecodeParms,
 	PDFDict,
 	PDFIndirectObjectResult,
 	PDFObject,
@@ -974,7 +975,8 @@ export function parsePDFCFFDict(bytes: Uint8Array): ReadonlyMap<number, readonly
  *
  * @param bytes - Content stream bytes
  * @param offset - Byte offset of the opening `[`
- * @returns Tuple `[token, nextOffset]`, or `undefined` when the array is truncated before its `]`
+ * @param depth - Number of arrays already open around this one. Default: `0`
+ * @returns Tuple `[token, nextOffset]`, or `undefined` when the array is truncated before its `]` or nests more than 16 arrays deep
  *
  * @example
  * ```ts
@@ -984,7 +986,9 @@ export function parsePDFCFFDict(bytes: Uint8Array): ReadonlyMap<number, readonly
 export function parsePDFContentArray(
 	bytes: Uint8Array,
 	offset: number,
+	depth = 0,
 ): readonly [token: PDFContentToken, nextOffset: number] | undefined {
+	if (depth > 16) return undefined
 	const items: PDFContentToken[] = []
 	let cursor = offset + 1
 	let closed = false
@@ -1012,7 +1016,7 @@ export function parsePDFContentArray(
 			if (isPDFName(name[0])) items.push({ category: 'name', value: name[0].value })
 			cursor = name[1]
 		} else if (ch === 91) {
-			const nested = parsePDFContentArray(bytes, next)
+			const nested = parsePDFContentArray(bytes, next, depth + 1)
 			if (nested === undefined) break
 			items.push(nested[0])
 			cursor = nested[1]
@@ -1221,4 +1225,37 @@ export function parsePDFContentTokens(bytes: Uint8Array): readonly PDFContentTok
 export function parsePDFCFFString(sid: number, strings: readonly string[]): string {
 	if (sid < PDF_CFF_STANDARD_STRINGS.length) return PDF_CFF_STANDARD_STRINGS[sid] ?? '.notdef'
 	return strings[sid - PDF_CFF_STANDARD_STRINGS.length] ?? '.notdef'
+}
+
+/**
+ * Parses a stream `/DecodeParms` entry into predictor and LZW parameters.
+ *
+ * @param value - Resolved `/DecodeParms` object, or `undefined` or `null` when the entry is absent
+ * @returns The numeric `Predictor`, `Colors`, `BitsPerComponent`, `Columns`, and `EarlyChange` entries that are present, or `undefined` when `value` is absent or `null`
+ * @throws {@link PDFError} With `FORMAT` when `value` is neither a dictionary nor `null`
+ *
+ * @example
+ * ```ts
+ * parsePDFDecodeParms(new Map([['Predictor', 12], ['Columns', 4]])) // { predictor: 12, columns: 4 }
+ * ```
+ */
+export function parsePDFDecodeParms(value: PDFObject | undefined): PDFDecodeParms | undefined {
+	if (value === undefined || value === null) return undefined
+	if (!isPDFDict(value)) {
+		throw new PDFError('Stream /DecodeParms entry must be a dictionary or null.', {
+			code: 'FORMAT',
+		})
+	}
+	const predictor = value.get('Predictor')
+	const colors = value.get('Colors')
+	const bitsPerComponent = value.get('BitsPerComponent')
+	const columns = value.get('Columns')
+	const earlyChange = value.get('EarlyChange')
+	return {
+		...(isFiniteNumber(predictor) ? { predictor } : {}),
+		...(isFiniteNumber(colors) ? { colors } : {}),
+		...(isFiniteNumber(bitsPerComponent) ? { bitsPerComponent } : {}),
+		...(isFiniteNumber(columns) ? { columns } : {}),
+		...(isFiniteNumber(earlyChange) ? { earlyChange } : {}),
+	}
 }

@@ -127,6 +127,39 @@ describe('PDFPageRenderer', () => {
 		expect(decodeRGB24PNGForTest(await raster.png()).pixels).toStrictEqual(raster.pixels)
 	})
 
+	it('strokes dashed lines with gaps and survives a 50 000 element dash array with a huge phase', async () => {
+		const contents = [
+			'0 0 0 RG\n4 w\n[10 10] 0 d\n0 10 m 100 10 l S\n',
+			`0 0 0 RG\n4 w\n[${'1 '.repeat(50_000)}] 1000000000 d\n0 10 m 100 10 l S\n`,
+		]
+		const [dashed, huge] = await Promise.all(
+			contents.map(async (content) => {
+				const pdf = buildClassicPDF(
+					[
+						{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+						{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+						{
+							id: 3,
+							body: encodeASCIIBytes(
+								'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 20] /Contents 4 0 R >>',
+							),
+						},
+						buildPDFStreamObject(4, '', encodeASCIIBytes(content)),
+					],
+					1,
+				)
+				const page = await (await createPDFDocument(pdf)).page(0)
+				return createPDFPageRenderer(page, { width: 100, height: 20 }).render()
+			}),
+		)
+		if (dashed === undefined || huge === undefined) throw new Error('Expected two rendered pages.')
+		expect(dashed.pixels[(10 * 100 + 5) * 3]).toBe(0)
+		expect(dashed.pixels[(10 * 100 + 15) * 3]).toBe(255)
+		expect(dashed.pixels[(10 * 100 + 25) * 3]).toBe(0)
+		expect(huge.pixels).toHaveLength(100 * 20 * 3)
+		expect(huge.pixels[(10 * 100 + 50) * 3]).toBeLessThan(255)
+	})
+
 	it('scans a JPEG passthrough page and a Flate page composited through an SMask onto white', async () => {
 		const jpeg = buildMinimalGrayJPEG()
 		const w2 = 16

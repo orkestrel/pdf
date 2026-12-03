@@ -8,6 +8,7 @@ import {
 	parsePDFContentArray,
 	parsePDFContentRange,
 	parsePDFContentTokens,
+	parsePDFDecodeParms,
 	parsePDFHeader,
 	parsePDFHexBytes,
 	parsePDFHexString,
@@ -447,6 +448,51 @@ describe('parsePDFContentArray, parsePDFInlineImage, and parsePDFContentTokens',
 		)
 		const run = `${'7 '.repeat(20_000)}re`
 		expect(parsePDFContentTokens(encodeASCIIBytes(run))).toHaveLength(20_001)
+	})
+})
+
+describe('parsePDFContentArray nesting', () => {
+	it('parses a 50 000 number array and refuses arrays nested past 16 levels without recursing deeply', () => {
+		const flat = parsePDFContentArray(encodeASCIIBytes(`[${'1 '.repeat(50_000)}]`), 0)
+		expect(flat?.[0]).toHaveProperty('value.length', 50_000)
+		const shallow = `${'['.repeat(16)}${']'.repeat(16)}`
+		expect(parsePDFContentArray(encodeASCIIBytes(shallow), 0)).toBeDefined()
+		const deep = `${'['.repeat(200_000)}${']'.repeat(200_000)}`
+		expect(parsePDFContentArray(encodeASCIIBytes(deep), 0)).toBeUndefined()
+		expect(parsePDFContentTokens(encodeASCIIBytes(`${deep} 1 g`))).toHaveLength(0)
+	})
+})
+
+describe('parsePDFDecodeParms', () => {
+	it('keeps only the numeric predictor and LZW entries', () => {
+		const parms = parsePDFDecodeParms(
+			new Map<string, PDFObject>([
+				['Predictor', 12],
+				['Colors', 3],
+				['BitsPerComponent', 8],
+				['Columns', 4],
+				['EarlyChange', 0],
+				['Other', 9],
+			]),
+		)
+		expect(parms).toStrictEqual({
+			predictor: 12,
+			colors: 3,
+			bitsPerComponent: 8,
+			columns: 4,
+			earlyChange: 0,
+		})
+		expect(
+			parsePDFDecodeParms(
+				new Map<string, PDFObject>([['Predictor', { category: 'name', value: 'x' }]]),
+			),
+		).toStrictEqual({})
+	})
+
+	it('returns undefined for an absent or null entry and refuses a non-dictionary with FORMAT', () => {
+		expect(parsePDFDecodeParms(undefined)).toBeUndefined()
+		expect(parsePDFDecodeParms(null)).toBeUndefined()
+		expect(captureThrown(() => parsePDFDecodeParms(5))).toMatchObject({ code: 'FORMAT' })
 	})
 })
 

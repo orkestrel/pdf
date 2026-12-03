@@ -11,7 +11,12 @@ import type {
 import { decodeLatin1 } from '@orkestrel/codec'
 import { PDF_GLYPH_NAME_UNICODE, PDF_STANDARD_ENCODING_NAMES } from '../constants.js'
 import { PDFError } from '../errors.js'
-import { computePDFCFFSubrBias, decryptPDFType1Cipher, resolvePDFCIDGlyphId } from '../helpers.js'
+import {
+	computePDFCFFSubrBias,
+	decryptPDFType1Cipher,
+	readPDFTrueTypeCoords,
+	resolvePDFCIDGlyphId,
+} from '../helpers.js'
 import {
 	parsePDFCFFDict,
 	parsePDFCFFIndex,
@@ -652,35 +657,6 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 		return cff.codeToGid.get(code) ?? code
 	}
 
-	// Reads delta-encoded TrueType `glyf` X or Y coordinates into normalized 1-em units.
-	#readTrueTypeCoords(
-		sfnt: Uint8Array,
-		dv: DataView,
-		flags: readonly number[],
-		startPos: number,
-		shortMask: number,
-		sameMask: number,
-		invEm: number,
-	): readonly [coords: Float64Array, nextOffset: number] {
-		const numPts = flags.length
-		const coords = new Float64Array(numPts)
-		let pos = startPos
-		let acc = 0
-		for (let i = 0; i < numPts && pos <= sfnt.length; i += 1) {
-			const fl = flags[i] ?? 0
-			if ((fl & shortMask) !== 0) {
-				const delta = sfnt[pos] ?? 0
-				pos += 1
-				acc += (fl & sameMask) !== 0 ? delta : -delta
-			} else if ((fl & sameMask) === 0 && pos + 2 <= sfnt.length) {
-				acc += dv.getInt16(pos, false)
-				pos += 2
-			}
-			coords[i] = acc * invEm
-		}
-		return [coords, pos]
-	}
-
 	// Extracts vector outline segments in 1-em normalized coordinates for a TrueType glyph `gid`.
 	#extractTrueTypeOutline(font: PDFTrueTypeFontData, gid: number, depth = 0): PDFOutline {
 		if (depth > 8 || font.glyfOffset === 0 || font.locaOffset === 0 || gid < 0) return []
@@ -792,8 +768,8 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 			}
 		}
 		if (flags.length < numPts) return []
-		const [xs, ysPos] = this.#readTrueTypeCoords(sfnt, dv, flags, flagsPos, 2, 16, invEm)
-		const [ys] = this.#readTrueTypeCoords(sfnt, dv, flags, ysPos, 4, 32, invEm)
+		const [xs, ysPos] = readPDFTrueTypeCoords(sfnt, dv, flags, flagsPos, 2, 16, invEm)
+		const [ys] = readPDFTrueTypeCoords(sfnt, dv, flags, ysPos, 4, 32, invEm)
 		const out: PDFOutlineSegment[] = []
 		let first = 0
 		for (let contourIdx = 0; contourIdx < endPts.length; contourIdx += 1) {

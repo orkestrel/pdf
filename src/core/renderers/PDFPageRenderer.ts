@@ -1,5 +1,4 @@
 import type {
-	PDFBox,
 	PDFClipRegion,
 	PDFColor,
 	PDFColorSpace,
@@ -38,14 +37,20 @@ import {
 import { PDFError, isPDFError } from '../errors.js'
 import { PDFFontProgram } from '../fonts/PDFFontProgram.js'
 import {
+	accumulatePDFScanlineCoverage,
 	advancePDFScan,
+	buildPDFCircleContour,
 	checkPDFSignal,
 	computePDFPageTransform,
+	dashPDFContours,
 	encodePDFPNG,
+	groupPDFContentTokens,
 	invertPDFMatrix,
+	measurePDFContours,
 	multiplyPDFMatrix,
+	popPDFNumbers,
+	readPDFLastNumber,
 	renderPDFReceivedValue,
-	resolvePDFDashStart,
 	transformPDFPoint,
 } from '../helpers.js'
 import { PDFJPEGDecoder } from '../images/PDFJPEGDecoder.js'
@@ -719,12 +724,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	): Promise<void> {
 		if (depth > 8) return
 		const bundle = await this.#resolveResourcesBundle(resources, signal)
-		const tokens = parsePDFContentTokens(bytes)
-		const operands: PDFContentToken[] = []
-
-		for (let i = 0; i < tokens.length; i += 1) {
-			const tok = tokens[i]
-			if (tok === undefined) continue
+		for (const { token: tok, operands } of groupPDFContentTokens(parsePDFContentTokens(bytes))) {
 			if (tok.category === 'image') {
 				const imgStream: PDFStream = {
 					category: 'stream',
@@ -733,11 +733,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				}
 				const decoded = await this.#decodeImageStream(imgStream, bundle.colorSpaces, signal)
 				if (decoded !== undefined) this.#emitImage(decoded)
-				operands.length = 0
-				continue
-			}
-			if (tok.category !== 'operator') {
-				operands.push(tok)
 				continue
 			}
 			const op = tok.value
@@ -747,7 +742,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				const restored = this.#gsStack.pop()
 				if (restored !== undefined) this.#gs = restored
 			} else if (op === 'cm' && operands.length >= 6) {
-				const m = this.#popNumbers(operands, 6)
+				const m = popPDFNumbers(operands, 6)
 				if (m !== undefined) {
 					this.#gs = {
 						...this.#gs,
@@ -768,16 +763,16 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					if (gsDict !== undefined) this.#applyExtGState(gsDict)
 				}
 			} else if (op === 'w' && operands.length >= 1) {
-				const wVal = this.#lastNumber(operands)
+				const wVal = readPDFLastNumber(operands)
 				if (wVal !== undefined) this.#setStroke({ width: Math.max(0, wVal) })
 			} else if (op === 'J' && operands.length >= 1) {
-				const cap = this.#lastNumber(operands)
+				const cap = readPDFLastNumber(operands)
 				if (cap !== undefined) this.#setStroke({ cap: Math.floor(cap) })
 			} else if (op === 'j' && operands.length >= 1) {
-				const join = this.#lastNumber(operands)
+				const join = readPDFLastNumber(operands)
 				if (join !== undefined) this.#setStroke({ join: Math.floor(join) })
 			} else if (op === 'M' && operands.length >= 1) {
-				const miter = this.#lastNumber(operands)
+				const miter = readPDFLastNumber(operands)
 				if (miter !== undefined) this.#setStroke({ miter: Math.max(1, miter) })
 			} else if (op === 'd' && operands.length >= 2) {
 				const arrTok = operands[operands.length - 2]
@@ -801,16 +796,16 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					else this.#setStroke({ space })
 				}
 			} else if ((op === 'rg' || op === 'RG') && operands.length >= 3) {
-				this.#setDeviceColor(op === 'rg', { category: 'rgb' }, this.#popNumbers(operands, 3))
+				this.#setDeviceColor(op === 'rg', { category: 'rgb' }, popPDFNumbers(operands, 3))
 			} else if ((op === 'g' || op === 'G') && operands.length >= 1) {
-				const gVal = this.#lastNumber(operands)
+				const gVal = readPDFLastNumber(operands)
 				this.#setDeviceColor(
 					op === 'g',
 					{ category: 'gray' },
 					gVal === undefined ? undefined : [gVal],
 				)
 			} else if ((op === 'k' || op === 'K') && operands.length >= 4) {
-				this.#setDeviceColor(op === 'k', { category: 'cmyk' }, this.#popNumbers(operands, 4))
+				this.#setDeviceColor(op === 'k', { category: 'cmyk' }, popPDFNumbers(operands, 4))
 			} else if (op === 'sc' || op === 'scn' || op === 'SC' || op === 'SCN') {
 				const nums = operands
 					.filter(
@@ -824,7 +819,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					this.#setStroke({ color: this.#convertColorToRGB(this.#gs.stroke.space, nums) })
 				}
 			} else if (op === 'm' && operands.length >= 2) {
-				const nums = this.#popNumbers(operands, 2)
+				const nums = popPDFNumbers(operands, 2)
 				if (nums !== undefined) {
 					if (this.#curContour.length > 0) this.#pathContours.push(this.#curContour)
 					this.#curX = nums[0] ?? 0
@@ -835,7 +830,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					this.#curClosed = false
 				}
 			} else if (op === 'l' && operands.length >= 2) {
-				const nums = this.#popNumbers(operands, 2)
+				const nums = popPDFNumbers(operands, 2)
 				if (nums !== undefined) {
 					this.#curX = nums[0] ?? 0
 					this.#curY = nums[1] ?? 0
@@ -855,7 +850,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					this.#curClosed = true
 				}
 			} else if (op === 're' && operands.length >= 4) {
-				const nums = this.#popNumbers(operands, 4)
+				const nums = popPDFNumbers(operands, 4)
 				if (nums !== undefined) {
 					if (this.#curContour.length > 0) {
 						this.#pathContours.push(this.#curContour)
@@ -902,7 +897,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					this.#setText({ font: fontTok.value, size: sizeTok.value })
 				}
 			} else if (op === 'Tm' && operands.length >= 6) {
-				const nums = this.#popNumbers(operands, 6)
+				const nums = popPDFNumbers(operands, 6)
 				if (nums !== undefined) {
 					this.#tm = [
 						nums[0] ?? 1,
@@ -915,7 +910,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					this.#tlm = [...this.#tm]
 				}
 			} else if ((op === 'Td' || op === 'TD') && operands.length >= 2) {
-				const nums = this.#popNumbers(operands, 2)
+				const nums = popPDFNumbers(operands, 2)
 				if (nums !== undefined) {
 					const tx = nums[0] ?? 0
 					const ty = nums[1] ?? 0
@@ -927,22 +922,22 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				this.#tlm = multiplyPDFMatrix(this.#tlm, [1, 0, 0, 1, 0, -this.#gs.text.leading])
 				this.#tm = [...this.#tlm]
 			} else if (op === 'Tc' && operands.length >= 1) {
-				const val = this.#lastNumber(operands)
+				const val = readPDFLastNumber(operands)
 				if (val !== undefined) this.#setText({ character: val })
 			} else if (op === 'Tw' && operands.length >= 1) {
-				const val = this.#lastNumber(operands)
+				const val = readPDFLastNumber(operands)
 				if (val !== undefined) this.#setText({ word: val })
 			} else if (op === 'Tz' && operands.length >= 1) {
-				const val = this.#lastNumber(operands)
+				const val = readPDFLastNumber(operands)
 				if (val !== undefined) this.#setText({ scale: val })
 			} else if (op === 'TL' && operands.length >= 1) {
-				const val = this.#lastNumber(operands)
+				const val = readPDFLastNumber(operands)
 				if (val !== undefined) this.#setText({ leading: val })
 			} else if (op === 'Tr' && operands.length >= 1) {
-				const val = this.#lastNumber(operands)
+				const val = readPDFLastNumber(operands)
 				if (val !== undefined) this.#setText({ mode: Math.floor(val) })
 			} else if (op === 'Ts' && operands.length >= 1) {
-				const val = this.#lastNumber(operands)
+				const val = readPDFLastNumber(operands)
 				if (val !== undefined) this.#setText({ rise: val })
 			} else if (op === 'Tj' && operands.length >= 1) {
 				const strTok = operands[operands.length - 1]
@@ -1030,7 +1025,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					}
 				}
 			}
-			operands.length = 0
 		}
 	}
 
@@ -1074,24 +1068,8 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		this.#gs = { ...this.#gs, text: { ...this.#gs.text, ...patch } }
 	}
 
-	#lastNumber(operands: readonly PDFContentToken[]): number | undefined {
-		const last = operands[operands.length - 1]
-		return last?.category === 'number' ? last.value : undefined
-	}
-
-	#popNumbers(operands: readonly PDFContentToken[], count: number): readonly number[] | undefined {
-		if (operands.length < count) return undefined
-		const slice = operands.slice(operands.length - count)
-		const nums: number[] = []
-		for (const item of slice) {
-			if (item.category !== 'number') return undefined
-			nums.push(item.value)
-		}
-		return nums
-	}
-
 	#appendCubicPath(op: 'c' | 'v' | 'y', operands: readonly PDFContentToken[]): void {
-		const nums = this.#popNumbers(operands, op === 'c' ? 6 : 4)
+		const nums = popPDFNumbers(operands, op === 'c' ? 6 : 4)
 		if (nums === undefined) return
 		const x1 = op === 'v' ? this.#curX : (nums[0] ?? 0)
 		const y1 = op === 'v' ? this.#curY : (nums[1] ?? 0)
@@ -1233,7 +1211,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 
 	// Builds a clip region with its bounds and, for an axis-aligned rectangle, its exact rectangle.
 	#buildClipRegion(contours: readonly PDFContour[], rule: PDFFillRule): PDFClipRegion | undefined {
-		const bounds = this.#measureContours(contours)
+		const bounds = measurePDFContours(contours)
 		if (bounds === undefined) return undefined
 		const first = contours[0]
 		const isAxisRect =
@@ -1251,28 +1229,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		return { contours, rule, bounds, ...(isAxisRect ? { rect: bounds } : {}) }
 	}
 
-	// Measures the pixel bounds `[x0, y0, x1, y1]` of contours, or `undefined` when they hold no point.
-	#measureContours(contours: readonly PDFContour[]): PDFBox | undefined {
-		let minX = Number.POSITIVE_INFINITY
-		let minY = Number.POSITIVE_INFINITY
-		let maxX = Number.NEGATIVE_INFINITY
-		let maxY = Number.NEGATIVE_INFINITY
-		for (let c = 0; c < contours.length; c += 1) {
-			const poly = contours[c]
-			if (poly === undefined) continue
-			for (let p = 0; p < poly.length; p += 1) {
-				const pt = poly[p]
-				if (pt === undefined) continue
-				if (pt[0] < minX) minX = pt[0]
-				if (pt[0] > maxX) maxX = pt[0]
-				if (pt[1] < minY) minY = pt[1]
-				if (pt[1] > maxY) maxY = pt[1]
-			}
-		}
-		if (minX > maxX || minY > maxY) return undefined
-		return [minX, minY, maxX, maxY]
-	}
-
 	// Records one fill command clipped by the current clip stack.
 	#emitFill(
 		contours: readonly PDFContour[],
@@ -1280,7 +1236,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		alpha: number,
 		rule: PDFFillRule,
 	): void {
-		const bounds = this.#measureContours(contours)
+		const bounds = measurePDFContours(contours)
 		if (bounds === undefined) return
 		this.#commands.push({
 			category: 'fill',
@@ -1338,7 +1294,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const out: PDFContour[] = []
 		const dashedContours =
 			dashArray.length > 0 && dashArray.some((d) => d > 0)
-				? this.#dashContours(contours, dashArray, dashPhase, closed)
+				? dashPDFContours(contours, dashArray, dashPhase, closed)
 				: contours.map((poly) => ({ poly, closed }))
 
 		for (const { poly, closed: isClosed } of dashedContours) {
@@ -1369,8 +1325,8 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					[sx + nx, sy + ny],
 				])
 				if (!isClosed && lineCap === 1) {
-					if (i === 0) out.push(this.#buildCircleContour(p0[0], p0[1], halfW, 8))
-					if (i === segCount - 1) out.push(this.#buildCircleContour(p1[0], p1[1], halfW, 8))
+					if (i === 0) out.push(buildPDFCircleContour(p0[0], p0[1], halfW, 8))
+					if (i === segCount - 1) out.push(buildPDFCircleContour(p1[0], p1[1], halfW, 8))
 				}
 				// Corner join between segment i and next segment
 				const hasNext = isClosed || i + 1 < segCount
@@ -1388,7 +1344,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 							const cross = ux * uy2 - uy * ux2
 							if (Math.abs(cross) > 1e-3) {
 								if (lineJoin === 1) {
-									out.push(this.#buildCircleContour(p1[0], p1[1], halfW, 8))
+									out.push(buildPDFCircleContour(p1[0], p1[1], halfW, 8))
 								} else {
 									const sign = cross > 0 ? -1 : 1
 									const ax = p1[0] + sign * nx
@@ -1419,78 +1375,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			}
 		}
 		return out
-	}
-
-	// Splits polylines according to a PDF dash pattern `[on, off, ...]` and `dashPhase`.
-	#dashContours(
-		contours: readonly PDFContour[],
-		dashArray: readonly number[],
-		dashPhase: number,
-		closed: boolean,
-	): ReadonlyArray<{ readonly poly: PDFContour; readonly closed: boolean }> {
-		const pattern = dashArray.length % 2 === 1 ? [...dashArray, ...dashArray] : dashArray
-		const cycle = pattern.reduce((sum, v) => sum + Math.max(0, v), 0)
-		if (cycle <= 1e-4) return contours.map((poly) => ({ poly, closed }))
-		const result: Array<{ readonly poly: PDFContour; readonly closed: boolean }> = []
-		for (const poly of contours) {
-			if (poly.length < 2) continue
-			const startDash = resolvePDFDashStart(pattern, dashPhase)
-			const initialCurrent: PDFPoint[] =
-				startDash.index % 2 === 0 && poly[0] !== undefined ? [poly[0]] : []
-			const dashState = {
-				patIdx: startDash.index,
-				rem: startDash.remaining,
-				drawing: startDash.index % 2 === 0,
-				current: initialCurrent,
-			}
-			const segCount = closed ? poly.length : poly.length - 1
-			for (let i = 0; i < segCount; i += 1) {
-				const a = poly[i]
-				const b = poly[(i + 1) % poly.length]
-				if (a === undefined || b === undefined) continue
-				const segLen = Math.hypot(b[0] - a[0], b[1] - a[1])
-				if (segLen < 1e-5) continue
-				let pos = 0
-				let steps = 0
-				for (let at = pos; at < segLen - 1e-5 && steps < 10_000; at = pos) {
-					const stepLen = Math.min(dashState.rem, segLen - at)
-					const nextPos = at + stepLen
-					const t = nextPos / segLen
-					const pt: PDFPoint = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
-					steps += 1
-					if (dashState.drawing) {
-						if (dashState.current.length === 0) {
-							const t0 = at / segLen
-							dashState.current.push([a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0])
-						}
-						dashState.current.push(pt)
-					}
-					pos = nextPos
-					dashState.rem -= stepLen
-					if (dashState.rem <= 1e-5) {
-						if (dashState.drawing && dashState.current.length >= 2) {
-							result.push({ poly: dashState.current, closed: false })
-						}
-						dashState.current = []
-						dashState.patIdx = (dashState.patIdx + 1) % pattern.length
-						dashState.drawing = dashState.patIdx % 2 === 0
-						dashState.rem = Math.max(1e-4, pattern[dashState.patIdx] ?? 1)
-					}
-				}
-			}
-			if (dashState.drawing && dashState.current.length >= 2) {
-				result.push({ poly: dashState.current, closed: false })
-			}
-		}
-		return result
-	}
-
-	// Builds an N-sided polygonal circle contour centered at `(cx, cy)` with radius `r`.
-	#buildCircleContour(cx: number, cy: number, radius: number, sides: number): PDFContour {
-		return Array.from({ length: sides }, (_, idx) => {
-			const theta = (idx / sides) * Math.PI * 2
-			return [cx + Math.cos(theta) * radius, cy + Math.sin(theta) * radius] as const
-		})
 	}
 
 	// Builds stroked filled contours for a printable ASCII code point from Standard-14 stroke tables.
@@ -1630,86 +1514,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		return contours
 	}
 
-	// Computes fractional scanline coverage for one sub-scanline over `contours` into `coverage`.
-	#accumulateScanlineCoverage(
-		contours: readonly PDFContour[],
-		scanY: number,
-		weight: number,
-		evenOdd: boolean,
-		width: number,
-		coverage: Float32Array,
-		crossings: Array<readonly [x: number, dir: number]>,
-	): void {
-		crossings.length = 0
-		for (let c = 0; c < contours.length; c += 1) {
-			const poly = contours[c]
-			if (poly === undefined || poly.length < 3) continue
-			const n = poly.length
-			for (let i = 0; i < n; i += 1) {
-				const p1 = poly[i]
-				const p2 = poly[(i + 1) % n]
-				if (p1 === undefined || p2 === undefined) continue
-				const y1 = p1[1]
-				const y2 = p2[1]
-				if (y1 <= scanY && y2 > scanY) {
-					const x = p1[0] + ((scanY - y1) * (p2[0] - p1[0])) / (y2 - y1)
-					crossings.push([x, 1])
-				} else if (y2 <= scanY && y1 > scanY) {
-					const x = p1[0] + ((scanY - y1) * (p2[0] - p1[0])) / (y2 - y1)
-					crossings.push([x, -1])
-				}
-			}
-		}
-		if (crossings.length < 2) return
-		crossings.sort((a, b) => a[0] - b[0])
-		if (evenOdd) {
-			for (let i = 0; i + 1 < crossings.length; i += 2) {
-				const x0 = Math.max(0, crossings[i]?.[0] ?? 0)
-				const x1 = Math.min(width, crossings[i + 1]?.[0] ?? 0)
-				if (x1 <= x0) continue
-				const px0 = Math.floor(x0)
-				const px1 = Math.floor(Math.max(x0, x1 - 1e-6))
-				if (px0 === px1) {
-					if (px0 >= 0 && px0 < width) coverage[px0] = (coverage[px0] ?? 0) + (x1 - x0) * weight
-				} else {
-					if (px0 >= 0 && px0 < width) {
-						coverage[px0] = (coverage[px0] ?? 0) + (px0 + 1 - x0) * weight
-					}
-					for (let px = px0 + 1; px < px1; px += 1) {
-						if (px >= 0 && px < width) coverage[px] = (coverage[px] ?? 0) + weight
-					}
-					if (px1 >= 0 && px1 < width) {
-						coverage[px1] = (coverage[px1] ?? 0) + (x1 - px1) * weight
-					}
-				}
-			}
-			return
-		}
-		let winding = 0
-		for (let i = 0; i + 1 < crossings.length; i += 1) {
-			winding += crossings[i]?.[1] ?? 0
-			if (winding === 0) continue
-			const x0 = Math.max(0, crossings[i]?.[0] ?? 0)
-			const x1 = Math.min(width, crossings[i + 1]?.[0] ?? 0)
-			if (x1 <= x0) continue
-			const px0 = Math.floor(x0)
-			const px1 = Math.floor(Math.max(x0, x1 - 1e-6))
-			if (px0 === px1) {
-				if (px0 >= 0 && px0 < width) coverage[px0] = (coverage[px0] ?? 0) + (x1 - x0) * weight
-			} else {
-				if (px0 >= 0 && px0 < width) {
-					coverage[px0] = (coverage[px0] ?? 0) + (px0 + 1 - x0) * weight
-				}
-				for (let px = px0 + 1; px < px1; px += 1) {
-					if (px >= 0 && px < width) coverage[px] = (coverage[px] ?? 0) + weight
-				}
-				if (px1 >= 0 && px1 < width) {
-					coverage[px1] = (coverage[px1] ?? 0) + (x1 - px1) * weight
-				}
-			}
-		}
-	}
-
 	// Rasterizes filled polygon `contours` into an RGB24 `strip` buffer with 4x sub-scanline analytic coverage antialiasing.
 	#rasterizeContoursIntoStrip(
 		contours: readonly PDFContour[],
@@ -1748,35 +1552,32 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			singleRect === undefined && clips.length > 0
 				? clips.filter((clip) => clip.rect !== undefined)
 				: []
-		const crossings: Array<readonly [x: number, dir: number]> = []
 		const [r, g, b] = rgb
 
 		for (let row = startY; row <= endY; row += 1) {
 			const py = y0 + row
 			coverage.fill(0, startX, endX + 1)
 			for (let sub = 0; sub < 4; sub += 1) {
-				this.#accumulateScanlineCoverage(
+				accumulatePDFScanlineCoverage(
 					contours,
 					py + (sub + 0.5) * 0.25,
 					0.25,
 					evenOdd,
 					width,
 					coverage,
-					crossings,
 				)
 			}
 			if (hasPolyClips) {
 				for (const clip of polyClips) {
 					clipCoverage.fill(0, startX, endX + 1)
 					for (let sub = 0; sub < 4; sub += 1) {
-						this.#accumulateScanlineCoverage(
+						accumulatePDFScanlineCoverage(
 							clip.contours,
 							py + (sub + 0.5) * 0.25,
 							0.25,
 							clip.rule === 'evenodd',
 							width,
 							clipCoverage,
-							crossings,
 						)
 					}
 					for (let px = startX; px <= endX; px += 1) {

@@ -5,7 +5,6 @@ import type {
 	PDFObject,
 	PDFStream,
 } from '../types.js'
-import { isFiniteNumber } from '@orkestrel/contract'
 import {
 	PDF_CODE_ORDER,
 	PDF_DISTANCE_CODES,
@@ -15,13 +14,16 @@ import {
 } from '../constants.js'
 import { PDFError } from '../errors.js'
 import {
+	applyPDFPNGPredictor,
+	applyPDFTIFFPredictor,
 	buildPDFInflateTable,
 	growPDFInflateOutput,
 	parsePDFHexDigit,
 	peekPDFInflateBits,
 	readPDFBigEndianBits,
 } from '../helpers.js'
-import { isPDFDict, isPDFName, isPDFPositiveInteger } from '../validators.js'
+import { parsePDFDecodeParms } from '../parsers.js'
+import { isPDFName } from '../validators.js'
 
 /**
  * Decodes PDF stream filters synchronously under byte and expansion-ratio caps.
@@ -96,7 +98,7 @@ export class PDFInflater implements PDFInflaterInterface {
 		if (!isPDFName(filter)) {
 			throw new PDFError('PDF stream /Filter entry must be a name.', { code: 'FORMAT' })
 		}
-		const parms = this.#parseDecodeParms(rawParms)
+		const parms = parsePDFDecodeParms(rawParms)
 		const name = filter.value
 		if (name === 'FlateDecode' || name === 'Fl') {
 			return this.#applyPredictor(this.#inflateZlib(data), parms)
@@ -425,7 +427,8 @@ export class PDFInflater implements PDFInflaterInterface {
 	#decodeASCII85(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 		const limit = this.#computeStreamLimit(bytes.length)
 		const out: number[] = []
-		const group: number[] = []
+		// Appends every base-85 digit read; a full group of five closes whenever the count reaches a multiple of five.
+		const digits: number[] = []
 		let sawTilde = false
 		for (let index = 0; index < bytes.length; index += 1) {
 			const b = bytes[index] ?? 0
@@ -442,7 +445,7 @@ export class PDFInflater implements PDFInflaterInterface {
 				continue
 			}
 			if (b === 122) {
-				if (group.length !== 0) {
+				if (digits.length % 5 !== 0) {
 					throw new PDFError(
 						`ASCII85Decode "z" shortcut inside partial tuple at offset ${index}.`,
 						{
@@ -466,8 +469,9 @@ export class PDFInflater implements PDFInflaterInterface {
 					context: { offset: index, byte: b },
 				})
 			}
-			group.push(b - 33)
-			if (group.length === 5) {
+			digits.push(b - 33)
+			if (digits.length % 5 === 0) {
+				const group = digits.slice(digits.length - 5)
 				const value =
 					((((group[0] ?? 0) * 85 + (group[1] ?? 0)) * 85 + (group[2] ?? 0)) * 85 +
 						(group[3] ?? 0)) *
@@ -486,9 +490,9 @@ export class PDFInflater implements PDFInflaterInterface {
 					})
 				}
 				out.push((value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff)
-				group.length = 0
 			}
 		}
+		const group = digits.slice(digits.length - (digits.length % 5))
 		if (group.length === 1) {
 			throw new PDFError('ASCII85Decode stream ended with a single dangling digit.', {
 				code: 'FORMAT',
@@ -602,154 +606,15 @@ export class PDFInflater implements PDFInflaterInterface {
 		return out.slice(0, outPos)
 	}
 
-	// Reverses PNG scanline filtering (`Predictor` `10` through `15`) on decoded stream bytes.
-	#applyPNGPredictor(bytes: Uint8Array, parms?: PDFDecodeParms): Uint8Array<ArrayBuffer> {
-		const colors = parms?.colors ?? 1
-		const bpc = parms?.bitsPerComponent ?? 8
-		const columns = parms?.columns ?? 1
-		if (
-			!isPDFPositiveInteger(colors) ||
-			!isPDFPositiveInteger(bpc) ||
-			!isPDFPositiveInteger(columns)
-		) {
-			throw new PDFError('Invalid PNG predictor /DecodeParms geometry.', { code: 'FORMAT' })
-		}
-		const bpp = Math.max(1, Math.ceil((colors * bpc) / 8))
-		const rowBytes = Math.ceil((colors * bpc * columns) / 8)
-		const stride = 1 + rowBytes
-		const rows = Math.floor(bytes.length / stride)
-		const out = new Uint8Array(rows * rowBytes)
-		for (let y = 0; y < rows; y += 1) {
-			const filterType = bytes[y * stride] ?? 0
-			if (filterType > 4) {
-				throw new PDFError(`Invalid PNG row predictor type ${filterType} at row ${y}.`, {
-					code: 'FORMAT',
-					context: { filterType, row: y },
-				})
-			}
-			const src = y * stride + 1
-			const dst = y * rowBytes
-			for (let x = 0; x < rowBytes; x += 1) {
-				const raw = bytes[src + x] ?? 0
-				const a = x >= bpp ? (out[dst + x - bpp] ?? 0) : 0
-				const b = y > 0 ? (out[dst - rowBytes + x] ?? 0) : 0
-				const c = y > 0 && x >= bpp ? (out[dst - rowBytes + x - bpp] ?? 0) : 0
-				if (filterType === 0) {
-					out[dst + x] = raw
-				} else if (filterType === 1) {
-					out[dst + x] = (raw + a) & 0xff
-				} else if (filterType === 2) {
-					out[dst + x] = (raw + b) & 0xff
-				} else if (filterType === 3) {
-					out[dst + x] = (raw + ((a + b) >> 1)) & 0xff
-				} else {
-					const p = a + b - c
-					const pa = Math.abs(p - a)
-					const pb = Math.abs(p - b)
-					const pc = Math.abs(p - c)
-					const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c
-					out[dst + x] = (raw + pr) & 0xff
-				}
-			}
-		}
-		return out
-	}
-
-	// Reverses TIFF Predictor 2 horizontal differencing on decoded stream bytes.
-	#applyTIFFPredictor(bytes: Uint8Array, parms?: PDFDecodeParms): Uint8Array<ArrayBuffer> {
-		const colors = parms?.colors ?? 1
-		const bpc = parms?.bitsPerComponent ?? 8
-		const columns = parms?.columns ?? 1
-		if (!isPDFPositiveInteger(colors) || !isPDFPositiveInteger(columns)) {
-			throw new PDFError('Invalid TIFF predictor /DecodeParms geometry.', { code: 'FORMAT' })
-		}
-		if (bpc !== 1 && bpc !== 2 && bpc !== 4 && bpc !== 8 && bpc !== 16) {
-			throw new PDFError(`Unsupported TIFF predictor BitsPerComponent ${String(bpc)}.`, {
-				code: 'UNSUPPORTED',
-				context: { bpc },
-			})
-		}
-		const samplesPerRow = colors * columns
-		const rowBytes = Math.ceil((samplesPerRow * bpc) / 8)
-		const rows = Math.floor(bytes.length / rowBytes)
-		const out = new Uint8Array(bytes)
-		if (bpc === 8) {
-			for (let y = 0; y < rows; y += 1) {
-				const rowStart = y * rowBytes
-				for (let x = colors; x < rowBytes; x += 1) {
-					out[rowStart + x] = ((out[rowStart + x] ?? 0) + (out[rowStart + x - colors] ?? 0)) & 0xff
-				}
-			}
-			return out
-		}
-		if (bpc === 16) {
-			for (let y = 0; y < rows; y += 1) {
-				const rowStart = y * rowBytes
-				for (let s = colors; s < samplesPerRow; s += 1) {
-					const curOff = rowStart + s * 2
-					const prevOff = rowStart + (s - colors) * 2
-					const curVal = ((out[curOff] ?? 0) << 8) | (out[curOff + 1] ?? 0)
-					const prevVal = ((out[prevOff] ?? 0) << 8) | (out[prevOff + 1] ?? 0)
-					const sum = (curVal + prevVal) & 0xffff
-					out[curOff] = sum >>> 8
-					out[curOff + 1] = sum & 0xff
-				}
-			}
-			return out
-		}
-		const mask = (1 << bpc) - 1
-		const perByte = 8 / bpc
-		for (let y = 0; y < rows; y += 1) {
-			const rowStart = y * rowBytes
-			const samples = new Uint8Array(samplesPerRow)
-			for (let s = 0; s < samplesPerRow; s += 1) {
-				const byteIdx = rowStart + Math.floor(s / perByte)
-				const shift = (perByte - 1 - (s % perByte)) * bpc
-				const raw = ((out[byteIdx] ?? 0) >>> shift) & mask
-				const prev = s >= colors ? (samples[s - colors] ?? 0) : 0
-				samples[s] = (raw + prev) & mask
-			}
-			for (let b = 0; b < rowBytes; b += 1) out[rowStart + b] = 0
-			for (let s = 0; s < samplesPerRow; s += 1) {
-				const byteIdx = rowStart + Math.floor(s / perByte)
-				const shift = (perByte - 1 - (s % perByte)) * bpc
-				out[byteIdx] = (out[byteIdx] ?? 0) | ((samples[s] ?? 0) << shift)
-			}
-		}
-		return out
-	}
-
 	// Applies a PDF `/Predictor` transform (`1` none, `2` TIFF, `10..15` PNG) to decoded bytes.
 	#applyPredictor(bytes: Uint8Array<ArrayBuffer>, parms?: PDFDecodeParms): Uint8Array<ArrayBuffer> {
 		const predictor = parms?.predictor ?? 1
 		if (predictor === 1) return bytes
-		if (predictor === 2) return this.#applyTIFFPredictor(bytes, parms)
-		if (predictor >= 10 && predictor <= 15) return this.#applyPNGPredictor(bytes, parms)
+		if (predictor === 2) return applyPDFTIFFPredictor(bytes, parms)
+		if (predictor >= 10 && predictor <= 15) return applyPDFPNGPredictor(bytes, parms)
 		throw new PDFError(`Unsupported PDF stream /Predictor ${predictor}.`, {
 			code: 'UNSUPPORTED',
 			context: { predictor },
 		})
-	}
-
-	// Parses a stream `/DecodeParms` dictionary into {@link PDFDecodeParms}.
-	#parseDecodeParms(value: PDFObject | undefined): PDFDecodeParms | undefined {
-		if (value === undefined || value === null) return undefined
-		if (!isPDFDict(value)) {
-			throw new PDFError('Stream /DecodeParms entry must be a dictionary or null.', {
-				code: 'FORMAT',
-			})
-		}
-		const predictor = value.get('Predictor')
-		const colors = value.get('Colors')
-		const bitsPerComponent = value.get('BitsPerComponent')
-		const columns = value.get('Columns')
-		const earlyChange = value.get('EarlyChange')
-		return {
-			...(isFiniteNumber(predictor) ? { predictor } : {}),
-			...(isFiniteNumber(colors) ? { colors } : {}),
-			...(isFiniteNumber(bitsPerComponent) ? { bitsPerComponent } : {}),
-			...(isFiniteNumber(columns) ? { columns } : {}),
-			...(isFiniteNumber(earlyChange) ? { earlyChange } : {}),
-		}
 	}
 }
