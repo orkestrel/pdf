@@ -1,4 +1,12 @@
-import type { PDFGridPreset, PDFLimits, PDFMatrix, PDFScanState } from './types.js'
+import type {
+	PDFGridPreset,
+	PDFLimits,
+	PDFMatrix,
+	PDFPageThresholds,
+	PDFScanState,
+	PDFTextLayoutOptions,
+	PDFTextState,
+} from './types.js'
 
 /**
  * Lists the failure condition codes raised by {@link PDFError}.
@@ -108,6 +116,110 @@ export const PDF_OBJECT_STREAM_CACHE_LIMIT = 32
  * ```
  */
 export const PDF_MAX_GRAPHICS_DEPTH = 64
+
+/**
+ * Bounds how deep form XObjects nest inside one page; a deeper form draws nothing.
+ *
+ * @example
+ * ```ts
+ * PDF_MAX_FORM_DEPTH // 8
+ * ```
+ */
+export const PDF_MAX_FORM_DEPTH = 8
+
+/**
+ * Lists the path-painting operators that fill or stroke the current path.
+ *
+ * @example
+ * ```ts
+ * PDF_PAINT_OPERATORS.includes('f*') // true
+ * ```
+ */
+export const PDF_PAINT_OPERATORS: readonly string[] = Object.freeze([
+	'f',
+	'F',
+	'f*',
+	'S',
+	's',
+	'B',
+	'B*',
+	'b',
+	'b*',
+])
+
+/**
+ * Holds how far a glyph box reaches below the baseline, in em.
+ *
+ * @example
+ * ```ts
+ * PDF_TEXT_DESCENT // 0.2
+ * ```
+ */
+export const PDF_TEXT_DESCENT = 0.2
+
+/**
+ * Holds how far a glyph box reaches above the baseline, in em.
+ *
+ * @example
+ * ```ts
+ * PDF_TEXT_ASCENT // 0.8
+ * ```
+ */
+export const PDF_TEXT_ASCENT = 0.8
+
+/**
+ * Holds the text state a content stream starts from: default style, identity matrices, and no glyphs.
+ *
+ * @example
+ * ```ts
+ * PDF_TEXT_INITIAL.style.size // 12
+ * ```
+ */
+export const PDF_TEXT_INITIAL: PDFTextState = Object.freeze({
+	style: Object.freeze({
+		font: '',
+		size: 12,
+		character: 0,
+		word: 0,
+		scale: 100,
+		leading: 0,
+		mode: 0,
+		rise: 0,
+	}),
+	matrix: Object.freeze<PDFMatrix>([1, 0, 0, 1, 0, 0]),
+	line: Object.freeze<PDFMatrix>([1, 0, 0, 1, 0, 0]),
+	stack: Object.freeze([]),
+	glyphs: Object.freeze([]),
+})
+
+/**
+ * Holds the default line grouping and reading-order thresholds, in em of the text size.
+ *
+ * @example
+ * ```ts
+ * PDF_TEXT_LAYOUT.gutter // 1
+ * ```
+ */
+export const PDF_TEXT_LAYOUT: Required<PDFTextLayoutOptions> = Object.freeze({
+	word: 0.15,
+	line: 0.5,
+	gutter: 1,
+	block: 1,
+})
+
+/**
+ * Holds the default thresholds a page category derives from.
+ *
+ * @example
+ * ```ts
+ * PDF_PAGE_THRESHOLDS.coverage // 0.5
+ * ```
+ */
+export const PDF_PAGE_THRESHOLDS: PDFPageThresholds = Object.freeze({
+	glyphs: 16,
+	coverage: 0.5,
+	paths: 8,
+})
 
 /**
  * Bounds the code mappings one `/ToUnicode` CMap may declare, counting each `bfrange` code individually.
@@ -2866,3 +2978,15 @@ export const PDF_STANDARD_GLYPH_STROKES: ReadonlyArray<
 		],
 	],
 ])
+
+/**
+ * Maps Adobe Glyph List names to Unicode code points for constant-time lookup.
+ *
+ * @example
+ * ```ts
+ * PDF_GLYPH_UNICODES.get('Euro') // 0x20AC
+ * ```
+ */
+export const PDF_GLYPH_UNICODES: ReadonlyMap<string, number> = Object.freeze(
+	new Map(PDF_GLYPH_NAME_UNICODE),
+)

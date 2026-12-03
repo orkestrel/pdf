@@ -22,23 +22,23 @@ import type {
 	PDFResourceBundle,
 	PDFScannedImage,
 	PDFStream,
+	PDFTextState,
 } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
 import {
-	PDF_GLYPH_NAME_UNICODE,
-	PDF_HELVETICA_WIDTHS,
-	PDF_MACROMAN_UNICODE,
+	PDF_MAX_FORM_DEPTH,
 	PDF_MAX_GRAPHICS_DEPTH,
 	PDF_SCAN_INITIAL,
 	PDF_SCAN_SAFE_OPERATORS,
-	PDF_STANDARD_ENCODING_NAMES,
 	PDF_STANDARD_GLYPH_STROKES,
+	PDF_TEXT_INITIAL,
 	PDF_WINANSI_UNICODE,
 } from '../constants.js'
-import { PDFError, isPDFError } from '../errors.js'
+import { PDFError } from '../errors.js'
 import { PDFFontProgram } from '../fonts/PDFFontProgram.js'
 import {
 	advancePDFScan,
+	advancePDFText,
 	buildPDFClipRegion,
 	buildPDFDecodedImage,
 	checkPDFSignal,
@@ -48,21 +48,20 @@ import {
 	encodePDFPNG,
 	groupPDFContentTokens,
 	measurePDFContours,
+	measurePDFUnitSquare,
 	multiplyPDFMatrix,
 	popPDFNumbers,
 	rasterizePDFContoursIntoStrip,
+	readPDFColorSpace,
 	readPDFLastNumber,
+	readPDFObject,
+	readPDFResources,
 	renderPDFReceivedValue,
 	strokePDFContours,
 	transformPDFPoint,
 } from '../helpers.js'
 import { PDFJPEGDecoder } from '../images/PDFJPEGDecoder.js'
-import {
-	parsePDFBox,
-	parsePDFColorSpace,
-	parsePDFContentTokens,
-	parsePDFToUnicodeCMap,
-} from '../parsers.js'
+import { parsePDFBox, parsePDFColorSpace, parsePDFContentTokens } from '../parsers.js'
 import { isPDFDict, isPDFName, isPDFPositiveInteger, isPDFRef, isPDFStream } from '../validators.js'
 
 /**
@@ -92,16 +91,13 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	readonly #gsStack: PDFGraphicsState[] = []
 	readonly #outlineCache = new Map<string, PDFOutline>()
 	readonly #bundles = new WeakMap<PDFDict, PDFResourceBundle>()
-	readonly #glyphUnicodes: ReadonlyMap<string, number> = new Map(PDF_GLYPH_NAME_UNICODE)
-	readonly #standardNames: ReadonlyMap<number, string> = new Map(PDF_STANDARD_ENCODING_NAMES)
 	readonly #standardStrokes: ReadonlyMap<
 		number,
 		ReadonlyArray<ReadonlyArray<readonly [number, number]>>
 	> = new Map(PDF_STANDARD_GLYPH_STROKES)
 	#prepared: Promise<void> | undefined = undefined
 	#gs: PDFGraphicsState
-	#tm: PDFMatrix = [1, 0, 0, 1, 0, 0]
-	#tlm: PDFMatrix = [1, 0, 0, 1, 0, 0]
+	#text: PDFTextState = PDF_TEXT_INITIAL
 	#pathContours: PDFContour[] = []
 	#curContour: PDFPoint[] = []
 	#curClosed = false
@@ -148,16 +144,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				join: 0,
 				miter: 10,
 				dash: { pattern: [], phase: 0 },
-			},
-			text: {
-				font: '',
-				size: 12,
-				character: 0,
-				word: 0,
-				scale: 100,
-				leading: 0,
-				mode: 0,
-				rise: 0,
 			},
 		}
 	}
@@ -370,234 +356,21 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		await this.#interpretStream(content, resources, 0, signal)
 	}
 
-	async #resolveObject(value: PDFObject | undefined, signal?: AbortSignal): Promise<PDFObject> {
-		if (value === undefined || value === null) return null
-		return isPDFRef(value) ? this.#document.resolve(value, signal) : value
-	}
-
+	// Reads a resource dictionary once per render, so repeated `Do` calls reuse its fonts and images.
 	async #resolveResourcesBundle(
 		resources: PDFDict | undefined,
 		signal?: AbortSignal,
 	): Promise<PDFResourceBundle> {
-		const fonts = new Map<string, PDFResolvedFont>()
-		const xobjects = new Map<string, PDFStream>()
-		const extGStates = new Map<string, PDFDict>()
-		const colorSpaces = new Map<string, PDFColorSpace>()
-		if (resources === undefined) return { fonts, xobjects, extGStates, colorSpaces }
-		// A resource dictionary resolves once per render, so repeated `Do` calls reuse its fonts and images.
-		const cached = this.#bundles.get(resources)
+		const cached = resources === undefined ? undefined : this.#bundles.get(resources)
 		if (cached !== undefined) return cached
-
-		const fontDict = await this.#resolveObject(resources.get('Font'), signal)
-		if (isPDFDict(fontDict)) {
-			for (const [name, refOrDict] of fontDict) {
-				const resolved = await this.#resolveObject(refOrDict, signal)
-				if (isPDFDict(resolved)) {
-					fonts.set(name, await this.#loadFont(resolved, signal))
-				}
-			}
-		}
-
-		const xobjDict = await this.#resolveObject(resources.get('XObject'), signal)
-		if (isPDFDict(xobjDict)) {
-			for (const [name, refOrStream] of xobjDict) {
-				const resolved = await this.#resolveObject(refOrStream, signal)
-				if (isPDFStream(resolved)) xobjects.set(name, resolved)
-			}
-		}
-
-		const gsDict = await this.#resolveObject(resources.get('ExtGState'), signal)
-		if (isPDFDict(gsDict)) {
-			for (const [name, refOrDict] of gsDict) {
-				const resolved = await this.#resolveObject(refOrDict, signal)
-				if (isPDFDict(resolved)) extGStates.set(name, resolved)
-			}
-		}
-
-		const csDict = await this.#resolveObject(resources.get('ColorSpace'), signal)
-		if (isPDFDict(csDict)) {
-			for (const [name, refOrCs] of csDict) {
-				colorSpaces.set(name, await this.#resolveColorSpace(refOrCs, signal))
-			}
-		}
-
-		const bundle: PDFResourceBundle = { fonts, xobjects, extGStates, colorSpaces }
-		this.#bundles.set(resources, bundle)
-		return bundle
-	}
-
-	async #resolveColorSpace(
-		raw: PDFObject | undefined,
-		signal?: AbortSignal,
-	): Promise<PDFColorSpace> {
-		const resolved = await this.#resolveObject(raw, signal)
-		if (Array.isArray(resolved) && resolved.length > 0 && isPDFName(resolved[0])) {
-			const head = resolved[0].value
-			if (head === 'Indexed' || head === 'I') {
-				const base = await this.#resolveColorSpace(resolved[1], signal)
-				const hival = isFiniteNumber(resolved[2])
-					? Math.max(0, Math.min(255, Math.floor(resolved[2])))
-					: 255
-				const lookupObj = await this.#resolveObject(resolved[3], signal)
-				const lookup =
-					lookupObj instanceof Uint8Array
-						? new Uint8Array(lookupObj)
-						: isPDFStream(lookupObj)
-							? this.#document.decode(lookupObj)
-							: new Uint8Array(0)
-				return { category: 'indexed', base, hival, lookup }
-			}
-			if (head === 'ICCBased') {
-				const profile = await this.#resolveObject(resolved[1], signal)
-				if (isPDFStream(profile)) {
-					const n = profile.dictionary.get('N')
-					if (n === 1) return { category: 'gray' }
-					if (n === 4) return { category: 'cmyk' }
-					return { category: 'rgb' }
-				}
-			}
-		}
-		return parsePDFColorSpace(resolved, (stream) => this.#document.decode(stream))
-	}
-
-	async #loadFont(fontDict: PDFDict, signal?: AbortSignal): Promise<PDFResolvedFont> {
-		const subtype = fontDict.get('Subtype')
-		const baseFontObj = fontDict.get('BaseFont')
-		const baseFont = isPDFName(baseFontObj) ? baseFontObj.value : 'Helvetica'
-		const toUnicodeObj = await this.#resolveObject(fontDict.get('ToUnicode'), signal)
-		const toUnicode = isPDFStream(toUnicodeObj)
-			? parsePDFToUnicodeCMap(this.#document.decode(toUnicodeObj))
-			: undefined
-
-		if (isPDFName(subtype) && subtype.value === 'Type0') {
-			const descArr = await this.#resolveObject(fontDict.get('DescendantFonts'), signal)
-			const firstDesc = Array.isArray(descArr)
-				? await this.#resolveObject(descArr[0], signal)
-				: null
-			const widths = new Map<number, number>()
-			if (!isPDFDict(firstDesc)) {
-				return {
-					composite: true,
-					baseFont,
-					defaultWidth: 1000,
-					widths,
-					...(toUnicode !== undefined ? { toUnicode } : {}),
-					codeToName: new Map(),
-					codeToUnicode: new Map(),
-				}
-			}
-			const dwObj = firstDesc.get('DW')
-			const defaultWidth = isFiniteNumber(dwObj) ? dwObj : 1000
-			const wObj = await this.#resolveObject(firstDesc.get('W'), signal)
-			if (Array.isArray(wObj)) {
-				let wIdx = 0
-				for (let at = wIdx; at < wObj.length; at = wIdx) {
-					const c0 = wObj[at]
-					const next = wObj[at + 1]
-					if (!isFiniteNumber(c0)) {
-						wIdx = at + 1
-						continue
-					}
-					if (Array.isArray(next)) {
-						for (let k = 0; k < next.length; k += 1) {
-							const wVal = next[k]
-							if (isFiniteNumber(wVal)) widths.set(c0 + k, wVal)
-						}
-						wIdx = at + 2
-					} else if (isFiniteNumber(next) && isFiniteNumber(wObj[at + 2])) {
-						const c1 = next
-						const wVal = wObj[at + 2]
-						if (isFiniteNumber(wVal)) {
-							for (let c = c0; c <= Math.min(c0 + 65_535, c1); c += 1) {
-								widths.set(c, wVal)
-							}
-						}
-						wIdx = at + 3
-					} else {
-						wIdx = at + 1
-					}
-				}
-			}
-			const cidToGidObj = await this.#resolveObject(firstDesc.get('CIDToGIDMap'), signal)
-			const cidToGid = isPDFStream(cidToGidObj) ? this.#document.decode(cidToGidObj) : undefined
-			const fdObj = await this.#resolveObject(firstDesc.get('FontDescriptor'), signal)
-			const program = isPDFDict(fdObj) ? await this.#loadFontProgram(fdObj, signal) : undefined
-			return {
-				composite: true,
-				baseFont,
-				defaultWidth,
-				widths,
-				...(toUnicode !== undefined ? { toUnicode } : {}),
-				codeToName: new Map<number, string>(),
-				codeToUnicode: new Map<number, number>(),
-				...(cidToGid !== undefined ? { cidToGid } : {}),
-				...(program !== undefined ? { program } : {}),
-			}
-		}
-
-		// Simple single-byte font (/Type1, /TrueType, /MMType1)
-		const firstCharObj = fontDict.get('FirstChar')
-		const firstChar = isFiniteNumber(firstCharObj) ? firstCharObj : 0
-		const widthsObj = await this.#resolveObject(fontDict.get('Widths'), signal)
-		const widths = new Map<number, number>()
-		if (Array.isArray(widthsObj)) {
-			for (let i = 0; i < widthsObj.length; i += 1) {
-				const wVal = widthsObj[i]
-				if (isFiniteNumber(wVal)) widths.set(firstChar + i, wVal)
-			}
-		}
-		const fdObj = await this.#resolveObject(fontDict.get('FontDescriptor'), signal)
-		const program = isPDFDict(fdObj) ? await this.#loadFontProgram(fdObj, signal) : undefined
-		const encObj = await this.#resolveObject(fontDict.get('Encoding'), signal)
-		const { codeToName, codeToUnicode } = this.#resolveEncodingMaps(
-			encObj === null ? undefined : encObj,
-			program?.encoding,
+		const bundle = await readPDFResources(
+			this.#document,
+			resources,
+			(bytes) => new PDFFontProgram(bytes),
+			signal,
 		)
-		const missingWidth =
-			isPDFDict(fdObj) && isFiniteNumber(fdObj.get('MissingWidth'))
-				? Number(fdObj.get('MissingWidth'))
-				: 500
-		const standardWidths = new Map<number, number>()
-		for (let c = 0; c < 256; c += 1) {
-			const w = PDF_HELVETICA_WIDTHS[c]
-			if (w !== undefined) standardWidths.set(c, w)
-		}
-		return {
-			composite: false,
-			baseFont,
-			defaultWidth: missingWidth,
-			widths,
-			...(toUnicode !== undefined ? { toUnicode } : {}),
-			codeToName,
-			codeToUnicode,
-			...(program !== undefined ? { program } : {}),
-			standardWidths,
-		}
-	}
-
-	// Loads the first embedded `/FontFile2`, `/FontFile3`, or `/FontFile` program a descriptor names.
-	async #loadFontProgram(
-		descriptor: PDFDict,
-		signal: AbortSignal | undefined,
-	): Promise<PDFFontProgram | undefined> {
-		for (const key of ['FontFile2', 'FontFile3', 'FontFile']) {
-			const file = await this.#resolveObject(descriptor.get(key), signal)
-			const program = isPDFStream(file)
-				? this.#createFontProgram(this.#document.decode(file))
-				: undefined
-			if (program !== undefined) return program
-		}
-		return undefined
-	}
-
-	// Parses one font program, answering `undefined` when no supported format accepts its bytes.
-	#createFontProgram(bytes: Uint8Array): PDFFontProgram | undefined {
-		try {
-			return new PDFFontProgram(bytes)
-		} catch (error) {
-			if (isPDFError(error) && error.code === 'UNSUPPORTED') return undefined
-			throw error
-		}
+		if (resources !== undefined) this.#bundles.set(resources, bundle)
+		return bundle
 	}
 
 	async #decodeImageStream(
@@ -617,12 +390,12 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const cs =
 			isPDFName(csEntry) && colorSpaces.has(csEntry.value)
 				? (colorSpaces.get(csEntry.value) ?? { category: 'rgb' })
-				: await this.#resolveColorSpace(csEntry, signal)
-		const decodeArr = await this.#resolveObject(stream.dictionary.get('Decode'), signal)
+				: await readPDFColorSpace(this.#document, csEntry, signal)
+		const decodeArr = await readPDFObject(this.#document, stream.dictionary.get('Decode'), signal)
 		const decode = Array.isArray(decodeArr)
 			? decodeArr.filter((v): v is number => isFiniteNumber(v))
 			: undefined
-		const maskEntry = await this.#resolveObject(stream.dictionary.get('Mask'), signal)
+		const maskEntry = await readPDFObject(this.#document, stream.dictionary.get('Mask'), signal)
 		const maskColorRange = Array.isArray(maskEntry)
 			? maskEntry.filter((v): v is number => isFiniteNumber(v))
 			: undefined
@@ -679,7 +452,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		  }
 		| undefined
 	> {
-		const smaskObj = await this.#resolveObject(stream.dictionary.get('SMask'), signal)
+		const smaskObj = await readPDFObject(this.#document, stream.dictionary.get('SMask'), signal)
 		if (isPDFStream(smaskObj)) {
 			const sw = smaskObj.dictionary.get('Width')
 			const sh = smaskObj.dictionary.get('Height')
@@ -731,9 +504,15 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		depth: number,
 		signal?: AbortSignal,
 	): Promise<void> {
-		if (depth > 8) return
+		if (depth > PDF_MAX_FORM_DEPTH) return
 		const bundle = await this.#resolveResourcesBundle(resources, signal)
-		for (const { token: tok, operands } of groupPDFContentTokens(parsePDFContentTokens(bytes))) {
+		for (const step of groupPDFContentTokens(parsePDFContentTokens(bytes))) {
+			this.#text = advancePDFText(this.#text, step, bundle.fonts)
+			if (this.#text.glyphs.length > 0) {
+				this.#drawGlyphs(bundle.fonts)
+				continue
+			}
+			const { token: tok, operands } = step
 			if (tok.category === 'image') {
 				const imgStream: PDFStream = {
 					category: 'stream',
@@ -896,96 +675,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				op === 'n'
 			) {
 				this.#paintPath(op)
-			} else if (op === 'BT') {
-				this.#tm = [1, 0, 0, 1, 0, 0]
-				this.#tlm = [1, 0, 0, 1, 0, 0]
-			} else if (op === 'Tf' && operands.length >= 2) {
-				const fontTok = operands[operands.length - 2]
-				const sizeTok = operands[operands.length - 1]
-				if (fontTok?.category === 'name' && sizeTok?.category === 'number') {
-					this.#setText({ font: fontTok.value, size: sizeTok.value })
-				}
-			} else if (op === 'Tm' && operands.length >= 6) {
-				const nums = popPDFNumbers(operands, 6)
-				if (nums !== undefined) {
-					this.#tm = [
-						nums[0] ?? 1,
-						nums[1] ?? 0,
-						nums[2] ?? 0,
-						nums[3] ?? 1,
-						nums[4] ?? 0,
-						nums[5] ?? 0,
-					]
-					this.#tlm = [...this.#tm]
-				}
-			} else if ((op === 'Td' || op === 'TD') && operands.length >= 2) {
-				const nums = popPDFNumbers(operands, 2)
-				if (nums !== undefined) {
-					const tx = nums[0] ?? 0
-					const ty = nums[1] ?? 0
-					if (op === 'TD') this.#setText({ leading: -ty })
-					this.#tlm = multiplyPDFMatrix(this.#tlm, [1, 0, 0, 1, tx, ty])
-					this.#tm = [...this.#tlm]
-				}
-			} else if (op === 'T*') {
-				this.#tlm = multiplyPDFMatrix(this.#tlm, [1, 0, 0, 1, 0, -this.#gs.text.leading])
-				this.#tm = [...this.#tlm]
-			} else if (op === 'Tc' && operands.length >= 1) {
-				const val = readPDFLastNumber(operands)
-				if (val !== undefined) this.#setText({ character: val })
-			} else if (op === 'Tw' && operands.length >= 1) {
-				const val = readPDFLastNumber(operands)
-				if (val !== undefined) this.#setText({ word: val })
-			} else if (op === 'Tz' && operands.length >= 1) {
-				const val = readPDFLastNumber(operands)
-				if (val !== undefined) this.#setText({ scale: val })
-			} else if (op === 'TL' && operands.length >= 1) {
-				const val = readPDFLastNumber(operands)
-				if (val !== undefined) this.#setText({ leading: val })
-			} else if (op === 'Tr' && operands.length >= 1) {
-				const val = readPDFLastNumber(operands)
-				if (val !== undefined) this.#setText({ mode: Math.floor(val) })
-			} else if (op === 'Ts' && operands.length >= 1) {
-				const val = readPDFLastNumber(operands)
-				if (val !== undefined) this.#setText({ rise: val })
-			} else if (op === 'Tj' && operands.length >= 1) {
-				const strTok = operands[operands.length - 1]
-				if (strTok?.category === 'bytes') {
-					this.#drawTextBytes(strTok.value, bundle.fonts)
-				}
-			} else if (op === 'TJ' && operands.length >= 1) {
-				const arrTok = operands[operands.length - 1]
-				if (arrTok?.category === 'array') {
-					for (const item of arrTok.value) {
-						if (item.category === 'bytes') {
-							this.#drawTextBytes(item.value, bundle.fonts)
-						} else if (item.category === 'number') {
-							const delta = (-item.value / 1000) * this.#gs.text.size * (this.#gs.text.scale / 100)
-							this.#tm = multiplyPDFMatrix(this.#tm, [1, 0, 0, 1, delta, 0])
-						}
-					}
-				}
-			} else if (op === "'" && operands.length >= 1) {
-				this.#tlm = multiplyPDFMatrix(this.#tlm, [1, 0, 0, 1, 0, -this.#gs.text.leading])
-				this.#tm = [...this.#tlm]
-				const strTok = operands[operands.length - 1]
-				if (strTok?.category === 'bytes') {
-					this.#drawTextBytes(strTok.value, bundle.fonts)
-				}
-			} else if (op === '"' && operands.length >= 3) {
-				const aw = operands[operands.length - 3]
-				const ac = operands[operands.length - 2]
-				const strTok = operands[operands.length - 1]
-				if (
-					aw?.category === 'number' &&
-					ac?.category === 'number' &&
-					strTok?.category === 'bytes'
-				) {
-					this.#setText({ word: aw.value, character: ac.value })
-					this.#tlm = multiplyPDFMatrix(this.#tlm, [1, 0, 0, 1, 0, -this.#gs.text.leading])
-					this.#tm = [...this.#tlm]
-					this.#drawTextBytes(strTok.value, bundle.fonts)
-				}
 			} else if (op === 'Do' && operands.length >= 1) {
 				const nameTok = operands[operands.length - 1]
 				if (nameTok?.category === 'name') {
@@ -1025,9 +714,15 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 									this.#gs = { ...this.#gs, clips: [...this.#gs.clips, clip] }
 								}
 							}
-							const formResObj = await this.#resolveObject(xobj.dictionary.get('Resources'), signal)
+							const formResObj = await readPDFObject(
+								this.#document,
+								xobj.dictionary.get('Resources'),
+								signal,
+							)
 							const formRes = isPDFDict(formResObj) ? formResObj : resources
+							const text = this.#text
 							await this.#interpretStream(this.#document.decode(xobj), formRes, depth + 1, signal)
+							this.#text = text
 							const restored = this.#gsStack.pop()
 							if (restored !== undefined) this.#gs = restored
 						}
@@ -1081,11 +776,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	// Replaces members of the stroking graphics state.
 	#setStroke(patch: Partial<PDFGraphicsState['stroke']>): void {
 		this.#gs = { ...this.#gs, stroke: { ...this.#gs.stroke, ...patch } }
-	}
-
-	// Replaces members of the text state.
-	#setText(patch: Partial<PDFGraphicsState['text']>): void {
-		this.#gs = { ...this.#gs, text: { ...this.#gs.text, ...patch } }
 	}
 
 	#appendCubicPath(op: 'c' | 'v' | 'y', operands: readonly PDFContentToken[]): void {
@@ -1167,22 +857,16 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		this.#curClosed = false
 	}
 
-	// Draws the glyphs of one string operand and advances the text matrix.
-	#drawTextBytes(bytes: Uint8Array, fonts: ReadonlyMap<string, PDFResolvedFont>): void {
-		const { text, fill, stroke } = this.#gs
-		const font = fonts.get(text.font)
+	// Draws the glyphs the last text step placed in the current text rendering mode.
+	#drawGlyphs(fonts: ReadonlyMap<string, PDFResolvedFont>): void {
+		const { style, glyphs } = this.#text
+		const { fill, stroke } = this.#gs
+		const font = fonts.get(style.font)
 		if (font === undefined) return
-		const hScale = text.scale / 100
-		const stepBytes = font.composite ? 2 : 1
-		for (let i = 0; i + stepBytes - 1 < bytes.length; i += stepBytes) {
-			const code = font.composite ? ((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0) : (bytes[i] ?? 0)
-			const textMat = multiplyPDFMatrix(
-				this.#gs.ctm,
-				multiplyPDFMatrix(this.#tm, [text.size * hScale, 0, 0, text.size, 0, text.rise]),
-			)
-			const advanceEm =
-				(font.widths.get(code) ?? font.standardWidths?.get(code) ?? font.defaultWidth) / 1000
-			const outline = this.#getGlyphOutline(text.font, font, code)
+		for (const glyph of glyphs) {
+			const code = glyph.code
+			const textMat = multiplyPDFMatrix(this.#gs.ctm, glyph.matrix)
+			const outline = this.#getGlyphOutline(style.font, font, code)
 			const contours =
 				outline.length > 0
 					? this.#flattenOutline(outline, textMat, 0.12)
@@ -1190,11 +874,11 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 						? this.#extractStandardContours(
 								font.codeToUnicode.get(code) ?? PDF_WINANSI_UNICODE[code] ?? code,
 								textMat,
-								advanceEm,
+								glyph.width,
 							)
 						: []
 			if (contours.length > 0) {
-				const mode = text.mode
+				const mode = style.mode
 				if (mode === 0 || mode === 2 || mode === 4 || mode === 6) {
 					this.#emitFill(contours, fill.color, fill.alpha, 'nonzero')
 				}
@@ -1213,9 +897,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					if (stroked.length > 0) this.#emitFill(stroked, stroke.color, stroke.alpha, 'nonzero')
 				}
 			}
-			const spaceExtra = !font.composite && code === 32 ? text.word : 0
-			const tx = (advanceEm * text.size + text.character + spaceExtra) * hScale
-			this.#tm = multiplyPDFMatrix(this.#tm, [1, 0, 0, 1, tx, 0])
 		}
 	}
 
@@ -1256,26 +937,14 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 
 	// Records one image command mapping the unit square through the current transformation matrix.
 	#emitImage(image: PDFDecodedImage): void {
-		const corners = [
-			transformPDFPoint(this.#gs.ctm, 0, 0),
-			transformPDFPoint(this.#gs.ctm, 1, 0),
-			transformPDFPoint(this.#gs.ctm, 1, 1),
-			transformPDFPoint(this.#gs.ctm, 0, 1),
-		]
-		const xs = corners.map((c) => c[0])
-		const ys = corners.map((c) => c[1])
+		const box = measurePDFUnitSquare(this.#gs.ctm)
 		this.#commands.push({
 			category: 'image',
 			matrix: [...this.#gs.ctm],
 			image,
 			alpha: this.#gs.fill.alpha,
 			clips: this.#gs.clips,
-			bounds: [
-				Math.floor(Math.min(...xs)),
-				Math.floor(Math.min(...ys)),
-				Math.ceil(Math.max(...xs)),
-				Math.ceil(Math.max(...ys)),
-			],
+			bounds: [Math.floor(box[0]), Math.floor(box[1]), Math.ceil(box[2]), Math.ceil(box[3])],
 		})
 	}
 
@@ -1414,70 +1083,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		}
 		if (current.length >= 3) contours.push(current)
 		return contours
-	}
-
-	// Resolves a single-byte PDF font encoding dictionary or name into code-to-name and code-to-Unicode maps.
-	#resolveEncodingMaps(
-		encoding: PDFObject | undefined,
-		fallbackCodeToName?: ReadonlyMap<number, string>,
-	): {
-		readonly codeToName: ReadonlyMap<number, string>
-		readonly codeToUnicode: ReadonlyMap<number, number>
-	} {
-		const codeToName = new Map<number, string>()
-		const codeToUnicode = new Map<number, number>()
-		const baseEncoding = isPDFDict(encoding) ? encoding.get('BaseEncoding') : undefined
-		const baseName = isPDFName(encoding)
-			? encoding.value
-			: isPDFName(baseEncoding)
-				? baseEncoding.value
-				: undefined
-
-		if (baseName === 'MacRomanEncoding') {
-			for (let c = 0; c < 256; c += 1) {
-				const uni = PDF_MACROMAN_UNICODE[c]
-				if (uni !== undefined) codeToUnicode.set(c, uni)
-			}
-		} else if (baseName === 'StandardEncoding') {
-			for (const [c, name] of this.#standardNames) {
-				codeToName.set(c, name)
-				const uni = this.#glyphUnicodes.get(name)
-				if (uni !== undefined) codeToUnicode.set(c, uni)
-			}
-		} else if (
-			baseName === 'WinAnsiEncoding' ||
-			(encoding === undefined && fallbackCodeToName === undefined)
-		) {
-			for (let c = 0; c < 256; c += 1) {
-				const uni = PDF_WINANSI_UNICODE[c]
-				if (uni !== undefined) codeToUnicode.set(c, uni)
-			}
-		} else if (fallbackCodeToName !== undefined) {
-			for (const [c, name] of fallbackCodeToName) {
-				codeToName.set(c, name)
-				const uni = this.#glyphUnicodes.get(name)
-				if (uni !== undefined) codeToUnicode.set(c, uni)
-			}
-		}
-
-		if (isPDFDict(encoding)) {
-			const diffs = encoding.get('Differences')
-			if (Array.isArray(diffs)) {
-				let curCode = 0
-				for (let i = 0; i < diffs.length; i += 1) {
-					const entry = diffs[i]
-					if (isFiniteNumber(entry)) {
-						curCode = Math.floor(entry)
-					} else if (isPDFName(entry)) {
-						codeToName.set(curCode, entry.value)
-						const uni = this.#glyphUnicodes.get(entry.value)
-						if (uni !== undefined) codeToUnicode.set(curCode, uni)
-						curCode += 1
-					}
-				}
-			}
-		}
-		return { codeToName, codeToUnicode }
 	}
 
 	// Resolves a named `/Image` XObject stream from a page's `/Resources` dictionary.

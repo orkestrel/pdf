@@ -56,12 +56,17 @@ await new GuideCommand({
 	const { createScratch } = await import('@orkestrel/test/server')
 	const {
 		advancePDFScan,
+		collectPDFTextBlocks,
 		computePDFGrid,
 		computePDFPageTransform,
 		createPDFDocument,
 		createPDFHTTPSource,
+		createPDFPageAnalyzer,
 		createPDFPageRenderer,
 		encodePDFPNG,
+		inferPDFPageCategory,
+		PDF_PAGE_THRESHOLDS,
+		renderPDFText,
 		isPDFDict,
 		isPDFError,
 		isPDFName,
@@ -377,6 +382,38 @@ await new GuideCommand({
 
 			const matrix = computePDFPageTransform([0, 0, 100, 200], 0, 50, 100)
 			expect(transformPDFPoint(matrix, 0, 200)).toEqual([0, 0])
+		})
+
+		it('extracts text and profiles a page in the analyzer fence', async () => {
+			const document = await createPDFDocument(bytes)
+			const analyzer = createPDFPageAnalyzer(await document.page(0))
+			const text = await analyzer.text()
+			expect(renderPDFText(text)).toBe('HELLO-PDF')
+			expect(text.unmapped).toBe(0)
+
+			const profile = await analyzer.profile()
+			expect(profile.glyphs).toBe(9)
+			expect(inferPDFPageCategory(profile)).toBe('blank')
+			expect(inferPDFPageCategory(profile, { ...PDF_PAGE_THRESHOLDS, glyphs: 8 })).toBe('digital')
+		})
+
+		it('orders a heading above two columns and reads an OCR scan in the reading-order fence', () => {
+			const blocks = collectPDFTextBlocks([
+				{ box: [300, 40, 340, 50], text: 'Right', size: 10, hidden: false },
+				{ box: [0, 40, 30, 50], text: 'Left', size: 10, hidden: false },
+				{ box: [0, 0, 340, 14], text: 'Heading', size: 14, hidden: false },
+			])
+			expect(blocks.map((block) => block.lines[0])).toEqual(['Heading', 'Left', 'Right'])
+			expect(
+				inferPDFPageCategory({
+					glyphs: 120,
+					unmapped: 0,
+					hidden: 120,
+					images: 1,
+					paths: 0,
+					coverage: 1,
+				}),
+			).toBe('scanned')
 		})
 
 		it('reads over HTTP range requests in the HTTP fence', async () => {

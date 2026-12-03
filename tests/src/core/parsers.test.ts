@@ -2,6 +2,8 @@ import type { PDFObject } from '@src/core'
 import {
 	PDF_MAX_CMAP_ENTRIES,
 	parsePDFBox,
+	parsePDFCIDWidths,
+	parsePDFGlyphName,
 	parsePDFCFFDict,
 	parsePDFCFFFont,
 	parsePDFCFFIndex,
@@ -743,5 +745,58 @@ describe('parsePDFCFFFont, parsePDFTrueTypeFont, and parsePDFType1Font', () => {
 		expect(
 			parsePDFType1Font(encodeASCIIBytes('%!PS-AdobeFont-1.0: No Section Here\n')),
 		).toBeUndefined()
+	})
+})
+
+describe('parsePDFGlyphName', () => {
+	it('maps Adobe Glyph List names and drops a suffix after the first period', () => {
+		expect(parsePDFGlyphName('A')).toBe(65)
+		expect(parsePDFGlyphName('Euro')).toBe(0x20ac)
+		expect(parsePDFGlyphName('one.oldstyle')).toBe(0x31)
+	})
+
+	it('reads the uni and u forms and refuses surrogates, out-of-range points, and other lengths', () => {
+		expect(parsePDFGlyphName('uni20AC')).toBe(0x20ac)
+		expect(parsePDFGlyphName('uni00e9')).toBe(0xe9)
+		expect(parsePDFGlyphName('u1F600')).toBe(0x1f600)
+		expect(parsePDFGlyphName('u10FFFF')).toBe(0x10ffff)
+		expect(parsePDFGlyphName('u110000')).toBeUndefined()
+		expect(parsePDFGlyphName('uniD800')).toBeUndefined()
+		expect(parsePDFGlyphName('uDFFF')).toBeUndefined()
+		expect(parsePDFGlyphName('uni20AC20AD')).toBeUndefined()
+		expect(parsePDFGlyphName('u12')).toBeUndefined()
+		expect(parsePDFGlyphName('g123')).toBeUndefined()
+		expect(parsePDFGlyphName('')).toBeUndefined()
+	})
+})
+
+describe('parsePDFCIDWidths', () => {
+	it('reads consecutive width arrays and ranges in one /W array', () => {
+		const widths = parsePDFCIDWidths([1, [500, 600], 10, 12, 250])
+		expect([...widths]).toStrictEqual([
+			[1, 500],
+			[2, 600],
+			[10, 250],
+			[11, 250],
+			[12, 250],
+		])
+	})
+
+	it('uses the number before an array, skips non-numeric entries, and refuses a non-array', () => {
+		expect([...parsePDFCIDWidths([1, 2, [700]])]).toStrictEqual([[2, 700]])
+		expect([
+			...parsePDFCIDWidths([
+				{ category: 'name', value: 'X' },
+				5,
+				[{ category: 'name', value: 'Y' }, 300],
+			]),
+		]).toStrictEqual([[6, 300]])
+		expect(parsePDFCIDWidths(null).size).toBe(0)
+		expect(parsePDFCIDWidths(42).size).toBe(0)
+	})
+
+	it('caps a range at 65 536 CIDs and gives an inverted range none', () => {
+		expect(parsePDFCIDWidths([0, 1_000_000, 500]).size).toBe(65_536)
+		expect(parsePDFCIDWidths([10, 5, 500]).size).toBe(0)
 	})
 })

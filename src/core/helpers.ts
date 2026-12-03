@@ -22,7 +22,24 @@ import type {
 	PDFPoint,
 	PDFRasterStrip,
 	PDFResolvedFont,
+	PDFResourceBundle,
 	PDFScanState,
+	PDFAnalysisState,
+	PDFDict,
+	PDFDocumentInterface,
+	PDFFontEncoding,
+	PDFFontProgramInterface,
+	PDFPageAnalysis,
+	PDFPageCategory,
+	PDFPageMark,
+	PDFPageProfile,
+	PDFPageThresholds,
+	PDFTextBlock,
+	PDFTextGlyph,
+	PDFTextLayoutOptions,
+	PDFTextPage,
+	PDFTextRun,
+	PDFTextState,
 } from './types.js'
 import { decodeLatin1, decodeUTF8 } from '@orkestrel/codec'
 import { isFiniteNumber, isRecord, isString } from '@orkestrel/contract'
@@ -33,11 +50,35 @@ import {
 	PDF_DEFAULT_LIMITS,
 	PDF_DEFAULT_STRIP_ROWS,
 	PDF_GRID_PRESET_TOKENS,
+	PDF_HELVETICA_WIDTHS,
+	PDF_MACROMAN_UNICODE,
 	PDF_MAX_CMAP_ENTRIES,
+	PDF_MAX_GRAPHICS_DEPTH,
+	PDF_PAGE_THRESHOLDS,
+	PDF_PAINT_OPERATORS,
 	PDF_PIECE_LIMIT,
+	PDF_STANDARD_ENCODING_NAMES,
+	PDF_TEXT_ASCENT,
+	PDF_TEXT_DESCENT,
+	PDF_TEXT_LAYOUT,
+	PDF_WINANSI_UNICODE,
 } from './constants.js'
 import { PDFError, isPDFError } from './errors.js'
-import { isPDFNonNegativeInteger, isPDFPositiveInteger, isPDFPositiveNumber } from './validators.js'
+import {
+	parsePDFCIDWidths,
+	parsePDFColorSpace,
+	parsePDFGlyphName,
+	parsePDFToUnicodeCMap,
+} from './parsers.js'
+import {
+	isPDFDict,
+	isPDFName,
+	isPDFNonNegativeInteger,
+	isPDFPositiveInteger,
+	isPDFPositiveNumber,
+	isPDFRef,
+	isPDFStream,
+} from './validators.js'
 
 /**
  * Quotes untrusted text as a JSON string truncated to 160 characters for safe diagnostic messages.
@@ -2716,4 +2757,1109 @@ export function findPDFCMapRunEnd(tokens: readonly PDFCMapToken[], from: number)
 		end = index + 1
 	}
 	return end
+}
+
+/**
+ * Reads an object through a document, resolving an indirect reference.
+ *
+ * @param document - Document that resolves indirect references
+ * @param value - Direct object, indirect reference, or `undefined`
+ * @param signal - Optional abort signal cancelling the read
+ * @returns The resolved object, or `null` for `undefined`, `null`, or a free entry
+ *
+ * @example
+ * ```ts
+ * await readPDFObject(document, { category: 'ref', id: 5, generation: 0 }) // the stream object 5 holds
+ * ```
+ */
+export async function readPDFObject(
+	document: PDFDocumentInterface,
+	value: PDFObject | undefined,
+	signal?: AbortSignal,
+): Promise<PDFObject> {
+	if (value === undefined || value === null) return null
+	return isPDFRef(value) ? document.resolve(value, signal) : value
+}
+
+/**
+ * Resolves a simple font's `/Encoding` into code-to-glyph-name and code-to-Unicode tables.
+ *
+ * @remarks
+ * Starts from the named base encoding (`MacRomanEncoding`, `StandardEncoding`, or
+ * `WinAnsiEncoding`), from `fallback` when the font names none, or from `WinAnsiEncoding` when
+ * neither exists. A `/Differences` array then replaces the entries it names: a name with no
+ * Unicode mapping under {@link parsePDFGlyphName} removes the code's mapping, and a name whose
+ * code falls outside `0..255` is dropped.
+ *
+ * @param encoding - Resolved `/Encoding` name or dictionary, or `undefined`
+ * @param fallback - Built-in code-to-glyph-name encoding of the embedded font program
+ * @returns The code-to-name and code-to-Unicode tables
+ *
+ * @example
+ * ```ts
+ * const differences = new Map([['Differences', [65, { category: 'name', value: 'uni20AC' }]]])
+ * resolvePDFFontEncoding(differences).codeToUnicode.get(65) // 0x20AC
+ * ```
+ */
+export function resolvePDFFontEncoding(
+	encoding: PDFObject | undefined,
+	fallback?: ReadonlyMap<number, string>,
+): PDFFontEncoding {
+	const baseEncoding = isPDFDict(encoding) ? encoding.get('BaseEncoding') : undefined
+	const baseName = isPDFName(encoding)
+		? encoding.value
+		: isPDFName(baseEncoding)
+			? baseEncoding.value
+			: undefined
+	const names: ReadonlyArray<readonly [code: number, name: string]> =
+		baseName === 'StandardEncoding'
+			? PDF_STANDARD_ENCODING_NAMES
+			: baseName === 'MacRomanEncoding' || baseName === 'WinAnsiEncoding'
+				? []
+				: encoding === undefined && fallback === undefined
+					? []
+					: [...(fallback ?? [])]
+	const table =
+		baseName === 'MacRomanEncoding'
+			? PDF_MACROMAN_UNICODE
+			: baseName === 'WinAnsiEncoding' ||
+				  (baseName !== 'StandardEncoding' && encoding === undefined && fallback === undefined)
+				? PDF_WINANSI_UNICODE
+				: []
+	const differences = isPDFDict(encoding) ? encoding.get('Differences') : undefined
+	const changes: Array<readonly [code: number, name: string]> = []
+	if (Array.isArray(differences)) {
+		differences.reduce<number>((code, entry) => {
+			if (isFiniteNumber(entry)) return Math.floor(entry)
+			if (!isPDFName(entry)) return code
+			if (code >= 0 && code <= 255) changes.push([code, entry.value])
+			return code + 1
+		}, 0)
+	}
+	const unicode: ReadonlyArray<readonly [code: number, point: number | undefined]> = [
+		...table.flatMap((point, code) => (code < 256 ? [[code, point] as const] : [])),
+		...names.map(([code, name]) => [code, parsePDFGlyphName(name)] as const),
+		...changes.map(([code, name]) => [code, parsePDFGlyphName(name)] as const),
+	]
+	return {
+		codeToName: new Map([...names, ...changes]),
+		codeToUnicode: new Map(
+			[...new Map(unicode)].flatMap(([code, point]) =>
+				point === undefined ? [] : [[code, point] as const],
+			),
+		),
+	}
+}
+
+/**
+ * Reads the first embedded `/FontFile2`, `/FontFile3`, or `/FontFile` program a font descriptor names.
+ *
+ * @param document - Document that resolves and decodes the font file streams
+ * @param descriptor - Resolved `/FontDescriptor` dictionary
+ * @param load - Builds a font program from decoded font file bytes, throwing a `PDFError` with `UNSUPPORTED` for a format it cannot read
+ * @param signal - Optional abort signal cancelling the reads
+ * @returns The first program `load` accepts, or `undefined` when none does
+ *
+ * @example
+ * ```ts
+ * const program = await readPDFFontProgram(document, descriptor, (bytes) => new PDFFontProgram(bytes))
+ * ```
+ */
+export async function readPDFFontProgram(
+	document: PDFDocumentInterface,
+	descriptor: PDFDict,
+	load: (bytes: Uint8Array<ArrayBuffer>) => PDFFontProgramInterface,
+	signal?: AbortSignal,
+): Promise<PDFFontProgramInterface | undefined> {
+	for (const key of ['FontFile2', 'FontFile3', 'FontFile']) {
+		const file = await readPDFObject(document, descriptor.get(key), signal)
+		if (!isPDFStream(file)) continue
+		const bytes = document.decode(file)
+		try {
+			return load(bytes)
+		} catch (error) {
+			if (!isPDFError(error) || error.code !== 'UNSUPPORTED') throw error
+		}
+	}
+	return undefined
+}
+
+/**
+ * Reads a font dictionary into its metrics, encoding, `/ToUnicode` map, and embedded program.
+ *
+ * @remarks
+ * A `/Type0` font reads its first descendant's `/DW`, `/W`, `/CIDToGIDMap`, and descriptor; any
+ * other font reads `/FirstChar`, `/Widths`, `/Encoding` through {@link resolvePDFFontEncoding},
+ * and the descriptor's `/MissingWidth`, with the Helvetica widths as the Standard-14 fallback.
+ *
+ * @param document - Document that resolves and decodes the font's objects
+ * @param dictionary - Resolved font dictionary
+ * @param load - Builds a font program from decoded font file bytes, as {@link readPDFFontProgram} calls it
+ * @param signal - Optional abort signal cancelling the reads
+ * @returns The resolved font
+ *
+ * @example
+ * ```ts
+ * const font = await readPDFFont(document, dictionary, (bytes) => new PDFFontProgram(bytes))
+ * font.composite // false
+ * ```
+ */
+export async function readPDFFont(
+	document: PDFDocumentInterface,
+	dictionary: PDFDict,
+	load: (bytes: Uint8Array<ArrayBuffer>) => PDFFontProgramInterface,
+	signal?: AbortSignal,
+): Promise<PDFResolvedFont> {
+	const subtype = dictionary.get('Subtype')
+	const baseFontObject = dictionary.get('BaseFont')
+	const baseFont = isPDFName(baseFontObject) ? baseFontObject.value : 'Helvetica'
+	const toUnicodeObject = await readPDFObject(document, dictionary.get('ToUnicode'), signal)
+	const toUnicode = isPDFStream(toUnicodeObject)
+		? parsePDFToUnicodeCMap(document.decode(toUnicodeObject))
+		: undefined
+	const mapping = toUnicode === undefined ? {} : { toUnicode }
+	if (isPDFName(subtype) && subtype.value === 'Type0') {
+		const descendants = await readPDFObject(document, dictionary.get('DescendantFonts'), signal)
+		const descendant = Array.isArray(descendants)
+			? await readPDFObject(document, descendants[0], signal)
+			: null
+		if (!isPDFDict(descendant)) {
+			return {
+				composite: true,
+				baseFont,
+				defaultWidth: 1000,
+				widths: new Map(),
+				...mapping,
+				codeToName: new Map(),
+				codeToUnicode: new Map(),
+			}
+		}
+		const defaultWidth = descendant.get('DW')
+		const widths = parsePDFCIDWidths(await readPDFObject(document, descendant.get('W'), signal))
+		const map = await readPDFObject(document, descendant.get('CIDToGIDMap'), signal)
+		const descriptor = await readPDFObject(document, descendant.get('FontDescriptor'), signal)
+		const program = isPDFDict(descriptor)
+			? await readPDFFontProgram(document, descriptor, load, signal)
+			: undefined
+		return {
+			composite: true,
+			baseFont,
+			defaultWidth: isFiniteNumber(defaultWidth) ? defaultWidth : 1000,
+			widths,
+			...mapping,
+			codeToName: new Map(),
+			codeToUnicode: new Map(),
+			...(isPDFStream(map) ? { cidToGid: document.decode(map) } : {}),
+			...(program === undefined ? {} : { program }),
+		}
+	}
+	const firstChar = dictionary.get('FirstChar')
+	const first = isFiniteNumber(firstChar) ? firstChar : 0
+	const widths = await readPDFObject(document, dictionary.get('Widths'), signal)
+	const descriptor = await readPDFObject(document, dictionary.get('FontDescriptor'), signal)
+	const program = isPDFDict(descriptor)
+		? await readPDFFontProgram(document, descriptor, load, signal)
+		: undefined
+	const encoding = await readPDFObject(document, dictionary.get('Encoding'), signal)
+	const missingWidth = isPDFDict(descriptor) ? descriptor.get('MissingWidth') : undefined
+	return {
+		composite: false,
+		baseFont,
+		defaultWidth: isFiniteNumber(missingWidth) ? missingWidth : 500,
+		widths: new Map(
+			Array.isArray(widths)
+				? widths.flatMap((width, index) =>
+						isFiniteNumber(width) ? [[first + index, width] as const] : [],
+					)
+				: [],
+		),
+		...mapping,
+		...resolvePDFFontEncoding(encoding === null ? undefined : encoding, program?.encoding),
+		...(program === undefined ? {} : { program }),
+		standardWidths: new Map(
+			PDF_HELVETICA_WIDTHS.flatMap((width, code) => (code < 256 ? [[code, width] as const] : [])),
+		),
+	}
+}
+
+/**
+ * Reads a color space object, resolving the references an `/Indexed` or `/ICCBased` space holds.
+ *
+ * @param document - Document that resolves references and decodes lookup and profile streams
+ * @param value - Color space name, array, or reference
+ * @param signal - Optional abort signal cancelling the reads
+ * @returns The parsed space, with `rgb` for an unknown or absent value
+ *
+ * @example
+ * ```ts
+ * await readPDFColorSpace(document, { category: 'name', value: 'DeviceGray' }) // { category: 'gray' }
+ * ```
+ */
+export async function readPDFColorSpace(
+	document: PDFDocumentInterface,
+	value: PDFObject | undefined,
+	signal?: AbortSignal,
+): Promise<PDFColorSpace> {
+	const resolved = await readPDFObject(document, value, signal)
+	if (Array.isArray(resolved) && resolved.length > 0 && isPDFName(resolved[0])) {
+		const head = resolved[0].value
+		if (head === 'Indexed' || head === 'I') {
+			const base = await readPDFColorSpace(document, resolved[1], signal)
+			const hival = isFiniteNumber(resolved[2])
+				? Math.max(0, Math.min(255, Math.floor(resolved[2])))
+				: 255
+			const lookup = await readPDFObject(document, resolved[3], signal)
+			return {
+				category: 'indexed',
+				base,
+				hival,
+				lookup:
+					lookup instanceof Uint8Array
+						? new Uint8Array(lookup)
+						: isPDFStream(lookup)
+							? document.decode(lookup)
+							: new Uint8Array(0),
+			}
+		}
+		if (head === 'ICCBased') {
+			const profile = await readPDFObject(document, resolved[1], signal)
+			if (isPDFStream(profile)) {
+				const channels = profile.dictionary.get('N')
+				return channels === 1
+					? { category: 'gray' }
+					: channels === 4
+						? { category: 'cmyk' }
+						: { category: 'rgb' }
+			}
+		}
+	}
+	return parsePDFColorSpace(resolved, (stream) => document.decode(stream))
+}
+
+/**
+ * Reads a resource sub-dictionary such as `/Font` or `/XObject` into its resolved entries.
+ *
+ * @param document - Document that resolves the sub-dictionary and each entry
+ * @param value - Sub-dictionary or reference to one
+ * @param signal - Optional abort signal cancelling the reads
+ * @returns The resource names with their resolved objects, in dictionary order; empty when `value` is no dictionary
+ *
+ * @example
+ * ```ts
+ * const fonts = await readPDFEntries(document, resources.get('Font'))
+ * fonts[0]?.[0] // 'F1'
+ * ```
+ */
+export async function readPDFEntries(
+	document: PDFDocumentInterface,
+	value: PDFObject | undefined,
+	signal?: AbortSignal,
+): Promise<ReadonlyArray<readonly [name: string, value: PDFObject]>> {
+	const dictionary = await readPDFObject(document, value, signal)
+	if (!isPDFDict(dictionary)) return []
+	const entries: Array<readonly [name: string, value: PDFObject]> = []
+	for (const [name, entry] of dictionary) {
+		entries.push([name, await readPDFObject(document, entry, signal)])
+	}
+	return entries
+}
+
+/**
+ * Reads the fonts, XObjects, graphics-state dictionaries, and color spaces one resource dictionary names.
+ *
+ * @param document - Document that resolves and decodes the resources
+ * @param resources - Resolved `/Resources` dictionary, or `undefined` for none
+ * @param load - Builds a font program from decoded font file bytes, as {@link readPDFFontProgram} calls it
+ * @param signal - Optional abort signal cancelling the reads
+ * @returns The resource bundle; empty maps when `resources` is `undefined`
+ *
+ * @example
+ * ```ts
+ * const bundle = await readPDFResources(document, await page.resources(), (bytes) => new PDFFontProgram(bytes))
+ * bundle.fonts.has('F1') // true
+ * ```
+ */
+export async function readPDFResources(
+	document: PDFDocumentInterface,
+	resources: PDFDict | undefined,
+	load: (bytes: Uint8Array<ArrayBuffer>) => PDFFontProgramInterface,
+	signal?: AbortSignal,
+): Promise<PDFResourceBundle> {
+	const fontEntries = await readPDFEntries(document, resources?.get('Font'), signal)
+	const fonts: Array<readonly [name: string, font: PDFResolvedFont]> = []
+	for (const [name, entry] of fontEntries) {
+		if (isPDFDict(entry)) fonts.push([name, await readPDFFont(document, entry, load, signal)])
+	}
+	const xobjects = await readPDFEntries(document, resources?.get('XObject'), signal)
+	const states = await readPDFEntries(document, resources?.get('ExtGState'), signal)
+	const spaceEntries = await readPDFEntries(document, resources?.get('ColorSpace'), signal)
+	const spaces: Array<readonly [name: string, space: PDFColorSpace]> = []
+	for (const [name, entry] of spaceEntries) {
+		spaces.push([name, await readPDFColorSpace(document, entry, signal)])
+	}
+	return {
+		fonts: new Map(fonts),
+		xobjects: new Map(
+			xobjects.flatMap(([name, entry]) => (isPDFStream(entry) ? [[name, entry] as const] : [])),
+		),
+		extGStates: new Map(
+			states.flatMap(([name, entry]) => (isPDFDict(entry) ? [[name, entry] as const] : [])),
+		),
+		colorSpaces: new Map(spaces),
+	}
+}
+
+/**
+ * Decodes the Unicode text one character code of a font stands for.
+ *
+ * @remarks
+ * Prefers the font's `/ToUnicode` map; a simple font then falls back to its encoding's
+ * code-to-Unicode table. A composite font without a `/ToUnicode` entry for the code maps to nothing.
+ *
+ * @param font - Resolved font
+ * @param code - Character code
+ * @returns The text, or `undefined` when the code has no Unicode mapping
+ *
+ * @example
+ * ```ts
+ * decodePDFGlyph({ composite: false, baseFont: 'Helvetica', defaultWidth: 500, widths: new Map(), codeToName: new Map(), codeToUnicode: new Map([[65, 65]]) }, 65) // 'A'
+ * ```
+ */
+export function decodePDFGlyph(font: PDFResolvedFont, code: number): string | undefined {
+	const mapped = font.toUnicode?.get(code)
+	if (mapped !== undefined) return mapped
+	if (font.composite) return undefined
+	const point = font.codeToUnicode.get(code)
+	return point === undefined ? undefined : String.fromCodePoint(point)
+}
+
+/**
+ * Shows the strings and kerning adjustments of one text operator, placing glyphs and advancing the text matrix.
+ *
+ * @remarks
+ * A string reads one byte per code, or two for a composite font, and places nothing when the
+ * current font is not in `fonts`. A number moves the text matrix left by its value in 1/1000 em.
+ *
+ * @param state - Text state before the operator
+ * @param items - String and number operands in showing order
+ * @param fonts - Resolved fonts keyed by resource name
+ * @returns The state with the advanced text matrix and the glyphs placed
+ *
+ * @example
+ * ```ts
+ * showPDFText(PDF_TEXT_INITIAL, [{ category: 'number', value: -1000 }], new Map()).matrix // [1, 0, 0, 1, 12, 0]
+ * ```
+ */
+export function showPDFText(
+	state: PDFTextState,
+	items: readonly PDFContentToken[],
+	fonts: ReadonlyMap<string, PDFResolvedFont>,
+): PDFTextState {
+	const { style } = state
+	const font = fonts.get(style.font)
+	const scale = style.scale / 100
+	const units = items.flatMap<readonly [code: number | undefined, kern: number]>((item) =>
+		item.category === 'number'
+			? [[undefined, item.value] as const]
+			: item.category === 'bytes' && font !== undefined
+				? Array.from(
+						{ length: Math.floor(item.value.length / (font.composite ? 2 : 1)) },
+						(_, index) =>
+							[
+								font.composite
+									? ((item.value[index * 2] ?? 0) << 8) | (item.value[index * 2 + 1] ?? 0)
+									: (item.value[index] ?? 0),
+								0,
+							] as const,
+					)
+				: [],
+	)
+	const glyphs: PDFTextGlyph[] = []
+	let matrix = state.matrix
+	for (let index = 0; index < units.length; index += 1) {
+		const unit = units[index]
+		if (unit === undefined) continue
+		const [code, kern] = unit
+		if (code === undefined || font === undefined) {
+			matrix = multiplyPDFMatrix(matrix, [1, 0, 0, 1, (-kern / 1000) * style.size * scale, 0])
+			continue
+		}
+		const width =
+			(font.widths.get(code) ?? font.standardWidths?.get(code) ?? font.defaultWidth) / 1000
+		glyphs.push({
+			code,
+			matrix: multiplyPDFMatrix(matrix, [style.size * scale, 0, 0, style.size, 0, style.rise]),
+			width,
+		})
+		const spacing = !font.composite && code === 32 ? style.word : 0
+		matrix = multiplyPDFMatrix(matrix, [
+			1,
+			0,
+			0,
+			1,
+			(width * style.size + style.character + spacing) * scale,
+			0,
+		])
+	}
+	return { ...state, matrix, glyphs }
+}
+
+/**
+ * Advances a content stream's text state by one step without changing the state it receives.
+ *
+ * @remarks
+ * Applies `q` and `Q` to the text style, `BT`, `Tm`, `Td`, `TD`, and `T*` to the text matrices,
+ * `Tf`, `Tc`, `Tw`, `Tz`, `TL`, `Tr`, and `Ts` to the style, and shows `Tj`, `TJ`, `'`, and `"`
+ * through {@link showPDFText}. Every step clears the glyphs the previous step placed.
+ *
+ * @param state - Text state before `step`
+ * @param step - Next content step of the stream
+ * @param fonts - Resolved fonts keyed by resource name
+ * @returns The text state after `step`
+ * @throws {@link PDFError} With `LIMIT` when `q` nests past {@link PDF_MAX_GRAPHICS_DEPTH}
+ *
+ * @example
+ * ```ts
+ * const step: PDFContentStep = { token: { category: 'operator', value: 'Td' }, operands: [{ category: 'number', value: 72 }, { category: 'number', value: 700 }] }
+ * advancePDFText(PDF_TEXT_INITIAL, step, new Map()).matrix // [1, 0, 0, 1, 72, 700]
+ * ```
+ */
+export function advancePDFText(
+	state: PDFTextState,
+	step: PDFContentStep,
+	fonts: ReadonlyMap<string, PDFResolvedFont>,
+): PDFTextState {
+	const { token, operands } = step
+	const cleared: PDFTextState = state.glyphs.length === 0 ? state : { ...state, glyphs: [] }
+	if (token.category !== 'operator') return cleared
+	const operator = token.value
+	const { style } = state
+	if (operator === 'q') {
+		if (state.stack.length >= PDF_MAX_GRAPHICS_DEPTH) {
+			throw new PDFError(
+				`Graphics state nesting passed the limit of ${PDF_MAX_GRAPHICS_DEPTH} saved states.`,
+				{ code: 'LIMIT', context: { limit: PDF_MAX_GRAPHICS_DEPTH } },
+			)
+		}
+		return { ...cleared, stack: [...state.stack, style] }
+	}
+	if (operator === 'Q') {
+		const restored = state.stack.at(-1)
+		return restored === undefined
+			? cleared
+			: { ...cleared, style: restored, stack: state.stack.slice(0, -1) }
+	}
+	if (operator === 'BT') return { ...cleared, matrix: [1, 0, 0, 1, 0, 0], line: [1, 0, 0, 1, 0, 0] }
+	if (operator === 'Tf' && operands.length >= 2) {
+		const font = operands.at(-2)
+		const size = operands.at(-1)
+		return font?.category === 'name' && size?.category === 'number'
+			? { ...cleared, style: { ...style, font: font.value, size: size.value } }
+			: cleared
+	}
+	if (operator === 'Tm' && operands.length >= 6) {
+		const numbers = popPDFNumbers(operands, 6)
+		if (numbers === undefined) return cleared
+		const matrix: PDFMatrix = [
+			numbers[0] ?? 1,
+			numbers[1] ?? 0,
+			numbers[2] ?? 0,
+			numbers[3] ?? 1,
+			numbers[4] ?? 0,
+			numbers[5] ?? 0,
+		]
+		return { ...cleared, matrix, line: matrix }
+	}
+	if ((operator === 'Td' || operator === 'TD') && operands.length >= 2) {
+		const numbers = popPDFNumbers(operands, 2)
+		if (numbers === undefined) return cleared
+		const tx = numbers[0] ?? 0
+		const ty = numbers[1] ?? 0
+		const line = multiplyPDFMatrix(state.line, [1, 0, 0, 1, tx, ty])
+		return {
+			...cleared,
+			style: operator === 'TD' ? { ...style, leading: -ty } : style,
+			matrix: line,
+			line,
+		}
+	}
+	if (operator === 'T*') {
+		const line = multiplyPDFMatrix(state.line, [1, 0, 0, 1, 0, -style.leading])
+		return { ...cleared, matrix: line, line }
+	}
+	const value = operands.length >= 1 ? readPDFLastNumber(operands) : undefined
+	if (operator === 'Tc' && value !== undefined) {
+		return { ...cleared, style: { ...style, character: value } }
+	}
+	if (operator === 'Tw' && value !== undefined)
+		return { ...cleared, style: { ...style, word: value } }
+	if (operator === 'Tz' && value !== undefined)
+		return { ...cleared, style: { ...style, scale: value } }
+	if (operator === 'TL' && value !== undefined) {
+		return { ...cleared, style: { ...style, leading: value } }
+	}
+	if (operator === 'Tr' && value !== undefined) {
+		return { ...cleared, style: { ...style, mode: Math.floor(value) } }
+	}
+	if (operator === 'Ts' && value !== undefined)
+		return { ...cleared, style: { ...style, rise: value } }
+	if (operator === 'Tj' && operands.length >= 1) {
+		const shown = operands.at(-1)
+		return shown?.category === 'bytes' ? showPDFText(cleared, [shown], fonts) : cleared
+	}
+	if (operator === 'TJ' && operands.length >= 1) {
+		const shown = operands.at(-1)
+		return shown?.category === 'array' ? showPDFText(cleared, shown.value, fonts) : cleared
+	}
+	if (operator === "'" && operands.length >= 1) {
+		const line = multiplyPDFMatrix(state.line, [1, 0, 0, 1, 0, -style.leading])
+		const moved: PDFTextState = { ...cleared, matrix: line, line }
+		const shown = operands.at(-1)
+		return shown?.category === 'bytes' ? showPDFText(moved, [shown], fonts) : moved
+	}
+	if (operator === '"' && operands.length >= 3) {
+		const word = operands.at(-3)
+		const character = operands.at(-2)
+		const shown = operands.at(-1)
+		if (
+			word?.category !== 'number' ||
+			character?.category !== 'number' ||
+			shown?.category !== 'bytes'
+		) {
+			return cleared
+		}
+		const line = multiplyPDFMatrix(state.line, [1, 0, 0, 1, 0, -style.leading])
+		return showPDFText(
+			{
+				...cleared,
+				style: { ...style, word: word.value, character: character.value },
+				matrix: line,
+				line,
+			},
+			[shown],
+			fonts,
+		)
+	}
+	return cleared
+}
+
+/**
+ * Advances a page analysis by one content step without changing the state it receives.
+ *
+ * @remarks
+ * Tracks the transformation matrix through `q`, `Q`, and `cm`, walks the text state through
+ * {@link advancePDFText}, and records a mark for every glyph shown, image drawn, path painted,
+ * and form XObject invoked. A glyph's box spans {@link PDF_TEXT_DESCENT} below the baseline to
+ * {@link PDF_TEXT_ASCENT} above it across its advance width.
+ *
+ * @param state - Analysis state before `step`; its `ctm` maps user space to the coordinates the marks take
+ * @param step - Next content step of the stream
+ * @param bundle - Resources the stream names
+ * @returns The analysis state after `step`, holding that step's marks
+ * @throws {@link PDFError} With `LIMIT` when `q` nests past {@link PDF_MAX_GRAPHICS_DEPTH}
+ *
+ * @example
+ * ```ts
+ * const bundle: PDFResourceBundle = { fonts: new Map(), xobjects: new Map(), extGStates: new Map(), colorSpaces: new Map() }
+ * const state: PDFAnalysisState = { ctm: [1, 0, 0, 1, 0, 0], stack: [], text: PDF_TEXT_INITIAL, marks: [] }
+ * advancePDFAnalysis(state, { token: { category: 'operator', value: 'f' }, operands: [] }, bundle).marks // [{ category: 'path' }]
+ * ```
+ */
+export function advancePDFAnalysis(
+	state: PDFAnalysisState,
+	step: PDFContentStep,
+	bundle: PDFResourceBundle,
+): PDFAnalysisState {
+	const text = advancePDFText(state.text, step, bundle.fonts)
+	const { token, operands } = step
+	const { ctm } = state
+	if (token.category === 'image') {
+		return { ...state, text, marks: [{ category: 'image', box: measurePDFUnitSquare(ctm) }] }
+	}
+	const operator = token.value
+	if (operator === 'q') return { ...state, text, stack: [...state.stack, ctm], marks: [] }
+	if (operator === 'Q') {
+		return {
+			...state,
+			text,
+			ctm: state.stack.at(-1) ?? ctm,
+			stack: state.stack.slice(0, -1),
+			marks: [],
+		}
+	}
+	if (operator === 'cm' && operands.length >= 6) {
+		const numbers = popPDFNumbers(operands, 6)
+		return {
+			...state,
+			text,
+			ctm:
+				numbers === undefined
+					? ctm
+					: multiplyPDFMatrix(ctm, [
+							numbers[0] ?? 1,
+							numbers[1] ?? 0,
+							numbers[2] ?? 0,
+							numbers[3] ?? 1,
+							numbers[4] ?? 0,
+							numbers[5] ?? 0,
+						]),
+			marks: [],
+		}
+	}
+	if (PDF_PAINT_OPERATORS.includes(operator))
+		return { ...state, text, marks: [{ category: 'path' }] }
+	if (operator === 'Do' && operands.length >= 1) {
+		const name = operands.at(-1)
+		const stream = name?.category === 'name' ? bundle.xobjects.get(name.value) : undefined
+		const subtype = stream?.dictionary.get('Subtype')
+		const marks: readonly PDFPageMark[] =
+			stream === undefined || !isPDFName(subtype)
+				? []
+				: subtype.value === 'Image'
+					? [{ category: 'image', box: measurePDFUnitSquare(ctm) }]
+					: subtype.value === 'Form'
+						? [{ category: 'form', stream, ctm, text }]
+						: []
+		return { ...state, text, marks }
+	}
+	const font = bundle.fonts.get(text.style.font)
+	const hidden = text.style.mode === 3 || text.style.mode === 7
+	const marks: readonly PDFPageMark[] =
+		font === undefined
+			? []
+			: text.glyphs.map((glyph) => {
+					const matrix = multiplyPDFMatrix(ctm, glyph.matrix)
+					const decoded = decodePDFGlyph(font, glyph.code)
+					return {
+						category: 'glyph',
+						run: {
+							box: measurePDFContours([
+								[
+									transformPDFPoint(matrix, 0, -PDF_TEXT_DESCENT),
+									transformPDFPoint(matrix, glyph.width, -PDF_TEXT_DESCENT),
+									transformPDFPoint(matrix, glyph.width, PDF_TEXT_ASCENT),
+									transformPDFPoint(matrix, 0, PDF_TEXT_ASCENT),
+								],
+							]) ?? [matrix[4], matrix[5], matrix[4], matrix[5]],
+							text: decoded ?? '',
+							size: Math.hypot(matrix[2], matrix[3]),
+							hidden,
+						},
+						mapped: decoded !== undefined,
+					}
+				})
+	return { ...state, text, marks }
+}
+
+/**
+ * Measures the bounding box of the unit square a matrix maps, the area an image draws into.
+ *
+ * @param matrix - Matrix current when the image draws
+ * @returns The box `[x0, y0, x1, y1]` holding the four mapped corners
+ *
+ * @example
+ * ```ts
+ * measurePDFUnitSquare([2, 0, 0, -3, 10, 20]) // [10, 17, 12, 20]
+ * ```
+ */
+export function measurePDFUnitSquare(matrix: PDFMatrix): PDFBox {
+	const corners = [
+		transformPDFPoint(matrix, 0, 0),
+		transformPDFPoint(matrix, 1, 0),
+		transformPDFPoint(matrix, 1, 1),
+		transformPDFPoint(matrix, 0, 1),
+	]
+	const xs = corners.map((corner) => corner[0])
+	const ys = corners.map((corner) => corner[1])
+	return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+}
+
+/**
+ * Finds the empty intervals between spans on one axis.
+ *
+ * @param spans - Intervals `[start, end]` in any order
+ * @param minimum - Narrowest gap to report
+ * @returns The gaps `[start, end]` in increasing order, each wider than `0` and at least `minimum` wide
+ *
+ * @example
+ * ```ts
+ * findPDFGaps([[0, 10], [30, 40], [12, 20]], 5) // [[20, 30]]
+ * ```
+ */
+export function findPDFGaps(
+	spans: ReadonlyArray<readonly [start: number, end: number]>,
+	minimum: number,
+): ReadonlyArray<readonly [start: number, end: number]> {
+	const sorted = [...spans].sort((left, right) => left[0] - right[0])
+	const gaps: Array<readonly [start: number, end: number]> = []
+	let reach = sorted[0]?.[1] ?? 0
+	for (let index = 1; index < sorted.length; index += 1) {
+		const span = sorted[index]
+		if (span === undefined) continue
+		if (span[0] > reach && span[0] - reach >= minimum) gaps.push([reach, span[0]])
+		reach = Math.max(reach, span[1])
+	}
+	return gaps
+}
+
+/**
+ * Resolves text layout options against {@link PDF_TEXT_LAYOUT}.
+ *
+ * @param options - Optional thresholds in em
+ * @returns Every threshold, each given value in place of its default
+ * @throws {@link PDFError} With `FORMAT` when a given threshold is not a finite number of at least `0`
+ *
+ * @example
+ * ```ts
+ * resolvePDFTextLayout({ gutter: 2 }).gutter // 2
+ * ```
+ */
+export function resolvePDFTextLayout(
+	options?: PDFTextLayoutOptions,
+): Required<PDFTextLayoutOptions> {
+	const layout = {
+		word: options?.word ?? PDF_TEXT_LAYOUT.word,
+		line: options?.line ?? PDF_TEXT_LAYOUT.line,
+		gutter: options?.gutter ?? PDF_TEXT_LAYOUT.gutter,
+		block: options?.block ?? PDF_TEXT_LAYOUT.block,
+	}
+	const invalid = Object.entries(layout).find(([, value]) => !isFiniteNumber(value) || value < 0)
+	if (invalid !== undefined) {
+		throw new PDFError(
+			`A text layout needs ${invalid[0]} to be a finite number of at least 0; it received ${renderPDFReceivedValue(invalid[1])}.`,
+			{ code: 'FORMAT', context: { [invalid[0]]: invalid[1] } },
+		)
+	}
+	return layout
+}
+
+/**
+ * Cuts text runs into reading-order regions with a recursive geometric XY cut.
+ *
+ * @remarks
+ * A region whose runs leave a vertical gutter at least `gutter` em wide splits into columns, left
+ * to right. A region without one splits top to bottom at one horizontal gap: the gap that leaves
+ * the largest part holding a column gutter, so a full-width heading separates from the columns
+ * under it; otherwise the widest gap, when it is at least `block` em tall. The em is the median
+ * run size of the region, at least `1`.
+ *
+ * @param runs - Text runs in upright top-left page points
+ * @param layout - Resolved layout thresholds
+ * @returns The regions in reading order, each holding its runs
+ *
+ * @example
+ * ```ts
+ * const left: PDFTextRun = { box: [0, 0, 10, 10], text: 'A', size: 10, hidden: false }
+ * const right: PDFTextRun = { box: [100, 0, 110, 10], text: 'B', size: 10, hidden: false }
+ * cutPDFTextRuns([right, left], PDF_TEXT_LAYOUT).length // 2
+ * ```
+ */
+export function cutPDFTextRuns(
+	runs: readonly PDFTextRun[],
+	layout: Required<PDFTextLayoutOptions>,
+): ReadonlyArray<readonly PDFTextRun[]> {
+	if (runs.length < 2) return runs.length === 0 ? [] : [runs]
+	const sizes = runs.map((run) => run.size).sort((left, right) => left - right)
+	const em = Math.max(1, sizes[Math.floor(sizes.length / 2)] ?? 1)
+	const columns = findPDFGaps(
+		runs.map((run) => [run.box[0], run.box[2]] as const),
+		layout.gutter * em,
+	)
+	if (columns.length > 0) {
+		return Array.from({ length: columns.length + 1 }, (_, index) =>
+			runs.filter((run) => columns.filter((gap) => gap[1] <= run.box[0]).length === index),
+		).flatMap((column) => cutPDFTextRuns(column, layout))
+	}
+	const cuts = findPDFGaps(
+		runs.map((run) => [run.box[1], run.box[3]] as const),
+		0,
+	).map((gap) => {
+		const parts = [
+			runs.filter((run) => run.box[3] <= gap[0]),
+			runs.filter((run) => run.box[1] >= gap[1]),
+		]
+		const reach = Math.max(
+			...parts.map((part) =>
+				part.length > 1 &&
+				findPDFGaps(
+					part.map((run) => [run.box[0], run.box[2]] as const),
+					layout.gutter * em,
+				).length > 0
+					? part.length
+					: 0,
+			),
+		)
+		return { parts, reach, height: gap[1] - gap[0] }
+	})
+	const best = cuts.reduce<(typeof cuts)[number] | undefined>(
+		(chosen, cut) =>
+			chosen === undefined ||
+			cut.reach > chosen.reach ||
+			(cut.reach === chosen.reach && cut.height > chosen.height)
+				? cut
+				: chosen,
+		undefined,
+	)
+	if (best === undefined || (best.reach === 0 && best.height < layout.block * em)) return [runs]
+	return best.parts.flatMap((part) => cutPDFTextRuns(part, layout))
+}
+
+/**
+ * Collects the runs of one region into lines, top to bottom, each joined left to right.
+ *
+ * @remarks
+ * A run joins the line above it when their vertical overlap reaches `line` of the shorter
+ * height. Two runs on a line join with a space when the gap between them is wider than `word` em
+ * of the larger size. Each line reads through {@link normalizePDFText}, and an empty line drops.
+ *
+ * @param runs - Runs of one region
+ * @param layout - Resolved layout thresholds
+ * @returns The lines in reading order
+ *
+ * @example
+ * ```ts
+ * const runs: readonly PDFTextRun[] = [
+ * 	{ box: [20, 0, 30, 10], text: 'b', size: 10, hidden: false },
+ * 	{ box: [0, 0, 10, 10], text: 'a', size: 10, hidden: false },
+ * ]
+ * collectPDFTextLines(runs, PDF_TEXT_LAYOUT) // ['a b']
+ * ```
+ */
+export function collectPDFTextLines(
+	runs: readonly PDFTextRun[],
+	layout: Required<PDFTextLayoutOptions>,
+): readonly string[] {
+	const sorted = [...runs].sort((left, right) => left.box[1] - right.box[1])
+	const records: Array<{ readonly run: PDFTextRun; readonly line: number; readonly box: PDFBox }> =
+		[]
+	for (const run of sorted) {
+		const previous = records.at(-1)
+		const overlap =
+			previous === undefined
+				? 0
+				: Math.min(previous.box[3], run.box[3]) - Math.max(previous.box[1], run.box[1])
+		const shorter =
+			previous === undefined
+				? 0
+				: Math.min(previous.box[3] - previous.box[1], run.box[3] - run.box[1])
+		const joins = previous !== undefined && overlap > 0 && overlap >= layout.line * shorter
+		records.push({
+			run,
+			line: previous === undefined ? 0 : joins ? previous.line : previous.line + 1,
+			box:
+				previous !== undefined && joins
+					? [
+							Math.min(previous.box[0], run.box[0]),
+							Math.min(previous.box[1], run.box[1]),
+							Math.max(previous.box[2], run.box[2]),
+							Math.max(previous.box[3], run.box[3]),
+						]
+					: run.box,
+		})
+	}
+	const count = (records.at(-1)?.line ?? -1) + 1
+	return Array.from({ length: count }, (_, line) =>
+		records
+			.filter((record) => record.line === line)
+			.map((record) => record.run)
+			.sort((left, right) => left.box[0] - right.box[0]),
+	)
+		.map((line) =>
+			normalizePDFText(
+				line
+					.map((run, index) => {
+						const before = line[index - 1]
+						return before !== undefined &&
+							run.box[0] - before.box[2] > layout.word * Math.max(run.size, before.size)
+							? ` ${run.text}`
+							: run.text
+					})
+					.join(''),
+			),
+		)
+		.filter((line) => line !== '')
+}
+
+/**
+ * Normalizes extracted text: NFC composition, whitespace runs collapsed to one space, and the ends trimmed.
+ *
+ * @param text - Raw extracted text
+ * @returns The normalized text
+ *
+ * @example
+ * ```ts
+ * normalizePDFText('  Due \n Date:\t2026-12-19 ') // 'Due Date: 2026-12-19'
+ * ```
+ */
+export function normalizePDFText(text: string): string {
+	return text.normalize('NFC').replace(/\s+/gu, ' ').trim()
+}
+
+/**
+ * Collects text runs into blocks of lines in geometric reading order.
+ *
+ * @remarks
+ * Drops runs holding only whitespace, cuts the rest into regions with {@link cutPDFTextRuns}, and
+ * reads each region into lines with {@link collectPDFTextLines}. A full-width heading stays above
+ * the columns under it, and each column reads to its end before the next begins.
+ *
+ * @param runs - Text runs in upright top-left page points
+ * @param options - Optional thresholds in em resolved through {@link resolvePDFTextLayout}
+ * @returns The blocks in reading order; a region with no line drops
+ * @throws {@link PDFError} With `FORMAT` when a threshold is not a finite number of at least `0`
+ *
+ * @example
+ * ```ts
+ * const runs: readonly PDFTextRun[] = [
+ * 	{ box: [300, 40, 340, 50], text: 'Right', size: 10, hidden: false },
+ * 	{ box: [0, 40, 30, 50], text: 'Left', size: 10, hidden: false },
+ * 	{ box: [0, 0, 340, 14], text: 'Heading', size: 14, hidden: false },
+ * ]
+ * collectPDFTextBlocks(runs).map((block) => block.lines[0]) // ['Heading', 'Left', 'Right']
+ * ```
+ */
+export function collectPDFTextBlocks(
+	runs: readonly PDFTextRun[],
+	options?: PDFTextLayoutOptions,
+): readonly PDFTextBlock[] {
+	const layout = resolvePDFTextLayout(options)
+	return cutPDFTextRuns(
+		runs.filter((run) => run.text.trim() !== ''),
+		layout,
+	).flatMap((region) => {
+		const lines = collectPDFTextLines(region, layout)
+		const box = measurePDFContours(
+			region.map((run) => [
+				[run.box[0], run.box[1]],
+				[run.box[2], run.box[3]],
+			]),
+		)
+		return lines.length === 0 || box === undefined ? [] : [{ box, lines }]
+	})
+}
+
+/**
+ * Renders a text page as plain text: lines joined by a line feed and blocks by a blank line.
+ *
+ * @param page - Extracted text page
+ * @returns The normalized text, empty when the page holds no line
+ *
+ * @example
+ * ```ts
+ * renderPDFText({ index: 0, width: 612, height: 792, blocks: [{ box: [0, 0, 1, 1], lines: ['Invoice', ' Total  Due '] }], glyphs: 17, unmapped: 0 }) // 'Invoice\nTotal Due'
+ * ```
+ */
+export function renderPDFText(page: PDFTextPage): string {
+	return page.blocks
+		.map((block) =>
+			block.lines
+				.map(normalizePDFText)
+				.filter((line) => line !== '')
+				.join('\n'),
+		)
+		.filter((block) => block !== '')
+		.join('\n\n')
+}
+
+/**
+ * Computes the fraction of a page the union of boxes covers, each box clipped to the page.
+ *
+ * @param boxes - Boxes `[x0, y0, x1, y1]` in page coordinates
+ * @param width - Page width
+ * @param height - Page height
+ * @returns The covered fraction in `0..1`; `0` for a page with no area
+ *
+ * @example
+ * ```ts
+ * computePDFCoverage([[0, 0, 50, 100], [25, 0, 75, 100]], 100, 100) // 0.75
+ * ```
+ */
+export function computePDFCoverage(
+	boxes: readonly PDFBox[],
+	width: number,
+	height: number,
+): number {
+	if (!(width > 0 && height > 0)) return 0
+	const clipped = boxes.flatMap((box) => {
+		const x0 = Math.max(0, Math.min(width, box[0]))
+		const y0 = Math.max(0, Math.min(height, box[1]))
+		const x1 = Math.max(0, Math.min(width, box[2]))
+		const y1 = Math.max(0, Math.min(height, box[3]))
+		return x1 > x0 && y1 > y0 ? [[x0, y0, x1, y1] as const] : []
+	})
+	const edges = [...new Set(clipped.flatMap((box) => [box[0], box[2]]))].sort(
+		(left, right) => left - right,
+	)
+	const area = edges.slice(1).reduce((sum, right, index) => {
+		const left = edges[index] ?? right
+		const spans = clipped
+			.filter((box) => box[0] <= left && box[2] >= right)
+			.map((box) => [box[1], box[3]] as const)
+		const top = Math.min(...spans.map((span) => span[0]))
+		const bottom = Math.max(...spans.map((span) => span[1]))
+		const open = findPDFGaps(spans, 0).reduce((total, gap) => total + gap[1] - gap[0], 0)
+		return spans.length === 0 ? sum : sum + (right - left) * (bottom - top - open)
+	}, 0)
+	return Math.min(1, area / (width * height))
+}
+
+/**
+ * Computes a page's text runs and profile from the marks its analysis recorded.
+ *
+ * @param marks - Marks in page coordinates, from {@link advancePDFAnalysis}
+ * @param width - Upright page width
+ * @param height - Upright page height
+ * @returns The mapped text runs in mark order and the page profile
+ *
+ * @example
+ * ```ts
+ * computePDFPageAnalysis([{ category: 'image', box: [0, 0, 612, 792] }], 612, 792).profile.coverage // 1
+ * ```
+ */
+export function computePDFPageAnalysis(
+	marks: readonly PDFPageMark[],
+	width: number,
+	height: number,
+): PDFPageAnalysis {
+	const glyphs = marks.flatMap((mark) => (mark.category === 'glyph' ? [mark] : []))
+	const images = marks.flatMap((mark) => (mark.category === 'image' ? [mark.box] : []))
+	return {
+		runs: glyphs.filter((glyph) => glyph.mapped).map((glyph) => glyph.run),
+		profile: {
+			glyphs: glyphs.length,
+			unmapped: glyphs.filter((glyph) => !glyph.mapped).length,
+			hidden: glyphs.filter((glyph) => glyph.run.hidden).length,
+			images: images.length,
+			paths: marks.filter((mark) => mark.category === 'path').length,
+			coverage: computePDFCoverage(images, width, height),
+		},
+	}
+}
+
+/**
+ * Infers what a page carries from its profile.
+ *
+ * @remarks
+ * Visible glyphs exclude the invisible ones, so a scan under an invisible OCR text layer stays
+ * `'scanned'`. A page with at least `glyphs` visible glyphs is `'digital'`, or `'mixed'` when its
+ * image coverage reaches `coverage`. A page with fewer is `'scanned'` when its coverage reaches
+ * `coverage`, `'mixed'` when it paints at least `paths` paths, and `'blank'` otherwise.
+ *
+ * @param profile - Page profile
+ * @param thresholds - Category thresholds. Default: {@link PDF_PAGE_THRESHOLDS}
+ * @returns The page category
+ *
+ * @example
+ * ```ts
+ * inferPDFPageCategory({ glyphs: 120, unmapped: 0, hidden: 120, images: 1, paths: 0, coverage: 1 }) // 'scanned'
+ * ```
+ */
+export function inferPDFPageCategory(
+	profile: PDFPageProfile,
+	thresholds: PDFPageThresholds = PDF_PAGE_THRESHOLDS,
+): PDFPageCategory {
+	const scan = profile.coverage >= thresholds.coverage
+	if (profile.glyphs - profile.hidden >= thresholds.glyphs) return scan ? 'mixed' : 'digital'
+	if (scan) return 'scanned'
+	return profile.paths >= thresholds.paths ? 'mixed' : 'blank'
 }

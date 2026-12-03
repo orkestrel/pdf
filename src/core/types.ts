@@ -1284,17 +1284,307 @@ export interface PDFGraphicsState {
 		readonly miter: number
 		readonly dash: { readonly pattern: readonly number[]; readonly phase: number }
 	}
-	/** Holds the text state: font resource, size, spacing (`Tc`, `Tw`), scale (`Tz`), leading (`TL`), mode (`Tr`), and rise (`Ts`). */
-	readonly text: {
-		readonly font: string
-		readonly size: number
-		readonly character: number
-		readonly word: number
-		readonly scale: number
-		readonly leading: number
-		readonly mode: number
-		readonly rise: number
-	}
+}
+
+/**
+ * Holds the text state parameters that `Tf`, `Tc`, `Tw`, `Tz`, `TL`, `Tr`, and `Ts` set and `q` saves.
+ *
+ * @example
+ * ```ts
+ * const style: PDFTextStyle = { font: 'F1', size: 12, character: 0, word: 0, scale: 100, leading: 0, mode: 0, rise: 0 }
+ * ```
+ */
+export interface PDFTextStyle {
+	/** Holds the font resource name (mirrors the `Tf` name operand). */
+	readonly font: string
+	/** Holds the font size in text space units (mirrors the `Tf` size operand). */
+	readonly size: number
+	/** Holds the character spacing (mirrors `Tc`). */
+	readonly character: number
+	/** Holds the word spacing applied to single-byte code 32 (mirrors `Tw`). */
+	readonly word: number
+	/** Holds the horizontal scaling in percent (mirrors `Tz`). */
+	readonly scale: number
+	/** Holds the leading `T*` moves down by (mirrors `TL`). */
+	readonly leading: number
+	/** Holds the text rendering mode `0..7` (mirrors `Tr`). */
+	readonly mode: number
+	/** Holds the text rise (mirrors `Ts`). */
+	readonly rise: number
+}
+
+/**
+ * Holds one glyph a text-showing operator placed: its code, glyph-space matrix, and advance width.
+ *
+ * @example
+ * ```ts
+ * const glyph: PDFTextGlyph = { code: 72, matrix: [12, 0, 0, 12, 72, 700], width: 0.722 }
+ * ```
+ */
+export interface PDFTextGlyph {
+	/** Holds the character code: one byte, or two bytes for a composite font. */
+	readonly code: number
+	/** Holds the matrix mapping 1-em glyph space into user space, before the current transformation matrix. */
+	readonly matrix: PDFMatrix
+	/** Holds the advance width in em. */
+	readonly width: number
+}
+
+/**
+ * Holds the immutable text state a walk of one content stream carries from operator to operator.
+ *
+ * @example
+ * ```ts
+ * const state: PDFTextState = PDF_TEXT_INITIAL
+ * state.matrix // [1, 0, 0, 1, 0, 0]
+ * ```
+ */
+export interface PDFTextState {
+	/** Holds the text state parameters. */
+	readonly style: PDFTextStyle
+	/** Holds the text matrix (mirrors PDF `Tm`). */
+	readonly matrix: PDFMatrix
+	/** Holds the text line matrix (mirrors PDF `Tlm`). */
+	readonly line: PDFMatrix
+	/** Holds the styles saved by `q` and not yet restored by `Q`, most recent last. */
+	readonly stack: readonly PDFTextStyle[]
+	/** Holds the glyphs the last step showed, in showing order. */
+	readonly glyphs: readonly PDFTextGlyph[]
+}
+
+/**
+ * Holds a simple font's code-to-glyph-name and code-to-Unicode tables with `/Differences` applied.
+ *
+ * @example
+ * ```ts
+ * const encoding: PDFFontEncoding = { codeToName: new Map([[65, 'A']]), codeToUnicode: new Map([[65, 65]]) }
+ * ```
+ */
+export interface PDFFontEncoding {
+	/** Maps single-byte codes to glyph names. */
+	readonly codeToName: ReadonlyMap<number, string>
+	/** Maps single-byte codes to Unicode code points. */
+	readonly codeToUnicode: ReadonlyMap<number, number>
+}
+
+/**
+ * Holds one positioned piece of page text in upright top-left page points.
+ *
+ * @remarks
+ * The `box` coordinates sit in points after the `/CropBox` origin and the `/Rotate` turn are
+ * applied, with `y` growing downward, so a {@link PDFGrid} `scale` maps them directly to pixels.
+ *
+ * @example
+ * ```ts
+ * const run: PDFTextRun = { box: [72, 80, 78, 92], text: 'H', size: 12, hidden: false }
+ * ```
+ */
+export interface PDFTextRun {
+	/** Holds the bounding box `[x0, y0, x1, y1]` in upright top-left page points. */
+	readonly box: PDFBox
+	/** Holds the decoded Unicode text. */
+	readonly text: string
+	/** Holds the effective font size in page points. */
+	readonly size: number
+	/** If `true`, the text paints nothing (rendering mode `3`, or the clip-only mode `7`); if `false`, it paints. */
+	readonly hidden: boolean
+}
+
+/**
+ * Holds one block of text lines that the geometric reading-order cut keeps together.
+ *
+ * @example
+ * ```ts
+ * const block: PDFTextBlock = { box: [72, 80, 300, 120], lines: ['Invoice', 'Due Date: 2026-12-19'] }
+ * ```
+ */
+export interface PDFTextBlock {
+	/** Holds the bounding box `[x0, y0, x1, y1]` of the block's runs in upright top-left page points. */
+	readonly box: PDFBox
+	/** Holds the block's lines, top to bottom, each with its runs joined left to right. */
+	readonly lines: readonly string[]
+}
+
+/**
+ * Holds the text of one page as blocks in reading order with its glyph counts.
+ *
+ * @example
+ * ```ts
+ * const page: PDFTextPage = { index: 0, width: 612, height: 792, blocks: [], glyphs: 0, unmapped: 0 }
+ * ```
+ */
+export interface PDFTextPage {
+	/** Holds the zero-based page index. */
+	readonly index: number
+	/** Holds the upright page width in points. */
+	readonly width: number
+	/** Holds the upright page height in points. */
+	readonly height: number
+	/** Holds the text blocks in reading order. */
+	readonly blocks: readonly PDFTextBlock[]
+	/** Holds the number of glyphs the page shows, invisible ones included. */
+	readonly glyphs: number
+	/** Holds the number of shown glyphs with no Unicode mapping. */
+	readonly unmapped: number
+}
+
+/**
+ * Configures the line grouping and reading-order cut of {@link collectPDFTextBlocks}, in em of the text size.
+ *
+ * @example
+ * ```ts
+ * const options: PDFTextLayoutOptions = { gutter: 1.5 }
+ * ```
+ */
+export interface PDFTextLayoutOptions {
+	/** Sets the horizontal gap above which two runs on one line join with a space. Default: `0.15`. */
+	readonly word?: number
+	/** Sets the vertical overlap fraction of the shorter run at which two runs share a line. Default: `0.5`. */
+	readonly line?: number
+	/** Sets the narrowest vertical gutter that splits a region into columns. Default: `1`. */
+	readonly gutter?: number
+	/** Sets the narrowest horizontal gap that splits a region into blocks. Default: `1`. */
+	readonly block?: number
+}
+
+/**
+ * Holds what one page draws: glyph counts, images, painted paths, and the image coverage.
+ *
+ * @example
+ * ```ts
+ * const profile: PDFPageProfile = { glyphs: 0, unmapped: 0, hidden: 0, images: 1, paths: 0, coverage: 1 }
+ * ```
+ */
+export interface PDFPageProfile {
+	/** Holds the number of glyphs the page shows, invisible ones included. */
+	readonly glyphs: number
+	/** Holds the number of shown glyphs with no Unicode mapping. */
+	readonly unmapped: number
+	/** Holds the number of shown glyphs that paint nothing (rendering mode `3` or `7`). */
+	readonly hidden: number
+	/** Holds the number of images drawn, inline images included. */
+	readonly images: number
+	/** Holds the number of fill and stroke painting operators. */
+	readonly paths: number
+	/** Holds the fraction `0..1` of the page area the union of image bounding boxes covers. */
+	readonly coverage: number
+}
+
+/**
+ * Holds the policy thresholds {@link inferPDFPageCategory} derives a page category from.
+ *
+ * @example
+ * ```ts
+ * const thresholds: PDFPageThresholds = { glyphs: 16, coverage: 0.5, paths: 8 }
+ * ```
+ */
+export interface PDFPageThresholds {
+	/** Sets the fewest visible glyphs that make a page carry text. */
+	readonly glyphs: number
+	/** Sets the smallest image coverage fraction that makes a page carry a scan. */
+	readonly coverage: number
+	/** Sets the fewest painted paths that make a page without text or scan carry a drawing. */
+	readonly paths: number
+}
+
+/**
+ * Names what a page carries: nothing, a scan, digital text, or text beside a scan or a drawing.
+ *
+ * @example
+ * ```ts
+ * const category: PDFPageCategory = 'scanned'
+ * ```
+ */
+export type PDFPageCategory = 'blank' | 'scanned' | 'digital' | 'mixed'
+
+/**
+ * Represents one fact a page analysis step records: a glyph, an image, a painted path, or a form to enter.
+ *
+ * @example
+ * ```ts
+ * const mark: PDFPageMark = { category: 'image', box: [0, 0, 612, 792] }
+ * ```
+ */
+export type PDFPageMark =
+	| { readonly category: 'glyph'; readonly run: PDFTextRun; readonly mapped: boolean }
+	| { readonly category: 'image'; readonly box: PDFBox }
+	| { readonly category: 'path' }
+	| {
+			readonly category: 'form'
+			readonly stream: PDFStream
+			readonly ctm: PDFMatrix
+			readonly text: PDFTextState
+	  }
+
+/**
+ * Holds the immutable state a page analysis carries from content step to content step.
+ *
+ * @example
+ * ```ts
+ * const state: PDFAnalysisState = { ctm: [1, 0, 0, -1, 0, 792], stack: [], text: PDF_TEXT_INITIAL, marks: [] }
+ * ```
+ */
+export interface PDFAnalysisState {
+	/** Holds the matrix mapping user space to upright top-left page points. */
+	readonly ctm: PDFMatrix
+	/** Holds the matrices saved by `q` and not yet restored by `Q`, most recent last. */
+	readonly stack: readonly PDFMatrix[]
+	/** Holds the text state. */
+	readonly text: PDFTextState
+	/** Holds the marks the last step recorded. */
+	readonly marks: readonly PDFPageMark[]
+}
+
+/**
+ * Holds the outcome of one page analysis pass: the text runs and the page profile.
+ *
+ * @example
+ * ```ts
+ * const analysis: PDFPageAnalysis = { runs: [], profile: { glyphs: 0, unmapped: 0, hidden: 0, images: 0, paths: 0, coverage: 0 } }
+ * ```
+ */
+export interface PDFPageAnalysis {
+	/** Holds the visible and invisible text runs with a Unicode mapping, in content order. */
+	readonly runs: readonly PDFTextRun[]
+	/** Holds the page profile. */
+	readonly profile: PDFPageProfile
+}
+
+/**
+ * Configures a page analyzer's text layout.
+ *
+ * @example
+ * ```ts
+ * const options: PDFPageAnalyzerOptions = { layout: { gutter: 1.5 } }
+ * ```
+ */
+export interface PDFPageAnalyzerOptions {
+	/** Sets the line grouping and reading-order thresholds passed to {@link collectPDFTextBlocks}. */
+	readonly layout?: PDFTextLayoutOptions
+}
+
+/**
+ * Defines a page analyzer that extracts reading-order text and profiles what a page draws.
+ *
+ * @example
+ * ```ts
+ * const analyzer: PDFPageAnalyzerInterface = createPDFPageAnalyzer(page)
+ * const text = await analyzer.text()
+ * ```
+ */
+export interface PDFPageAnalyzerInterface {
+	/**
+	 * Extracts the page text as blocks in geometric reading order.
+	 *
+	 * @param signal - Optional abort signal cancelling reads and interpretation
+	 */
+	text(signal?: AbortSignal): Promise<PDFTextPage>
+	/**
+	 * Profiles the glyphs, images, paths, and image coverage the page draws.
+	 *
+	 * @param signal - Optional abort signal cancelling reads and interpretation
+	 */
+	profile(signal?: AbortSignal): Promise<PDFPageProfile>
 }
 
 /**

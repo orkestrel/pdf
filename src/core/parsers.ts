@@ -21,6 +21,7 @@ import {
 	PDF_CFF_STANDARD_STRINGS,
 	PDF_CHARCODE_CHUNK,
 	PDF_DEFAULT_LIMITS,
+	PDF_GLYPH_UNICODES,
 	PDF_HEADER_SCAN_BYTES,
 	PDF_MAX_CMAP_ENTRIES,
 	PDF_MAX_CMAP_SPAN,
@@ -1837,4 +1838,72 @@ export function parsePDFTrueTypeFont(sfnt: Uint8Array): PDFTrueTypeFontData | un
 		codeToGid,
 		...(cff !== undefined ? { cff } : {}),
 	}
+}
+
+/**
+ * Parses a glyph name into its Unicode code point through the Adobe Glyph List and its `uni` and `u` forms.
+ *
+ * @remarks
+ * Drops a suffix after the first period (`one.oldstyle` reads as `one`), then looks the name up
+ * in {@link PDF_GLYPH_UNICODES}. Failing that, `uniXXXX` reads exactly four hexadecimal digits
+ * and `uXXXX` through `uXXXXXX` read four to six, outside the surrogate range and up to
+ * `U+10FFFF`.
+ *
+ * @param name - Glyph name from an encoding `/Differences` array or a font program
+ * @returns The code point, or `undefined` when the name maps to none
+ *
+ * @example
+ * ```ts
+ * parsePDFGlyphName('uni20AC') // 0x20AC
+ * ```
+ */
+export function parsePDFGlyphName(name: string): number | undefined {
+	const [base = ''] = name.split('.')
+	const listed = PDF_GLYPH_UNICODES.get(base)
+	if (listed !== undefined) return listed
+	const digits =
+		/^uni([0-9A-Fa-f]{4})$/u.exec(base)?.[1] ?? /^u([0-9A-Fa-f]{4,6})$/u.exec(base)?.[1]
+	if (digits === undefined) return undefined
+	const point = Number.parseInt(digits, 16)
+	return point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff) ? undefined : point
+}
+
+/**
+ * Parses a composite font `/W` array into widths keyed by CID.
+ *
+ * @remarks
+ * Reads both forms the array mixes: `c [w1 w2 ...]` gives consecutive CIDs from `c` their widths,
+ * and `cFirst cLast w` gives every CID in the range one width, capped at 65 536 CIDs per range.
+ *
+ * @param value - Resolved `/W` array (mirrors PDF `/W`)
+ * @returns Widths in 1/1000 em keyed by CID; empty when `value` is not an array
+ *
+ * @example
+ * ```ts
+ * parsePDFCIDWidths([1, [500, 600], 10, 12, 250]).get(2) // 600
+ * ```
+ */
+export function parsePDFCIDWidths(value: PDFObject): ReadonlyMap<number, number> {
+	if (!Array.isArray(value)) return new Map()
+	const groups: Array<ReadonlyArray<readonly [cid: number, width: number]>> = []
+	value.reduce<readonly number[]>((pending, item) => {
+		if (Array.isArray(item)) {
+			const first = pending.at(-1)
+			if (first !== undefined) {
+				groups.push(
+					item.flatMap((width, offset) =>
+						isFiniteNumber(width) ? [[first + offset, width] as const] : [],
+					),
+				)
+			}
+			return []
+		}
+		if (!isFiniteNumber(item)) return []
+		const [first, last, width] = [...pending, item]
+		if (first === undefined || last === undefined || width === undefined) return [...pending, item]
+		const count = Math.max(0, Math.floor(Math.min(first + 65_535, last) - first) + 1)
+		groups.push(Array.from({ length: count }, (_, offset) => [first + offset, width] as const))
+		return []
+	}, [])
+	return new Map(groups.flat())
 }

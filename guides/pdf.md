@@ -9,9 +9,11 @@ file read by position. `createPDFDocument` opens one, `document.page` resolves a
 `createPDFPageRenderer` rasterizes that page into opaque RGB24 strips of bounded height, so the
 peak raster memory is one strip and never the whole page. `render` assembles the strips, `png`
 encodes them, and `scan` returns the dominant image of a scanned page without re-encoding an
-eligible JPEG. Every refusal is a `PDFError` carrying a machine-readable `code`, and every
+eligible JPEG. `createPDFPageAnalyzer` reads the same page's text in geometric reading order and
+profiles what it draws, so `inferPDFPageCategory` can tell a blank, scanned, digital, or mixed
+page apart. Every refusal is a `PDFError` carrying a machine-readable `code`, and every
 safety cap (stream bytes, object counts, cross-reference hops) is a limit the caller can tighten.
-Source: [`src/core`](../src/core) (sources, parser, decoders, renderer), [`src/browser`](../src/browser)
+Source: [`src/core`](../src/core) (sources, parser, decoders, renderer, analyzer), [`src/browser`](../src/browser)
 (the `Blob` source), and [`src/server`](../src/server) (the local-file source). Surfaced through the
 `@orkestrel/pdf`, `@orkestrel/pdf/browser`, and `@orkestrel/pdf/server` exports.
 
@@ -32,18 +34,19 @@ for await (const strip of renderer.strips()) {
 
 ### Factories
 
-`createPDFMemorySource`, `createPDFHTTPSource`, `createPDFDocument`, and `createPDFPageRenderer`
-are the `@orkestrel/pdf` exports; `createPDFBlobSource` is the `@orkestrel/pdf/browser` export and
+`createPDFMemorySource`, `createPDFHTTPSource`, `createPDFDocument`, `createPDFPageRenderer`, and
+`createPDFPageAnalyzer` are the `@orkestrel/pdf` exports; `createPDFBlobSource` is the `@orkestrel/pdf/browser` export and
 `createPDFFileSource` is the `@orkestrel/pdf/server` export.
 
-| Name                    | Kind     | Signature                                                                        | Summary                                                                                                |
-| ----------------------- | -------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `createPDFMemorySource` | function | `(bytes: Uint8Array) => PDFMemorySource`                                         | Creates a random-access `PDFMemorySource` over an in-memory PDF byte array.                            |
-| `createPDFHTTPSource`   | function | `(url: string \| URL, options?: PDFHTTPSourceInput) => Promise<PDFHTTPSource>`   | Creates a `PDFHTTPSource` after probing HTTP `206` byte-range support with `Range: bytes=0-0`.         |
-| `createPDFDocument`     | function | `(source: PDFSourceInput, options?: PDFDocumentOptions) => Promise<PDFDocument>` | Creates and opens a random-access PDF document over bytes or a `PDFSourceInterface`.                   |
-| `createPDFPageRenderer` | function | `(page: PDFPageInterface, options?: PDFRenderOptions) => PDFPageRenderer`        | Creates a page renderer sized by the grid, DPI, or explicit pixel options.                             |
-| `createPDFBlobSource`   | function | `(blob: Blob, options?: PDFBlobSourceOptions) => PDFBlobSource`                  | Creates a `PDFBlobSource` over a browser `Blob`, `File`, or OPFS file object.                          |
-| `createPDFFileSource`   | function | `(path: string \| URL, options?: PDFFileSourceInput) => Promise<PDFFileSource>`  | Opens a local PDF file handle for random-access positioned reads without loading the file into memory. |
+| Name                    | Kind     | Signature                                                                                | Summary                                                                                                |
+| ----------------------- | -------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `createPDFMemorySource` | function | `(bytes: Uint8Array) => PDFMemorySource`                                                 | Creates a random-access `PDFMemorySource` over an in-memory PDF byte array.                            |
+| `createPDFHTTPSource`   | function | `(url: string \| URL, options?: PDFHTTPSourceInput) => Promise<PDFHTTPSource>`           | Creates a `PDFHTTPSource` after probing HTTP `206` byte-range support with `Range: bytes=0-0`.         |
+| `createPDFDocument`     | function | `(source: PDFSourceInput, options?: PDFDocumentOptions) => Promise<PDFDocument>`         | Creates and opens a random-access PDF document over bytes or a `PDFSourceInterface`.                   |
+| `createPDFPageRenderer` | function | `(page: PDFPageInterface, options?: PDFRenderOptions) => PDFPageRenderer`                | Creates a page renderer sized by the grid, DPI, or explicit pixel options.                             |
+| `createPDFBlobSource`   | function | `(blob: Blob, options?: PDFBlobSourceOptions) => PDFBlobSource`                          | Creates a `PDFBlobSource` over a browser `Blob`, `File`, or OPFS file object.                          |
+| `createPDFFileSource`   | function | `(path: string \| URL, options?: PDFFileSourceInput) => Promise<PDFFileSource>`          | Opens a local PDF file handle for random-access positioned reads without loading the file into memory. |
+| `createPDFPageAnalyzer` | function | `(page: PDFPageInterface, options?: PDFPageAnalyzerOptions) => PDFPageAnalyzerInterface` | Creates a page analyzer that extracts reading-order text and profiles what the page draws.             |
 
 ### Classes
 
@@ -63,6 +66,7 @@ The classes the core, browser, and server faces export:
 | `PDFPageRenderer`  | class | `new (page: PDFPageInterface, options: PDFPageRendererOptions) => PDFPageRendererInterface`     | Interprets a page's content streams and rasterizes its vector, text, and image commands in strips.                              |
 | `PDFBlobSource`    | class | `new (blob: Blob, options?: PDFBlobSourceOptions) => PDFSourceInterface`                        | Reads a PDF backed by a browser `Blob`, `File`, or OPFS `FileSystemFileHandle.getFile()` result.                                |
 | `PDFFileSource`    | class | `new (handle: PDFFileHandleInterface, options: PDFFileSourceOptions) => PDFFileSourceInterface` | Reads a local PDF file in Node using positioned `FileHandle.read` calls without loading the whole file.                         |
+| `PDFPageAnalyzer`  | class | `new (page: PDFPageInterface, options?: PDFPageAnalyzerOptions) => PDFPageAnalyzerInterface`    | Extracts a page's text in geometric reading order and profiles what the page draws.                                             |
 
 ### Validators
 
@@ -115,6 +119,8 @@ The classes the core, browser, and server faces export:
 | `parsePDFContentTokens`      | function | `(bytes: Uint8Array) => readonly PDFContentToken[]`                                                                                       | Parses a PDF content stream buffer into a sequence of content tokens, inline images included.                   |
 | `parsePDFDecodeParms`        | function | `(value: PDFObject \| undefined) => PDFDecodeParms \| undefined`                                                                          | Parses a stream `/DecodeParms` entry into predictor and LZW parameters.                                         |
 | `parsePDFBox`                | function | `(value: PDFObject) => PDFBox \| undefined`                                                                                               | Parses a four-number PDF rectangle array into a normalized `[x0, y0, x1, y1]` `PDFBox`.                         |
+| `parsePDFGlyphName`          | function | `(name: string) => number \| undefined`                                                                                                   | Parses a glyph name into its Unicode code point through the Adobe Glyph List and its `uni` and `u` forms.       |
+| `parsePDFCIDWidths`          | function | `(value: PDFObject) => ReadonlyMap<number, number>`                                                                                       | Parses a composite font `/W` array into widths keyed by CID.                                                    |
 
 ### Helpers
 
@@ -186,6 +192,28 @@ The classes the core, browser, and server faces export:
 | `computePDFJPEGIDCTBlock`       | function | `(coeffs: Int16Array, quant: Int32Array) => Uint8Array<ArrayBuffer>`                                                                                                                                                                                                     | Runs an 8x8 JPEG inverse discrete cosine transform over quantized DCT coefficients.                               |
 | `computePDFChromaRowPair`       | function | `(y: number, scaleY: number, planeH: number) => readonly [nearRow: number, farRow: number]`                                                                                                                                                                              | Picks the near and far chroma plane rows an output row blends for upsampling.                                     |
 | `readPDFBigEndianUint`          | function | `(bytes: Uint8Array, offset: number, width: number) => number`                                                                                                                                                                                                           | Parses an unsigned big-endian integer of `width` bytes (`0 <= width <= 6`) from `bytes`.                          |
+| `readPDFObject`                 | function | `(document: PDFDocumentInterface, value: PDFObject \| undefined, signal?: AbortSignal) => Promise<PDFObject>`                                                                                                                                                            | Reads an object through a document, resolving an indirect reference.                                              |
+| `resolvePDFFontEncoding`        | function | `(encoding: PDFObject \| undefined, fallback?: ReadonlyMap<number, string>) => PDFFontEncoding`                                                                                                                                                                          | Resolves a simple font's `/Encoding` into code-to-glyph-name and code-to-Unicode tables.                          |
+| `readPDFFontProgram`            | function | `(document: PDFDocumentInterface, descriptor: PDFDict, load: (bytes: Uint8Array<ArrayBuffer>) => PDFFontProgramInterface, signal?: AbortSignal) => Promise<PDFFontProgramInterface \| undefined>`                                                                        | Reads the first embedded `/FontFile2`, `/FontFile3`, or `/FontFile` program a font descriptor names.              |
+| `readPDFFont`                   | function | `(document: PDFDocumentInterface, dictionary: PDFDict, load: (bytes: Uint8Array<ArrayBuffer>) => PDFFontProgramInterface, signal?: AbortSignal) => Promise<PDFResolvedFont>`                                                                                             | Reads a font dictionary into its metrics, encoding, `/ToUnicode` map, and embedded program.                       |
+| `readPDFColorSpace`             | function | `(document: PDFDocumentInterface, value: PDFObject \| undefined, signal?: AbortSignal) => Promise<PDFColorSpace>`                                                                                                                                                        | Reads a color space object, resolving the references an `/Indexed` or `/ICCBased` space holds.                    |
+| `readPDFEntries`                | function | `(document: PDFDocumentInterface, value: PDFObject \| undefined, signal?: AbortSignal) => Promise<ReadonlyArray<readonly [name: string, value: PDFObject]>>`                                                                                                             | Reads a resource sub-dictionary such as `/Font` or `/XObject` into its resolved entries.                          |
+| `readPDFResources`              | function | `(document: PDFDocumentInterface, resources: PDFDict \| undefined, load: (bytes: Uint8Array<ArrayBuffer>) => PDFFontProgramInterface, signal?: AbortSignal) => Promise<PDFResourceBundle>`                                                                               | Reads the fonts, XObjects, graphics-state dictionaries, and color spaces one resource dictionary names.           |
+| `decodePDFGlyph`                | function | `(font: PDFResolvedFont, code: number) => string \| undefined`                                                                                                                                                                                                           | Decodes the Unicode text one character code of a font stands for.                                                 |
+| `showPDFText`                   | function | `(state: PDFTextState, items: readonly PDFContentToken[], fonts: ReadonlyMap<string, PDFResolvedFont>) => PDFTextState`                                                                                                                                                  | Shows the strings and kerning adjustments of one text operator, placing glyphs and advancing the text matrix.     |
+| `advancePDFText`                | function | `(state: PDFTextState, step: PDFContentStep, fonts: ReadonlyMap<string, PDFResolvedFont>) => PDFTextState`                                                                                                                                                               | Advances a content stream's text state by one step without changing the state it receives.                        |
+| `advancePDFAnalysis`            | function | `(state: PDFAnalysisState, step: PDFContentStep, bundle: PDFResourceBundle) => PDFAnalysisState`                                                                                                                                                                         | Advances a page analysis by one content step without changing the state it receives.                              |
+| `measurePDFUnitSquare`          | function | `(matrix: PDFMatrix) => PDFBox`                                                                                                                                                                                                                                          | Measures the bounding box of the unit square a matrix maps, the area an image draws into.                         |
+| `findPDFGaps`                   | function | `(spans: ReadonlyArray<readonly [start: number, end: number]>, minimum: number) => ReadonlyArray<readonly [start: number, end: number]>`                                                                                                                                 | Finds the empty intervals between spans on one axis.                                                              |
+| `resolvePDFTextLayout`          | function | `(options?: PDFTextLayoutOptions) => Required<PDFTextLayoutOptions>`                                                                                                                                                                                                     | Resolves text layout options against `PDF_TEXT_LAYOUT`.                                                           |
+| `cutPDFTextRuns`                | function | `(runs: readonly PDFTextRun[], layout: Required<PDFTextLayoutOptions>) => ReadonlyArray<readonly PDFTextRun[]>`                                                                                                                                                          | Cuts text runs into reading-order regions with a recursive geometric XY cut.                                      |
+| `collectPDFTextLines`           | function | `(runs: readonly PDFTextRun[], layout: Required<PDFTextLayoutOptions>) => readonly string[]`                                                                                                                                                                             | Collects the runs of one region into lines, top to bottom, each joined left to right.                             |
+| `normalizePDFText`              | function | `(text: string) => string`                                                                                                                                                                                                                                               | Normalizes extracted text: NFC composition, whitespace runs collapsed to one space, and the ends trimmed.         |
+| `collectPDFTextBlocks`          | function | `(runs: readonly PDFTextRun[], options?: PDFTextLayoutOptions) => readonly PDFTextBlock[]`                                                                                                                                                                               | Collects text runs into blocks of lines in geometric reading order.                                               |
+| `renderPDFText`                 | function | `(page: PDFTextPage) => string`                                                                                                                                                                                                                                          | Renders a text page as plain text: lines joined by a line feed and blocks by a blank line.                        |
+| `computePDFCoverage`            | function | `(boxes: readonly PDFBox[], width: number, height: number) => number`                                                                                                                                                                                                    | Computes the fraction of a page the union of boxes covers, each box clipped to the page.                          |
+| `computePDFPageAnalysis`        | function | `(marks: readonly PDFPageMark[], width: number, height: number) => PDFPageAnalysis`                                                                                                                                                                                      | Computes a page's text runs and profile from the marks its analysis recorded.                                     |
+| `inferPDFPageCategory`          | function | `(profile: PDFPageProfile, thresholds?: PDFPageThresholds) => PDFPageCategory`                                                                                                                                                                                           | Infers what a page carries from its profile.                                                                      |
 
 ### Constants
 
@@ -225,6 +253,14 @@ The classes the core, browser, and server faces export:
 | `PDF_CFF_STANDARD_STRINGS`      | const | `readonly string[]`                                                                                        | Lists the CFF standard strings indexed by SID `0..390`.                                                  |
 | `PDF_HELVETICA_WIDTHS`          | const | `readonly number[]`                                                                                        | Holds fallback glyph advance widths in 1/1000 em units for PDF Standard-14 Helvetica ASCII range.        |
 | `PDF_STANDARD_GLYPH_STROKES`    | const | `ReadonlyArray<readonly [code: number, strokes: ReadonlyArray<ReadonlyArray<readonly [number, number]>>]>` | Maps printable ASCII code points (`33..126`) to normalized vector stroke polylines in a 1x1 em box.      |
+| `PDF_MAX_FORM_DEPTH`            | const | `8`                                                                                                        | Bounds how deep form XObjects nest inside one page; a deeper form draws nothing.                         |
+| `PDF_PAINT_OPERATORS`           | const | `readonly string[]`                                                                                        | Lists the path-painting operators that fill or stroke the current path.                                  |
+| `PDF_TEXT_DESCENT`              | const | `0.2`                                                                                                      | Holds how far a glyph box reaches below the baseline, in em.                                             |
+| `PDF_TEXT_ASCENT`               | const | `0.8`                                                                                                      | Holds how far a glyph box reaches above the baseline, in em.                                             |
+| `PDF_TEXT_INITIAL`              | const | `PDFTextState`                                                                                             | Holds the text state a content stream starts from: default style, identity matrices, and no glyphs.      |
+| `PDF_TEXT_LAYOUT`               | const | `Required<PDFTextLayoutOptions>`                                                                           | Holds the default line grouping and reading-order thresholds, in em of the text size.                    |
+| `PDF_PAGE_THRESHOLDS`           | const | `PDFPageThresholds`                                                                                        | Holds the default thresholds a page category derives from.                                               |
+| `PDF_GLYPH_UNICODES`            | const | `ReadonlyMap<string, number>`                                                                              | Maps Adobe Glyph List names to Unicode code points for constant-time lookup.                             |
 
 ### Types
 
@@ -294,7 +330,7 @@ Each type and interface the core, browser, and server faces publish:
 | `PDFCFFFontData`           | interface | `{ cff, glyphCount, charStrings, globalSubrs, localSubrs, defaultWidthX, nominalWidthX, fontMatrix, nameToGid, codeToGid, fdPrivates, fdSelect? }`                                                                                                                                                                                                                                                                                                                                                                     | Holds parsed CFF (Compact Font Format) font data for Type 2 charstring outline extraction.                   |
 | `PDFType1FontData`         | interface | `{ lenIV, fontMatrix, subrs, charStrings, encoding }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Holds parsed Type 1 font data for `/FontFile` charstring outline extraction.                                 |
 | `PDFResolvedFont`          | interface | `{ composite, baseFont, defaultWidth, widths, toUnicode?, codeToName, codeToUnicode, cidToGid?, program?, standardWidths? }`                                                                                                                                                                                                                                                                                                                                                                                           | Bundles resolved font metrics, encoding, `/ToUnicode` mapping, and the embedded font program.                |
-| `PDFGraphicsState`         | interface | `{ ctm, clips, fill, stroke, text }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Represents the PDF graphics state snapshot that `q` saves and `Q` restores.                                  |
+| `PDFGraphicsState`         | interface | `{ ctm, clips, fill, stroke }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Represents the PDF graphics state snapshot that `q` saves and `Q` restores.                                  |
 | `PDFJPEGComponent`         | interface | `{ id, hSample, vSample, quantizer, dcTable, acTable }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Describes one component channel inside a parsed JPEG frame header.                                           |
 | `PDFJPEGHuffmanTable`      | interface | `{ fast, codes, values, maxCode, valOffset }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Describes a parsed JPEG Huffman lookup table with fast 8-bit acceleration and full code arrays.              |
 | `PDFBlobSourceOptions`     | interface | `{ piece? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Configures a `PDFBlobSource` over a browser `Blob`, `File`, or OPFS file handle blob.                        |
@@ -302,6 +338,22 @@ Each type and interface the core, browser, and server faces publish:
 | `PDFFileHandleInterface`   | type      | `Pick<FileHandle, 'read' \| 'close'>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Defines the minimal Node `FileHandle` operations required by `PDFFileSource`.                                |
 | `PDFFileSourceOptions`     | interface | `{ size, piece? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Configures a `PDFFileSource` over an already-opened Node `FileHandle`.                                       |
 | `PDFFileSourceInput`       | interface | `{ piece?, open?, signal? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Configures opening a local file through `createPDFFileSource`.                                               |
+| `PDFTextStyle`             | interface | `{ font, size, character, word, scale, leading, mode, rise }`                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Holds the text state parameters that `Tf`, `Tc`, `Tw`, `Tz`, `TL`, `Tr`, and `Ts` set and `q` saves.         |
+| `PDFTextGlyph`             | interface | `{ code, matrix, width }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Holds one glyph a text-showing operator placed: its code, glyph-space matrix, and advance width.             |
+| `PDFTextState`             | interface | `{ style, matrix, line, stack, glyphs }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Holds the immutable text state a walk of one content stream carries from operator to operator.               |
+| `PDFFontEncoding`          | interface | `{ codeToName, codeToUnicode }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Holds a simple font's code-to-glyph-name and code-to-Unicode tables with `/Differences` applied.             |
+| `PDFTextRun`               | interface | `{ box, text, size, hidden }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Holds one positioned piece of page text in upright top-left page points.                                     |
+| `PDFTextBlock`             | interface | `{ box, lines }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Holds one block of text lines that the geometric reading-order cut keeps together.                           |
+| `PDFTextPage`              | interface | `{ index, width, height, blocks, glyphs, unmapped }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Holds the text of one page as blocks in reading order with its glyph counts.                                 |
+| `PDFTextLayoutOptions`     | interface | `{ word?, line?, gutter?, block? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Configures the line grouping and reading-order cut of `collectPDFTextBlocks`, in em of the text size.        |
+| `PDFPageProfile`           | interface | `{ glyphs, unmapped, hidden, images, paths, coverage }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Holds what one page draws: glyph counts, images, painted paths, and the image coverage.                      |
+| `PDFPageThresholds`        | interface | `{ glyphs, coverage, paths }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Holds the policy thresholds `inferPDFPageCategory` derives a page category from.                             |
+| `PDFPageCategory`          | type      | `'blank' \| 'scanned' \| 'digital' \| 'mixed'`                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Names what a page carries: nothing, a scan, digital text, or text beside a scan or a drawing.                |
+| `PDFPageMark`              | type      | `{ readonly category: 'glyph'; readonly run: PDFTextRun; readonly mapped: boolean; } \| { readonly category: 'image'; readonly box: PDFBox; } \| { readonly category: 'path'; } \| { readonly category: 'form'; readonly stream: PDFStream; readonly ctm: PDFMatrix; readonly text: PDFTextState; }`                                                                                                                                                                                                                   | Represents one fact a page analysis step records: a glyph, an image, a painted path, or a form to enter.     |
+| `PDFAnalysisState`         | interface | `{ ctm, stack, text, marks }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Holds the immutable state a page analysis carries from content step to content step.                         |
+| `PDFPageAnalysis`          | interface | `{ runs, profile }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Holds the outcome of one page analysis pass: the text runs and the page profile.                             |
+| `PDFPageAnalyzerOptions`   | interface | `{ layout? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Configures a page analyzer's text layout.                                                                    |
+| `PDFPageAnalyzerInterface` | interface | `{ text(), profile() }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Defines a page analyzer that extracts reading-order text and profiles what a page draws.                     |
 
 ## Methods
 
@@ -382,6 +434,13 @@ name carries its own table.
 | `strips` | `AsyncGenerator<PDFRasterStrip, void, undefined>` | Yields opaque white-composited RGB24 strips of at most `rows` rows, top to bottom.        |
 | `render` | `Promise<PDFRasterResult>`                        | Assembles every strip into one RGB24 raster with a PNG encoder.                           |
 | `scan`   | `Promise<PDFScannedImage \| undefined>`           | Extracts the one dominant image of a scanned page, keeping eligible JPEG bytes unencoded. |
+
+#### `PDFPageAnalyzerInterface`
+
+| Method    | Returns                   | Summary                                                                |
+| --------- | ------------------------- | ---------------------------------------------------------------------- |
+| `text`    | `Promise<PDFTextPage>`    | Extracts the page text as blocks in geometric reading order.           |
+| `profile` | `Promise<PDFPageProfile>` | Profiles the glyphs, images, paths, and image coverage the page draws. |
 
 #### `PDFJPEGDecoder`
 
@@ -525,6 +584,50 @@ const matrix = computePDFPageTransform([0, 0, 100, 200], 0, 50, 100)
 transformPDFPoint(matrix, 0, 200) // [0, 0]
 ```
 
+### Extract text and profile a page
+
+`createPDFPageAnalyzer` reads a page's text and profile in one interpretation pass that `text` and
+`profile` share. `renderPDFText` joins the blocks into plain text, and `inferPDFPageCategory` reads
+the profile against `PDF_PAGE_THRESHOLDS` or the thresholds you pass:
+
+```ts
+import {
+	createPDFDocument,
+	createPDFPageAnalyzer,
+	inferPDFPageCategory,
+	PDF_PAGE_THRESHOLDS,
+	renderPDFText,
+} from '@orkestrel/pdf'
+
+const document = await createPDFDocument(bytes)
+const analyzer = createPDFPageAnalyzer(await document.page(0))
+const text = await analyzer.text()
+renderPDFText(text) // 'HELLO-PDF'
+text.unmapped // 0
+
+const profile = await analyzer.profile()
+profile.glyphs // 9
+inferPDFPageCategory(profile) // 'blank', fewer visible glyphs than the default 16
+inferPDFPageCategory(profile, { ...PDF_PAGE_THRESHOLDS, glyphs: 8 }) // 'digital'
+```
+
+`collectPDFTextBlocks` orders runs with a geometric XY cut: a heading that spans the columns stays
+above them, and each column reads to its end before the next begins. Invisible OCR text (rendering
+mode `3`) counts in `hidden`, so a scan under an OCR layer profiles as `'scanned'`:
+
+```ts
+import { collectPDFTextBlocks, inferPDFPageCategory } from '@orkestrel/pdf'
+
+const blocks = collectPDFTextBlocks([
+	{ box: [300, 40, 340, 50], text: 'Right', size: 10, hidden: false },
+	{ box: [0, 40, 30, 50], text: 'Left', size: 10, hidden: false },
+	{ box: [0, 0, 340, 14], text: 'Heading', size: 14, hidden: false },
+])
+blocks.map((block) => block.lines[0]) // ['Heading', 'Left', 'Right']
+
+inferPDFPageCategory({ glyphs: 120, unmapped: 0, hidden: 120, images: 1, paths: 0, coverage: 1 }) // 'scanned'
+```
+
 ### Read over HTTP, from a Blob, or from a local file
 
 `createPDFHTTPSource` probes the server for `206` byte ranges before it returns. The browser face
@@ -619,10 +722,13 @@ These tests pin the behaviour this guide documents:
 - [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts) — the grid, limit,
   range, and PNG helpers, the matrix and page-transform helpers, the page scan step, and the
   deflate, font, JPEG, and dash leaves, the PNG and TIFF predictors, the page-box and rotation
-  leaves, and the operand, contour, and scanline-coverage leaves the renderer calls.
+  leaves, and the operand, contour, and scanline-coverage leaves the renderer calls; the font,
+  encoding, color-space, and resource readers; the text walk and the page analysis step; and the
+  reading-order cut, line, coverage, and page-category helpers.
 - [`tests/src/core/parsers.test.ts`](../tests/src/core/parsers.test.ts) — the token, string,
   value, box, range-response, header, cross-reference, object-stream, `/ToUnicode`, CFF,
-  `/DecodeParms`, and content-stream parsers, including their long-container cases.
+  `/DecodeParms`, content-stream, glyph-name, and `/W` width parsers, including their
+  long-container cases.
 - [`tests/src/core/validators.test.ts`](../tests/src/core/validators.test.ts) — the PDF value
   guards.
 - [`tests/src/core/errors.test.ts`](../tests/src/core/errors.test.ts) — `PDFError` and the
@@ -643,6 +749,10 @@ These tests pin the behaviour this guide documents:
 - [`tests/src/core/renderers/PDFPageRenderer.test.ts`](../tests/src/core/renderers/PDFPageRenderer.test.ts)
   — the renderer's `strips`, `render`, and `scan`, including the JPEG fast path, the
   non-scanned `undefined` answer, and abort handling.
+- [`tests/src/core/analyzers/PDFPageAnalyzer.test.ts`](../tests/src/core/analyzers/PDFPageAnalyzer.test.ts)
+  — the analyzer's `text` and `profile`, including rotated pages with an offset crop box, a
+  heading above two columns, an invisible OCR layer over a scan, form XObjects, the shared pass,
+  and abort handling.
 - [`tests/src/browser/sources/PDFBlobSource.test.ts`](../tests/src/browser/sources/PDFBlobSource.test.ts)
   — the `Blob` source in a real browser.
 - [`tests/src/server/sources/PDFFileSource.test.ts`](../tests/src/server/sources/PDFFileSource.test.ts)

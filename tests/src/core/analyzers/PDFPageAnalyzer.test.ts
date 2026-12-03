@@ -1,0 +1,238 @@
+import { createRecorder } from '@orkestrel/test'
+import {
+	createPDFDocument,
+	createPDFPageAnalyzer,
+	inferPDFPageCategory,
+	isPDFError,
+	PDF_MAX_FORM_DEPTH,
+	PDFPageAnalyzer,
+	renderPDFText,
+} from '@src/core'
+import { describe, expect, it } from 'vitest'
+import {
+	buildClassicPDF,
+	buildMinimalGrayJPEG,
+	buildPDFStreamObject,
+	buildSimpleBlankPDF,
+	captureThrown,
+	encodeASCIIBytes,
+} from '../../../setup.js'
+
+// One document of pages sharing one resource dictionary: rotated pages, two columns under a
+// heading, a scan with and without an invisible OCR layer, forms, unmapped codes, and an inline image.
+const PAGES = [
+	{
+		entries: '/MediaBox [0 0 300 200] /CropBox [50 20 250 180] /Rotate 90',
+		content: 'q 0 1 -1 0 80 40 cm BT /F1 10 Tf 0 0 Td (Top) Tj 0 -14 Td (Next) Tj ET Q',
+	},
+	{
+		entries: '/MediaBox [0 0 300 200] /CropBox [50 20 250 180] /Rotate 270',
+		content: 'q 0 -1 1 0 220 160 cm BT /F1 10 Tf 0 0 Td (Top) Tj 0 -14 Td (Next) Tj ET Q',
+	},
+	{
+		entries: '/MediaBox [0 0 612 792]',
+		content:
+			'BT /F1 18 Tf 72 720 Td (Quarterly Report Summary For All Regions) Tj ET BT /F1 10 Tf 72 680 Td (Left alpha one) Tj 0 -14 Td (Left alpha two) Tj 0 -66 Td (Left beta one) Tj ET BT /F1 10 Tf 320 680 Td (Right gamma one) Tj 0 -14 Td (Right gamma two) Tj 0 -66 Td (Right delta one) Tj ET',
+	},
+	{
+		entries: '/MediaBox [0 0 200 200]',
+		content:
+			'q 200 0 0 200 0 0 cm /Im1 Do Q BT 3 Tr /F1 12 Tf 10 100 Td (SCANNED TEXT OVERLAY) Tj ET',
+	},
+	{
+		entries: '/MediaBox [0 0 200 200]',
+		content:
+			'q 200 0 0 200 0 0 cm /Im1 Do Q BT 0 Tr /F1 12 Tf 10 100 Td (SCANNED TEXT OVERLAY) Tj ET',
+	},
+	{ entries: '/MediaBox [0 0 200 200]', content: '/Fm1 Do' },
+	{ entries: '/MediaBox [0 0 200 200]', content: '/Loop Do' },
+	{ entries: '/MediaBox [0 0 200 200]', content: 'BT /F2 10 Tf <00010002> Tj ET' },
+	{
+		entries: '/MediaBox [0 0 200 200]',
+		content: 'q 100 0 0 200 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID A\nEI Q',
+	},
+] as const
+const ANALYZER_PDF = buildClassicPDF(
+	[
+		{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+		{
+			id: 2,
+			body: encodeASCIIBytes(
+				`<< /Type /Pages /Kids [${PAGES.map((_, index) => `${20 + index * 2} 0 R`).join(' ')}] /Count ${PAGES.length} >>`,
+			),
+		},
+		{
+			id: 5,
+			body: encodeASCIIBytes(
+				'<< /Font << /F1 6 0 R /F2 7 0 R >> /XObject << /Im1 8 0 R /Fm1 9 0 R /Loop 10 0 R >> >>',
+			),
+		},
+		{ id: 6, body: encodeASCIIBytes('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>') },
+		{
+			id: 7,
+			body: encodeASCIIBytes(
+				'<< /Type /Font /Subtype /Type0 /BaseFont /Wide /DescendantFonts [<< /Subtype /CIDFontType2 /DW 500 >>] >>',
+			),
+		},
+		buildPDFStreamObject(
+			8,
+			'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode',
+			buildMinimalGrayJPEG(),
+		),
+		buildPDFStreamObject(
+			9,
+			'/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [1 0 0 1 10 10]',
+			encodeASCIIBytes('BT /F1 10 Tf 0 0 Td (Inside) Tj ET 0 0 5 5 re f'),
+		),
+		buildPDFStreamObject(
+			10,
+			'/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Loop 10 0 R >> >>',
+			encodeASCIIBytes('/Loop Do 0 0 1 1 re f'),
+		),
+		...PAGES.flatMap((page, index) => [
+			{
+				id: 20 + index * 2,
+				body: encodeASCIIBytes(
+					`<< /Type /Page /Parent 2 0 R ${page.entries} /Resources 5 0 R /Contents ${21 + index * 2} 0 R >>`,
+				),
+			},
+			buildPDFStreamObject(21 + index * 2, '', encodeASCIIBytes(page.content)),
+		]),
+	],
+	1,
+)
+
+describe('PDFPageAnalyzer', () => {
+	it('extracts text with its box in upright top-left page points', async () => {
+		const page = await (await createPDFDocument(buildSimpleBlankPDF())).page(0)
+		const text = await new PDFPageAnalyzer(page).text()
+		expect([text.index, text.width, text.height, text.glyphs, text.unmapped]).toStrictEqual([
+			0, 612, 792, 9, 0,
+		])
+		expect(text.blocks.map((block) => block.lines)).toStrictEqual([['HELLO-PDF']])
+		const [x0, y0, , y1] = text.blocks[0]?.box ?? []
+		expect(x0).toBeCloseTo(72)
+		expect(y0).toBeCloseTo(77.6)
+		expect(y1).toBeCloseTo(95.6)
+		expect(renderPDFText(text)).toBe('HELLO-PDF')
+	})
+
+	it('maps a Rotate 90 and a Rotate 270 page with a non-zero CropBox origin into upright points', async () => {
+		const document = await createPDFDocument(ANALYZER_PDF)
+		for (const index of [0, 1]) {
+			const text = await createPDFPageAnalyzer(await document.page(index)).text()
+			expect([text.width, text.height]).toStrictEqual([160, 200])
+			expect(renderPDFText(text)).toBe('Top\nNext')
+			const [x0, y0, x1, y1] = text.blocks[0]?.box ?? []
+			expect(x0).toBeCloseTo(20)
+			expect(y0).toBeCloseTo(22)
+			expect(x1).toBeCloseTo(40.56)
+			expect(y1).toBeCloseTo(46)
+		}
+	})
+
+	it('reads a full-width heading first and each column to its end, without interleaving', async () => {
+		const document = await createPDFDocument(ANALYZER_PDF)
+		const text = await createPDFPageAnalyzer(await document.page(2)).text()
+		expect(renderPDFText(text)).toBe(
+			'Quarterly Report Summary For All Regions\n\nLeft alpha one\nLeft alpha two\n\nLeft beta one\n\nRight gamma one\nRight gamma two\n\nRight delta one',
+		)
+		const merged = await createPDFPageAnalyzer(await document.page(2), {
+			layout: { gutter: 1000 },
+		}).text()
+		expect(renderPDFText(merged)).toContain('Left alpha one Right gamma one')
+	})
+
+	it('profiles an invisible OCR layer over a scanned image as a scanned page', async () => {
+		const document = await createPDFDocument(ANALYZER_PDF)
+		const analyzer = createPDFPageAnalyzer(await document.page(3))
+		const profile = await analyzer.profile()
+		expect(profile).toStrictEqual({
+			glyphs: 20,
+			unmapped: 0,
+			hidden: 20,
+			images: 1,
+			paths: 0,
+			coverage: 1,
+		})
+		expect(inferPDFPageCategory(profile)).toBe('scanned')
+		expect(renderPDFText(await analyzer.text())).toBe('SCANNED TEXT OVERLAY')
+		const visible = await createPDFPageAnalyzer(await document.page(4)).profile()
+		expect(visible.hidden).toBe(0)
+		expect(inferPDFPageCategory(visible)).toBe('mixed')
+	})
+
+	it('reads text and paths inside a form XObject and stops a self-invoking form at the depth cap', async () => {
+		const document = await createPDFDocument(ANALYZER_PDF)
+		const form = createPDFPageAnalyzer(await document.page(5))
+		expect(renderPDFText(await form.text())).toBe('Inside')
+		const profile = await form.profile()
+		expect([profile.glyphs, profile.paths]).toStrictEqual([6, 1])
+		const box = (await form.text()).blocks[0]?.box
+		expect(box?.[0]).toBeCloseTo(10)
+		const loop = await createPDFPageAnalyzer(await document.page(6)).profile()
+		expect(loop.paths).toBe(PDF_MAX_FORM_DEPTH)
+	})
+
+	it('counts unmapped composite codes and an inline image half covering the page', async () => {
+		const document = await createPDFDocument(ANALYZER_PDF)
+		const wide = await createPDFPageAnalyzer(await document.page(7)).text()
+		expect([wide.glyphs, wide.unmapped, wide.blocks.length]).toStrictEqual([2, 2, 0])
+		const inline = await createPDFPageAnalyzer(await document.page(8)).profile()
+		expect([inline.images, inline.coverage]).toStrictEqual([1, 0.5])
+		expect(inferPDFPageCategory(inline)).toBe('scanned')
+	})
+
+	it('shares one interpretation pass between text and profile and reads nothing at construction', async () => {
+		const page = await (await createPDFDocument(buildSimpleBlankPDF())).page(0)
+		const recorder = createRecorder<[]>()
+		const analyzer = createPDFPageAnalyzer({
+			index: page.index,
+			number: page.number,
+			reference: page.reference,
+			mediaBox: page.mediaBox,
+			cropBox: page.cropBox,
+			width: page.width,
+			height: page.height,
+			rotate: page.rotate,
+			dictionary: page.dictionary,
+			document: page.document,
+			resources: (signal) => page.resources(signal),
+			contents: (signal) => {
+				recorder.handler()
+				return page.contents(signal)
+			},
+		})
+		expect(recorder.count).toBe(0)
+		const [text, profile] = await Promise.all([analyzer.text(), analyzer.profile()])
+		expect(renderPDFText(text)).toBe('HELLO-PDF')
+		expect(profile.glyphs).toBe(9)
+		expect(await analyzer.profile()).toBe(profile)
+		await analyzer.text()
+		expect(recorder.count).toBe(1)
+	})
+
+	it('refuses an aborted signal before the pass starts and keeps an aborted pass settled', async () => {
+		const page = await (await createPDFDocument(buildSimpleBlankPDF())).page(0)
+		const early = new PDFPageAnalyzer(page)
+		const refused = await early.text(AbortSignal.abort()).catch((error: unknown) => error)
+		expect(isPDFError(refused) ? refused.code : undefined).toBe('ABORT')
+		expect((await early.profile()).glyphs).toBe(9)
+
+		const controller = new AbortController()
+		const late = new PDFPageAnalyzer(page)
+		const pending = late.text(controller.signal)
+		controller.abort()
+		const aborted = await pending.catch((error: unknown) => error)
+		expect(isPDFError(aborted) ? aborted.code : undefined).toBe('ABORT')
+		const settled = await late.profile().catch((error: unknown) => error)
+		expect(settled).toBe(aborted)
+		expect((await new PDFPageAnalyzer(page).profile()).glyphs).toBe(9)
+	})
+
+	it('refuses an invalid layout threshold with FORMAT at construction', async () => {
+		const page = await (await createPDFDocument(buildSimpleBlankPDF())).page(0)
+		const thrown = captureThrown(() => createPDFPageAnalyzer(page, { layout: { word: -1 } }))
+		expect(isPDFError(thrown) ? thrown.code : undefined).toBe('FORMAT')
+	})
+})

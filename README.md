@@ -6,7 +6,9 @@ Open a PDF through a random-access byte source with the `createPDFDocument` func
 page with `document.page`, and rasterize it with `createPDFPageRenderer`. The renderer yields
 opaque RGB24 strips of bounded height, so peak raster memory is one strip. Its `render` method
 assembles the strips into one raster with a `png` encoder, and its `scan` method returns the
-dominant image of a scanned page without re-encoding an eligible JPEG. The document reads only the
+dominant image of a scanned page without re-encoding an eligible JPEG. `createPDFPageAnalyzer`
+extracts a page's text in geometric reading order and profiles what the page draws, so
+`inferPDFPageCategory` can tell a blank, scanned, digital, or mixed page apart. The document reads only the
 bytes a request needs, over a byte array, an HTTP server that honours `Range` requests, a browser
 `Blob`, or a local file. Every refusal is a `PDFError` with a machine-readable `code`, and every
 safety cap is a limit the caller can tighten. Source: [`src/core`](src/core). Part of the
@@ -43,6 +45,22 @@ const png = await raster.png() // a complete PNG byte buffer
 The `preset` option sizes the raster on a vision token grid and takes `'sparse'`, `'balanced'`, or
 `'dense'`; `width`, `height`, and `dpi` size it in pixels instead.
 
+Extract a page's text in reading order and classify the page:
+
+```ts
+import {
+	createPDFDocument,
+	createPDFPageAnalyzer,
+	inferPDFPageCategory,
+	renderPDFText,
+} from '@orkestrel/pdf'
+
+const document = await createPDFDocument(bytes)
+const analyzer = createPDFPageAnalyzer(await document.page(0))
+const text = renderPDFText(await analyzer.text()) // blocks joined by blank lines
+const category = inferPDFPageCategory(await analyzer.profile()) // 'blank', 'scanned', 'digital', or 'mixed'
+```
+
 Read a document from a browser `File` without loading it whole:
 
 ```ts
@@ -68,7 +86,8 @@ await source.destroy()
 ## Guide
 
 For the full surface — the byte sources, `createPDFDocument` and the page handle, the strip-streaming
-`PDFPageRenderer` with its `strips`, `render`, and `scan` methods, `computePDFGrid`, `encodePDFPNG`,
+`PDFPageRenderer` with its `strips`, `render`, and `scan` methods, the `PDFPageAnalyzer` with its
+`text` and `profile` methods, `computePDFGrid`, `encodePDFPNG`,
 the `PDFError` refusals, and usage patterns — see [`guides/pdf.md`](guides/pdf.md).
 
 ## Package

@@ -1,10 +1,13 @@
 import type {
 	PDFDocumentOptions,
 	PDFHTTPSourceInput,
+	PDFPageAnalyzerInterface,
+	PDFPageAnalyzerOptions,
 	PDFPageInterface,
 	PDFRenderOptions,
 	PDFSourceInput,
 } from './types.js'
+import { PDFPageAnalyzer } from './analyzers/PDFPageAnalyzer.js'
 import { PDF_DEFAULT_STRIP_ROWS } from './constants.js'
 import { PDFDocument } from './documents/PDFDocument.js'
 import { PDFError } from './errors.js'
@@ -146,4 +149,25 @@ export function createPDFPageRenderer(
 	}
 	const { width, height } = resolvePDFRenderDimensions(page.width, page.height, options)
 	return new PDFPageRenderer(page, { width, height, rows })
+}
+
+/**
+ * Creates a page analyzer that extracts reading-order text and profiles what the page draws.
+ *
+ * @param page - Resolved page to analyze
+ * @param options - Optional text layout thresholds
+ * @returns An analyzer whose `text` and `profile` share one interpretation pass; creating it reads nothing
+ * @throws {@link PDFError} With `FORMAT` when a layout threshold is not a finite number of at least `0`
+ *
+ * @example
+ * ```ts
+ * const analyzer = createPDFPageAnalyzer(page)
+ * inferPDFPageCategory(await analyzer.profile()) // 'digital'
+ * ```
+ */
+export function createPDFPageAnalyzer(
+	page: PDFPageInterface,
+	options?: PDFPageAnalyzerOptions,
+): PDFPageAnalyzerInterface {
+	return new PDFPageAnalyzer(page, options)
 }
