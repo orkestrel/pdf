@@ -17,14 +17,14 @@ describe('isPDFWebJobSource', () => {
 		expect(isPDFWebJobSource(undefined)).toBe(false)
 	})
 
-	it('returns false for a hostile getter and a revoked proxy', () => {
+	it('returns false for a throwing getter and a revoked proxy', () => {
 		const revoked = Proxy.revocable({}, {})
 		revoked.revoke()
 		expect(
 			isPDFWebJobSource({
 				via: 'blob',
 				get blob(): unknown {
-					throw new Error('hostile blob')
+					throw new Error('throwing blob')
 				},
 			}),
 		).toBe(false)

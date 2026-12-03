@@ -1,4 +1,4 @@
-import type { PDFReadMetrics, PDFSourceInterface } from '../types.js'
+import type { PDFMeteredSourceInterface, PDFReadProfile, PDFSourceInterface } from '../types.js'
 
 /**
  * Wraps a {@link PDFSourceInterface} to record cumulative read calls and fetched byte counts.
@@ -7,10 +7,10 @@ import type { PDFReadMetrics, PDFSourceInterface } from '../types.js'
  * ```ts
  * const metered = new PDFMeteredSource(createPDFMemorySource(bytes))
  * await metered.read(0, 8)
- * metered.metrics.calls // 1
+ * metered.profile.calls // 1
  * ```
  */
-export class PDFMeteredSource implements PDFSourceInterface {
+export class PDFMeteredSource implements PDFMeteredSourceInterface {
 	readonly #inner: PDFSourceInterface
 	#calls = 0
 	#bytes = 0
@@ -29,8 +29,8 @@ export class PDFMeteredSource implements PDFSourceInterface {
 		return this.#inner.size
 	}
 
-	/** Computes a snapshot of cumulative read metrics. */
-	get metrics(): PDFReadMetrics {
+	/** Computes a snapshot of the cumulative read profile. */
+	get profile(): PDFReadProfile {
 		const size = this.#inner.size
 		return {
 			calls: this.#calls,
@@ -41,7 +41,7 @@ export class PDFMeteredSource implements PDFSourceInterface {
 	}
 
 	/**
-	 * Reads `length` bytes starting at `offset` and updates cumulative read metrics.
+	 * Reads `length` bytes starting at `offset` and updates the cumulative read profile.
 	 *
 	 * @param offset - Non-negative integer starting byte offset
 	 * @param length - Non-negative integer byte count

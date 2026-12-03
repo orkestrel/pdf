@@ -68,22 +68,22 @@ await new GuideCommand({
 		encodePDFPNG,
 		executePDFJob,
 		inferPDFPageCategory,
-		PDF_PAGE_THRESHOLDS,
+		PDF_DEFAULT_PAGE_THRESHOLD,
 		renderPDFText,
-		isPDFDict,
+		isPDFDictionary,
 		isPDFError,
 		isPDFJobOutcome,
 		isPDFJobRefusal,
 		isPDFName,
 		isPDFStream,
-		parsePDFContentTokens,
-		PDF_DEFAULT_LIMITS,
+		readPDFContentTokens,
+		PDF_DEFAULT_LIMIT_POLICY,
 		PDF_SCAN_INITIAL,
-		PDF_SCAN_SAFE_OPERATORS,
+		PDF_SCAN_BLOCKING_OPERATORS,
 		PDFDocument,
 		PDFError,
 		PDFFontProgram,
-		PDFInflater,
+		PDFStreamDecoder,
 		PDFJPEGDecoder,
 		PDFMemorySource,
 		PDFMeteredSource,
@@ -132,7 +132,7 @@ await new GuideCommand({
 
 	it('describes the package with the guide tagline', () => {
 		expect(manifest.description).toBe(
-			'A bounded-memory PDF reader, rasterizer, and text extractor: random-access byte sources, a streaming parser, strip-by-strip RGB24 rendering with a PNG encoder, reading-order text, and pooled worker jobs, in pure TypeScript for Node and the browser.',
+			'A bounded-memory PDF reader, rasterizer, and text extractor: random-access byte sources, a lazy random-access parser, strip-by-strip RGB24 rendering with a PNG encoder, reading-order text, and pooled worker jobs, in pure TypeScript for Node and the browser.',
 		)
 	})
 
@@ -288,7 +288,7 @@ await new GuideCommand({
 			expect(document.count).toBe(1)
 			expect(page.width).toBe(612)
 			expect(page.height).toBe(792)
-			expect(metered.metrics.calls > 1).toBe(true)
+			expect(metered.profile.calls > 1).toBe(true)
 		})
 
 		it('resolves objects and decodes streams in the resolve fence', async () => {
@@ -297,7 +297,7 @@ await new GuideCommand({
 			const page = await document.page(0)
 
 			const dictionary = await document.resolve(page.reference)
-			expect(isPDFDict(dictionary) && isPDFName(dictionary.get('Type'))).toBe(true)
+			expect(isPDFDictionary(dictionary) && isPDFName(dictionary.get('Type'))).toBe(true)
 
 			const resources = await page.resources()
 			expect(resources?.has('Font')).toBe(true)
@@ -306,7 +306,7 @@ await new GuideCommand({
 				'BT\n/F1 18 Tf\n72 700 Td\n(HELLO-PDF) Tj\nET\n',
 			)
 
-			const stream = await document.resolve({ category: 'ref', id: 5, generation: 0 })
+			const stream = await document.resolve({ category: 'reference', id: 5, generation: 0 })
 			expect(isPDFStream(stream) && document.decode(stream).length === contents.length).toBe(true)
 		})
 
@@ -357,8 +357,8 @@ await new GuideCommand({
 			)
 			const document = await createPDFDocument(scanBytes)
 			const scanned = await createPDFPageRenderer(await document.page(0)).scan()
-			expect(scanned?.encoding).toBe('jpeg')
-			expect(scanned?.encoding === 'jpeg' && scanned.jpeg.length > 0).toBe(true)
+			expect(scanned?.format).toBe('jpeg')
+			expect(scanned?.format === 'jpeg' && scanned.jpeg.length > 0).toBe(true)
 			expect(await createPDFPageRenderer(await document.page(1)).scan()).toBeUndefined()
 		})
 
@@ -375,11 +375,12 @@ await new GuideCommand({
 		})
 
 		it('scans content tokens and maps page space to pixels in the scan fence', () => {
-			const tokens = parsePDFContentTokens(new TextEncoder().encode('q 8 0 0 8 0 0 cm /Im1 Do Q'))
+			const tokens = readPDFContentTokens(new TextEncoder().encode('q 8 0 0 8 0 0 cm /Im1 Do Q'))
 			expect(tokens.length).toBe(11)
 			expect(
 				tokens.some(
-					(token) => token.category === 'operator' && PDF_SCAN_SAFE_OPERATORS.includes(token.value),
+					(token) =>
+						token.category === 'operator' && PDF_SCAN_BLOCKING_OPERATORS.includes(token.value),
 				),
 			).toBe(false)
 
@@ -402,7 +403,9 @@ await new GuideCommand({
 			const profile = await analyzer.profile()
 			expect(profile.glyphs).toBe(9)
 			expect(inferPDFPageCategory(profile)).toBe('blank')
-			expect(inferPDFPageCategory(profile, { ...PDF_PAGE_THRESHOLDS, glyphs: 8 })).toBe('digital')
+			expect(inferPDFPageCategory(profile, { ...PDF_DEFAULT_PAGE_THRESHOLD, glyphs: 8 })).toBe(
+				'digital',
+			)
 		})
 
 		it('orders a heading above two columns and reads an OCR scan in the reading-order fence', () => {
@@ -463,19 +466,19 @@ await new GuideCommand({
 				'FlateDecode',
 				await deflateZlibWeb(encodeASCIIBytes('hello pdf')),
 			)
-			const inflater = new PDFInflater(PDF_DEFAULT_LIMITS.stream)
-			expect(new TextDecoder().decode(inflater.decode(flateStream))).toBe('hello pdf')
+			const decoder = new PDFStreamDecoder({ limits: PDF_DEFAULT_LIMIT_POLICY.stream })
+			expect(new TextDecoder().decode(decoder.decode(flateStream))).toBe('hello pdf')
 
 			const decoded = new PDFJPEGDecoder(buildMinimalGrayJPEG()).decode()
 			expect(decoded.rgb.length === decoded.width * decoded.height * 3).toBe(true)
 
 			const font = {
 				composite: false,
-				baseFont: 'Custom',
-				defaultWidth: 500,
-				widths: new Map<number, number>(),
-				codeToName: new Map([[65, 'A']]),
-				codeToUnicode: new Map([[65, 65]]),
+				widths: { missing: 500, codes: new Map<number, number>() },
+				encoding: {
+					names: new Map([[65, 'A']]),
+					unicodes: new Map([[65, 65]]),
+				},
 			}
 			const program = new PDFFontProgram(buildMinimalTrueTypeSFNT())
 			const outline = program.outline(font, 65)

@@ -1,6 +1,7 @@
 import type { PDFJob, PDFJobOutcome, PDFSourceInput } from './types.js'
 import { createPDFDocument, createPDFPageAnalyzer, createPDFPageRenderer } from './factories.js'
-import { checkPDFSignal, compactPDFBytes, toPDFJobRefusal } from './helpers.js'
+import { checkPDFSignal, compactPDFBytes } from './helpers.js'
+import { parsePDFJobRefusal } from './parsers.js'
 
 /**
  * Executes one {@link PDFJob} against a byte source and answers its result or its refusal.
@@ -29,22 +30,24 @@ export async function executePDFJob(
 	source: PDFSourceInput,
 	signal?: AbortSignal,
 ): Promise<PDFJobOutcome> {
+	const { operation, limits } = job
 	try {
 		checkPDFSignal(signal, 'The PDF job')
 		const document = await createPDFDocument(source, {
-			...(job.limits === undefined ? {} : { limits: job.limits }),
+			...(limits === undefined ? {} : { limits }),
 			...(signal === undefined ? {} : { signal }),
 		})
-		if (job.operation === 'count') {
+		if (operation === 'count') {
 			return { operation: 'count', count: document.count, version: document.version }
 		}
-		const page = await document.page(job.index, signal)
-		switch (job.operation) {
+		const index = job.index
+		const page = await document.page(index, signal)
+		switch (operation) {
 			case 'render': {
 				const raster = await createPDFPageRenderer(page, job.render).render(signal)
 				return {
 					operation: 'render',
-					index: job.index,
+					index,
 					width: raster.width,
 					height: raster.height,
 					channels: raster.channels,
@@ -57,7 +60,7 @@ export async function executePDFJob(
 				const png = await raster.png()
 				return {
 					operation: 'png',
-					index: job.index,
+					index,
 					width: raster.width,
 					height: raster.height,
 					png: compactPDFBytes(png),
@@ -67,11 +70,11 @@ export async function executePDFJob(
 				const image = await createPDFPageRenderer(page).scan(signal)
 				return {
 					operation: 'scan',
-					index: job.index,
+					index,
 					image:
 						image === undefined
 							? undefined
-							: image.encoding === 'jpeg'
+							: image.format === 'jpeg'
 								? {
 										...image,
 										pixels: compactPDFBytes(image.pixels),
@@ -81,19 +84,17 @@ export async function executePDFJob(
 				}
 			}
 			case 'text': {
-				const analyzer = createPDFPageAnalyzer(
-					page,
-					job.layout === undefined ? undefined : { layout: job.layout },
-				)
-				return { operation: 'text', text: await analyzer.text(signal) }
+				const { layout } = job
+				const analyzer = createPDFPageAnalyzer(page, layout === undefined ? undefined : { layout })
+				return { operation: 'text', index, text: await analyzer.text(signal) }
 			}
 			case 'profile': {
 				const profile = await createPDFPageAnalyzer(page).profile(signal)
-				return { operation: 'profile', index: job.index, profile }
+				return { operation: 'profile', index, profile }
 			}
 		}
 	} catch (error) {
-		const refusal = toPDFJobRefusal(job.operation, error)
+		const refusal = parsePDFJobRefusal(operation, error)
 		if (refusal === undefined) throw error
 		return refusal
 	}

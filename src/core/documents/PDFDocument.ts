@@ -1,50 +1,48 @@
 import type {
-	PDFDict,
+	PDFDictionary,
 	PDFDocumentInterface,
 	PDFDocumentOptions,
 	PDFDocumentState,
 	PDFIndirectObjectResult,
-	PDFLimits,
+	PDFLimitPolicy,
 	PDFObject,
 	PDFPageInherited,
 	PDFPageInterface,
-	PDFReadMetrics,
-	PDFRef,
+	PDFReadProfile,
+	PDFReference,
 	PDFSourceInterface,
 	PDFStream,
 	PDFXRefEntry,
 	PDFXRefSection,
 } from '../types.js'
 import { decodeLatin1 } from '@orkestrel/codec'
+import { isNonNegativeInteger, isSafeInteger } from '@orkestrel/contract'
 import {
+	PDF_ENCRYPTED_MESSAGE,
 	PDF_HEADER_SCAN_BYTES,
 	PDF_OBJECT_STREAM_CACHE_LIMIT,
 	PDF_TAIL_INITIAL_BYTES,
 	PDF_TAIL_SCAN_BYTES,
-	PDF_WINDOW_BYTES,
+	PDF_OBJECT_WINDOW_BYTES,
 	PDF_XREF_WINDOW_BYTES,
 } from '../constants.js'
 import { PDFError } from '../errors.js'
-import { PDFInflater } from '../filters/PDFInflater.js'
+import { PDFStreamDecoder } from '../filters/PDFStreamDecoder.js'
 import {
+	checkPDFBox,
 	checkPDFSignal,
 	intersectPDFBox,
 	normalizePDFRotate,
+	readPDFIndirectObject,
+	readPDFObjectStreamSlices,
+	readPDFValue,
+	readPDFXRefStreamEntries,
+	readPDFXRefTable,
 	resolvePDFLimits,
-	validatePDFBox,
 } from '../helpers.js'
-import {
-	parsePDFBox,
-	parsePDFHeader,
-	parsePDFIndirectObject,
-	parsePDFObjectStreamSlices,
-	parsePDFStartXRef,
-	parsePDFValue,
-	parsePDFXRefStreamEntries,
-	parsePDFXRefTable,
-} from '../parsers.js'
+import { parsePDFBox, parsePDFHeader, parsePDFStartXRef } from '../parsers.js'
 import { PDFMeteredSource } from '../sources/PDFMeteredSource.js'
-import { isPDFDict, isPDFName, isPDFNonNegativeInteger, isPDFRef } from '../validators.js'
+import { isPDFDictionary, isPDFName, isPDFReference } from '../validators.js'
 import { PDFPage } from './PDFPage.js'
 
 /**
@@ -67,8 +65,8 @@ import { PDFPage } from './PDFPage.js'
  */
 export class PDFDocument implements PDFDocumentInterface {
 	readonly #source: PDFMeteredSource
-	readonly #limits: PDFLimits
-	readonly #inflater: PDFInflater
+	readonly #limits: PDFLimitPolicy
+	readonly #decoder: PDFStreamDecoder
 	readonly #signal: AbortSignal | undefined
 	readonly #objectCache = new Map<number, PDFObject>()
 	readonly #objectStreamCache = new Map<number, ReadonlyMap<number, Uint8Array<ArrayBuffer>>>()
@@ -87,7 +85,7 @@ export class PDFDocument implements PDFDocumentInterface {
 	constructor(source: PDFSourceInterface, options?: PDFDocumentOptions) {
 		this.#source = new PDFMeteredSource(source)
 		this.#limits = resolvePDFLimits(options?.limits)
-		this.#inflater = new PDFInflater(this.#limits.stream)
+		this.#decoder = new PDFStreamDecoder({ limits: this.#limits.stream })
 		this.#signal = options?.signal
 	}
 
@@ -102,18 +100,18 @@ export class PDFDocument implements PDFDocumentInterface {
 	}
 
 	/** Holds the primary trailer dictionary. */
-	get trailer(): PDFDict {
+	get trailer(): PDFDictionary {
 		return this.#current().trailer
 	}
 
 	/** Holds the resolved `/Root` catalog dictionary. */
-	get catalog(): PDFDict {
+	get catalog(): PDFDictionary {
 		return this.#current().catalog
 	}
 
-	/** Holds cumulative byte-read metrics recorded for this document. */
-	get reads(): PDFReadMetrics {
-		return this.#source.metrics
+	/** Holds the cumulative byte-read profile recorded for this document. */
+	get reads(): PDFReadProfile {
+		return this.#source.profile
 	}
 
 	/**
@@ -137,7 +135,7 @@ export class PDFDocument implements PDFDocumentInterface {
 	async page(index: number, signal?: AbortSignal): Promise<PDFPageInterface> {
 		checkPDFSignal(signal, 'Reading a PDF page')
 		const state = this.#current()
-		if (!isPDFNonNegativeInteger(index) || index >= state.count) {
+		if (!isNonNegativeInteger(index) || !isSafeInteger(index) || index >= state.count) {
 			throw new PDFError(`Page index ${String(index)} is out of bounds for ${state.count} pages.`, {
 				code: 'FORMAT',
 				context: { index, count: state.count },
@@ -161,14 +159,14 @@ export class PDFDocument implements PDFDocumentInterface {
 	/**
 	 * Resolves an indirect reference from the source or an object stream, caching results.
 	 *
-	 * @param ref - Indirect reference to resolve
+	 * @param reference - Indirect reference to resolve
 	 * @param signal - Optional abort signal cancelling reads
 	 * @returns Resolved object value, or `null` when free or absent
 	 */
-	async resolve(ref: PDFRef, signal?: AbortSignal): Promise<PDFObject> {
+	async resolve(reference: PDFReference, signal?: AbortSignal): Promise<PDFObject> {
 		checkPDFSignal(signal, 'Resolving an indirect PDF object')
 		this.#current()
-		return this.#resolveWithPath(ref, new Set<number>(), signal)
+		return this.#resolveWithPath(reference, new Set<number>(), signal)
 	}
 
 	/**
@@ -180,7 +178,7 @@ export class PDFDocument implements PDFDocumentInterface {
 	 */
 	decode(stream: PDFStream): Uint8Array<ArrayBuffer> {
 		this.#current()
-		return this.#inflater.decode(stream)
+		return this.#decoder.decode(stream)
 	}
 
 	// Returns the opened state, refusing with `STATE` before `open` settles.
@@ -202,7 +200,7 @@ export class PDFDocument implements PDFDocumentInterface {
 	}
 
 	async #resolveWithPath(
-		ref: PDFRef,
+		ref: PDFReference,
 		active: ReadonlySet<number>,
 		signal: AbortSignal | undefined,
 	): Promise<PDFObject> {
@@ -227,12 +225,12 @@ export class PDFDocument implements PDFDocumentInterface {
 			this.#limits,
 			signal,
 		)
-		if (isPDFDict(parsed.value) && parsed.stream !== undefined) {
+		if (isPDFDictionary(parsed.value) && parsed.stream !== undefined) {
 			const rawLength = parsed.value.get('Length')
-			const resolvedLength = isPDFRef(rawLength)
+			const resolvedLength = isPDFReference(rawLength)
 				? await this.#resolveWithPath(rawLength, nextActive, signal)
 				: rawLength
-			if (!isPDFNonNegativeInteger(resolvedLength)) {
+			if (!isNonNegativeInteger(resolvedLength) || !isSafeInteger(resolvedLength)) {
 				throw new PDFError(`Stream object ${ref.id} is missing a valid integer /Length.`, {
 					code: 'FORMAT',
 					context: { id: ref.id },
@@ -274,7 +272,7 @@ export class PDFDocument implements PDFDocumentInterface {
 			cachedStm !== undefined ? cachedStm : await this.#loadObjectStream(streamId, active, signal)
 		const slice = slices.get(targetId)
 		if (slice === undefined) return null
-		const parsed = parsePDFValue(slice, 0, this.#limits.depth.objects, 0)
+		const parsed = readPDFValue(slice, 0, this.#limits.depth.objects, 0)
 		if (parsed === undefined) {
 			throw new PDFError(`Compressed object ${targetId} in /ObjStm ${streamId} is truncated.`, {
 				code: 'FORMAT',
@@ -291,7 +289,7 @@ export class PDFDocument implements PDFDocumentInterface {
 		signal: AbortSignal | undefined,
 	): Promise<ReadonlyMap<number, Uint8Array<ArrayBuffer>>> {
 		const stmObj = await this.#resolveWithPath(
-			{ category: 'ref', id: streamId, generation: 0 },
+			{ category: 'reference', id: streamId, generation: 0 },
 			active,
 			signal,
 		)
@@ -316,24 +314,29 @@ export class PDFDocument implements PDFDocumentInterface {
 		}
 		const rawN = stmObj.dictionary.get('N')
 		const rawFirst = stmObj.dictionary.get('First')
-		const nVal = isPDFRef(rawN) ? await this.#resolveWithPath(rawN, active, signal) : rawN
-		const firstVal = isPDFRef(rawFirst)
+		const nVal = isPDFReference(rawN) ? await this.#resolveWithPath(rawN, active, signal) : rawN
+		const firstVal = isPDFReference(rawFirst)
 			? await this.#resolveWithPath(rawFirst, active, signal)
 			: rawFirst
-		if (!isPDFNonNegativeInteger(nVal) || !isPDFNonNegativeInteger(firstVal)) {
+		if (
+			!isNonNegativeInteger(nVal) ||
+			!isSafeInteger(nVal) ||
+			!isNonNegativeInteger(firstVal) ||
+			!isSafeInteger(firstVal)
+		) {
 			throw new PDFError(`/ObjStm ${streamId} missing valid /N or /First.`, {
 				code: 'FORMAT',
 				context: { streamId },
 			})
 		}
-		const decoded = this.#inflater.decode(stmObj)
-		const slices = parsePDFObjectStreamSlices(decoded, nVal, firstVal)
+		const decoded = this.#decoder.decode(stmObj)
+		const slices = readPDFObjectStreamSlices(decoded, nVal, firstVal)
 		this.#writeCachedObjectStream(streamId, slices)
 		return slices
 	}
 
 	async #findPage(
-		nodeRef: PDFRef,
+		nodeRef: PDFReference,
 		pageIndex: number,
 		targetOffset: number,
 		inherited: PDFPageInherited,
@@ -356,7 +359,7 @@ export class PDFDocument implements PDFDocumentInterface {
 		const nextAncestors = new Set(ancestors)
 		nextAncestors.add(nodeRef.id)
 		const node = await this.resolve(nodeRef, signal)
-		if (!isPDFDict(node)) {
+		if (!isPDFDictionary(node)) {
 			throw new PDFError(`PDF /Pages or /Page node ${nodeRef.id} is not a dictionary.`, {
 				code: 'FORMAT',
 				context: { id: nodeRef.id },
@@ -371,7 +374,7 @@ export class PDFDocument implements PDFDocumentInterface {
 		)
 		const nextInherited = await this.#mergeInherited(node, inherited, signal)
 		const rawKids = node.get('Kids')
-		const kids = isPDFRef(rawKids) ? await this.resolve(rawKids, signal) : rawKids
+		const kids = isPDFReference(rawKids) ? await this.resolve(rawKids, signal) : rawKids
 		if (kids === undefined) {
 			if (targetOffset !== 0) {
 				throw new PDFError(`Page index ${pageIndex} could not be located in /Pages tree.`, {
@@ -379,13 +382,10 @@ export class PDFDocument implements PDFDocumentInterface {
 					context: { index: pageIndex },
 				})
 			}
-			const mediaBox = validatePDFBox(
-				nextInherited.mediaBox ?? [0, 0, 612, 792],
-				this.#limits.extent,
-			)
+			const mediaBox = checkPDFBox(nextInherited.mediaBox ?? [0, 0, 612, 792], this.#limits.extent)
 			const cropBox =
 				nextInherited.cropBox !== undefined
-					? intersectPDFBox(mediaBox, validatePDFBox(nextInherited.cropBox, this.#limits.extent))
+					? intersectPDFBox(mediaBox, checkPDFBox(nextInherited.cropBox, this.#limits.extent))
 					: mediaBox
 			const rotate = nextInherited.rotate ?? 0
 			return new PDFPage(this, {
@@ -420,7 +420,7 @@ export class PDFDocument implements PDFDocumentInterface {
 
 	// Walks `/Kids` from `index`, skipping the pages each earlier sibling counts, until `remaining` falls inside one.
 	async #findKid(
-		nodeRef: PDFRef,
+		nodeRef: PDFReference,
 		kids: readonly PDFObject[],
 		index: number,
 		remaining: number,
@@ -437,7 +437,7 @@ export class PDFDocument implements PDFDocumentInterface {
 			})
 		}
 		const kid = kids[index]
-		if (!isPDFRef(kid)) {
+		if (!isPDFReference(kid)) {
 			throw new PDFError(`PDF /Pages node ${nodeRef.id} /Kids entry is not a reference.`, {
 				code: 'FORMAT',
 				context: { id: nodeRef.id },
@@ -450,7 +450,7 @@ export class PDFDocument implements PDFDocumentInterface {
 			})
 		}
 		const kidDict = await this.resolve(kid, signal)
-		if (!isPDFDict(kidDict)) {
+		if (!isPDFDictionary(kidDict)) {
 			throw new PDFError(`PDF /Pages child ${kid.id} is not a dictionary.`, {
 				code: 'FORMAT',
 				context: { id: kid.id },
@@ -475,8 +475,10 @@ export class PDFDocument implements PDFDocumentInterface {
 					)
 		}
 		const rawSubCount = kidDict.get('Count')
-		const subCount = isPDFRef(rawSubCount) ? await this.resolve(rawSubCount, signal) : rawSubCount
-		if (!isPDFNonNegativeInteger(subCount)) {
+		const subCount = isPDFReference(rawSubCount)
+			? await this.resolve(rawSubCount, signal)
+			: rawSubCount
+		if (!isNonNegativeInteger(subCount) || !isSafeInteger(subCount)) {
 			throw new PDFError(`PDF /Pages node ${kid.id} is missing valid integer /Count.`, {
 				code: 'FORMAT',
 				context: { id: kid.id },
@@ -512,7 +514,7 @@ export class PDFDocument implements PDFDocumentInterface {
 				context: { id: nodeId },
 			})
 		}
-		if (!isPDFRef(parent)) {
+		if (!isPDFReference(parent)) {
 			throw new PDFError(`PDF /Pages node ${nodeId} carries non-reference /Parent.`, {
 				code: 'FORMAT',
 				context: { id: nodeId },
@@ -525,7 +527,7 @@ export class PDFDocument implements PDFDocumentInterface {
 			})
 		}
 		const parentDict = await this.resolve(parent, signal)
-		if (!isPDFDict(parentDict)) {
+		if (!isPDFDictionary(parentDict)) {
 			throw new PDFError(`PDF /Parent object ${parent.id} is not a dictionary.`, {
 				code: 'FORMAT',
 				context: { id: parent.id },
@@ -541,24 +543,26 @@ export class PDFDocument implements PDFDocumentInterface {
 	}
 
 	async #mergeInherited(
-		node: PDFDict,
+		node: PDFDictionary,
 		inherited: PDFPageInherited,
 		signal: AbortSignal | undefined,
 	): Promise<PDFPageInherited> {
 		const rawMedia = node.get('MediaBox')
-		const resolvedMedia = isPDFRef(rawMedia) ? await this.resolve(rawMedia, signal) : rawMedia
+		const resolvedMedia = isPDFReference(rawMedia) ? await this.resolve(rawMedia, signal) : rawMedia
 		const mediaBox = resolvedMedia !== undefined ? parsePDFBox(resolvedMedia) : inherited.mediaBox
 		if (resolvedMedia !== undefined && mediaBox === undefined) {
 			throw new PDFError('Invalid PDF /MediaBox array.', { code: 'FORMAT' })
 		}
 		const rawCrop = node.get('CropBox')
-		const resolvedCrop = isPDFRef(rawCrop) ? await this.resolve(rawCrop, signal) : rawCrop
+		const resolvedCrop = isPDFReference(rawCrop) ? await this.resolve(rawCrop, signal) : rawCrop
 		const cropBox = resolvedCrop !== undefined ? parsePDFBox(resolvedCrop) : inherited.cropBox
 		if (resolvedCrop !== undefined && cropBox === undefined) {
 			throw new PDFError('Invalid PDF /CropBox array.', { code: 'FORMAT' })
 		}
 		const rawRotate = node.get('Rotate')
-		const resolvedRotate = isPDFRef(rawRotate) ? await this.resolve(rawRotate, signal) : rawRotate
+		const resolvedRotate = isPDFReference(rawRotate)
+			? await this.resolve(rawRotate, signal)
+			: rawRotate
 		const rotate = normalizePDFRotate(resolvedRotate, inherited.rotate ?? 0)
 		const resources = node.get('Resources') ?? inherited.resources
 		return {
@@ -609,13 +613,13 @@ export class PDFDocument implements PDFDocumentInterface {
 	async #readIndirectAtOffset(
 		source: PDFSourceInterface,
 		offset: number,
-		limits: PDFLimits,
+		limits: PDFLimitPolicy,
 		signal?: AbortSignal,
 	): Promise<{
 		readonly parsed: PDFIndirectObjectResult
 		readonly window: Uint8Array<ArrayBuffer>
 	}> {
-		if (!isPDFNonNegativeInteger(offset) || offset >= source.size) {
+		if (!isNonNegativeInteger(offset) || !isSafeInteger(offset) || offset >= source.size) {
 			throw new PDFError(
 				`Indirect object offset ${offset} is outside ${source.size}-byte source.`,
 				{
@@ -626,12 +630,12 @@ export class PDFDocument implements PDFDocumentInterface {
 		}
 		const maxWindow = Math.min(
 			source.size - offset,
-			Math.max(PDF_WINDOW_BYTES, limits.stream.bytes),
+			Math.max(PDF_OBJECT_WINDOW_BYTES, limits.stream.bytes),
 		)
 		return this.#readIndirectWindow(
 			source,
 			offset,
-			Math.min(PDF_WINDOW_BYTES, maxWindow),
+			Math.min(PDF_OBJECT_WINDOW_BYTES, maxWindow),
 			maxWindow,
 			limits,
 			signal,
@@ -644,14 +648,14 @@ export class PDFDocument implements PDFDocumentInterface {
 		offset: number,
 		length: number,
 		maxWindow: number,
-		limits: PDFLimits,
+		limits: PDFLimitPolicy,
 		signal: AbortSignal | undefined,
 	): Promise<{
 		readonly parsed: PDFIndirectObjectResult
 		readonly window: Uint8Array<ArrayBuffer>
 	}> {
 		const window = await source.read(offset, length, signal)
-		const parsed = parsePDFIndirectObject(window, 0, limits.depth.objects)
+		const parsed = readPDFIndirectObject(window, 0, limits.depth.objects)
 		if (parsed !== undefined) return { parsed, window }
 		if (length >= maxWindow) {
 			throw new PDFError(
@@ -676,7 +680,7 @@ export class PDFDocument implements PDFDocumentInterface {
 	async #readXRefAtOffset(
 		source: PDFSourceInterface,
 		offset: number,
-		limits: PDFLimits,
+		limits: PDFLimitPolicy,
 		signal?: AbortSignal,
 	): Promise<PDFXRefSection> {
 		const firstWindow = await source.read(
@@ -685,7 +689,7 @@ export class PDFDocument implements PDFDocumentInterface {
 			signal,
 		)
 		if (decodeLatin1(firstWindow.subarray(0, 16)).trimStart().startsWith('xref')) {
-			const initialClassic = parsePDFXRefTable(firstWindow, limits.depth.objects)
+			const initialClassic = readPDFXRefTable(firstWindow, limits.depth.objects)
 			if (initialClassic !== undefined) return initialClassic
 			const maxWindow = Math.min(
 				source.size - offset,
@@ -709,11 +713,11 @@ export class PDFDocument implements PDFDocumentInterface {
 		offset: number,
 		length: number,
 		maxWindow: number,
-		limits: PDFLimits,
+		limits: PDFLimitPolicy,
 		signal: AbortSignal | undefined,
 	): Promise<PDFXRefSection> {
 		const window = await source.read(offset, length, signal)
-		const parsed = parsePDFXRefTable(window, limits.depth.objects)
+		const parsed = readPDFXRefTable(window, limits.depth.objects)
 		if (parsed !== undefined) return parsed
 		if (length >= maxWindow) {
 			throw new PDFError(`Classic xref table at offset ${offset} is truncated or malformed.`, {
@@ -735,19 +739,19 @@ export class PDFDocument implements PDFDocumentInterface {
 	async #readXRefStreamAtOffset(
 		source: PDFSourceInterface,
 		offset: number,
-		limits: PDFLimits,
+		limits: PDFLimitPolicy,
 		signal?: AbortSignal,
 		prefetched?: Uint8Array<ArrayBuffer>,
 	): Promise<PDFXRefSection> {
 		const prefetchedParsed =
 			prefetched !== undefined
-				? parsePDFIndirectObject(prefetched, 0, limits.depth.objects)
+				? readPDFIndirectObject(prefetched, 0, limits.depth.objects)
 				: undefined
 		const { parsed, window } =
 			prefetchedParsed !== undefined && prefetched !== undefined
 				? { parsed: prefetchedParsed, window: prefetched }
 				: await this.#readIndirectAtOffset(source, offset, limits, signal)
-		if (!isPDFDict(parsed.value) || parsed.stream === undefined) {
+		if (!isPDFDictionary(parsed.value) || parsed.stream === undefined) {
 			throw new PDFError(`Expected /XRef stream object at offset ${offset}.`, {
 				code: 'FORMAT',
 				context: { offset },
@@ -755,10 +759,10 @@ export class PDFDocument implements PDFDocumentInterface {
 		}
 		const dict = parsed.value
 		if (dict.get('Encrypt') !== undefined) {
-			throw new PDFError('Encrypted PDF documents are not supported.', { code: 'ENCRYPTED' })
+			throw new PDFError(PDF_ENCRYPTED_MESSAGE, { code: 'ENCRYPTED' })
 		}
 		const declaredLength = dict.get('Length')
-		if (!isPDFNonNegativeInteger(declaredLength)) {
+		if (!isNonNegativeInteger(declaredLength) || !isSafeInteger(declaredLength)) {
 			throw new PDFError('/XRef stream missing valid integer /Length.', { code: 'FORMAT' })
 		}
 		if (declaredLength > limits.stream.bytes) {
@@ -776,8 +780,8 @@ export class PDFDocument implements PDFDocumentInterface {
 				? new Uint8Array(window.subarray(parsed.stream, parsed.stream + declaredLength))
 				: await source.read(streamStart, declaredLength, signal)
 		const stream: PDFStream = { category: 'stream', dictionary: dict, raw }
-		const decoded = this.#inflater.decode(stream)
-		return { entries: parsePDFXRefStreamEntries(dict, decoded), trailer: dict }
+		const decoded = this.#decoder.decode(stream)
+		return { entries: readPDFXRefStreamEntries(dict, decoded), trailer: dict }
 	}
 
 	// Reads the `/Prev` chain of cross-reference sections from `offset`, newest first, each hybrid `/XRefStm` after its table.
@@ -786,7 +790,7 @@ export class PDFDocument implements PDFDocumentInterface {
 		offset: number,
 		hop: number,
 		seen: ReadonlySet<number>,
-		limits: PDFLimits,
+		limits: PDFLimitPolicy,
 		signal: AbortSignal | undefined,
 	): Promise<readonly PDFXRefSection[]> {
 		if (hop >= limits.hops) {
@@ -811,20 +815,22 @@ export class PDFDocument implements PDFDocumentInterface {
 		visited.add(offset)
 		const section = await this.#readXRefAtOffset(source, offset, limits, signal)
 		if (section.trailer.get('Encrypt') !== undefined) {
-			throw new PDFError('Encrypted PDF documents are not supported.', { code: 'ENCRYPTED' })
+			throw new PDFError(PDF_ENCRYPTED_MESSAGE, { code: 'ENCRYPTED' })
 		}
 		const hybridStm: PDFObject | undefined = section.trailer.get('XRefStm')
 		const hybridOffset =
-			isPDFNonNegativeInteger(hybridStm) && !visited.has(hybridStm) ? hybridStm : undefined
+			isNonNegativeInteger(hybridStm) && isSafeInteger(hybridStm) && !visited.has(hybridStm)
+				? hybridStm
+				: undefined
 		const hybrid =
 			hybridOffset === undefined
 				? undefined
 				: await this.#readXRefStreamAtOffset(source, hybridOffset, limits, signal)
 		if (hybrid?.trailer.get('Encrypt') !== undefined) {
-			throw new PDFError('Encrypted PDF documents are not supported.', { code: 'ENCRYPTED' })
+			throw new PDFError(PDF_ENCRYPTED_MESSAGE, { code: 'ENCRYPTED' })
 		}
 		const prev: PDFObject | undefined = section.trailer.get('Prev')
-		if (prev !== undefined && !isPDFNonNegativeInteger(prev)) {
+		if (prev !== undefined && (!isNonNegativeInteger(prev) || !isSafeInteger(prev))) {
 			throw new PDFError('XRef trailer /Prev entry is not a valid byte offset.', {
 				code: 'FORMAT',
 			})
@@ -894,29 +900,29 @@ export class PDFDocument implements PDFDocumentInterface {
 			sections.toReversed().flatMap((section) => Array.from(section.entries)),
 		)
 		const rootRef = primaryTrailer.get('Root')
-		if (!isPDFRef(rootRef)) {
+		if (!isPDFReference(rootRef)) {
 			throw new PDFError('PDF trailer is missing a valid /Root catalog reference.', {
 				code: 'FORMAT',
 			})
 		}
 		this.#xref = mergedXRef
 		const catalog = await this.#resolveWithPath(rootRef, new Set<number>(), signal)
-		if (!isPDFDict(catalog)) {
+		if (!isPDFDictionary(catalog)) {
 			throw new PDFError('PDF /Root catalog is not a dictionary.', { code: 'FORMAT' })
 		}
 		const pages = catalog.get('Pages')
-		if (!isPDFRef(pages)) {
+		if (!isPDFReference(pages)) {
 			throw new PDFError('PDF catalog is missing a valid /Pages reference.', { code: 'FORMAT' })
 		}
 		const pagesRoot = await this.#resolveWithPath(pages, new Set<number>(), signal)
-		if (!isPDFDict(pagesRoot)) {
+		if (!isPDFDictionary(pagesRoot)) {
 			throw new PDFError('PDF /Pages root is not a dictionary.', { code: 'FORMAT' })
 		}
 		const rawCount = pagesRoot.get('Count')
-		const count = isPDFRef(rawCount)
+		const count = isPDFReference(rawCount)
 			? await this.#resolveWithPath(rawCount, new Set<number>(), signal)
 			: rawCount
-		if (!isPDFNonNegativeInteger(count)) {
+		if (!isNonNegativeInteger(count) || !isSafeInteger(count)) {
 			throw new PDFError('PDF /Pages root is missing a valid integer /Count.', { code: 'FORMAT' })
 		}
 		this.#state = { version, trailer: primaryTrailer, catalog, pages, count }

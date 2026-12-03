@@ -1,5 +1,6 @@
 import type {
 	PDFBox,
+	PDFCFFFont,
 	PDFClipRegion,
 	PDFCMapToken,
 	PDFColorSpace,
@@ -9,68 +10,98 @@ import type {
 	PDFDashStart,
 	PDFDashedContour,
 	PDFDecodedImage,
-	PDFDecodeParms,
+	PDFDecodePolicy,
+	PDFDictionary,
+	PDFDocumentInterface,
 	PDFFillRule,
+	PDFFontEncoding,
+	PDFFontProgramInterface,
 	PDFGrid,
 	PDFGridOptions,
 	PDFImageMask,
-	PDFJobOperation,
+	PDFIndirectObjectResult,
 	PDFJobOutcome,
-	PDFJobRefusal,
 	PDFJPEGHuffmanTable,
-	PDFLimits,
-	PDFLimitsInput,
+	PDFLimitInput,
+	PDFLimitPolicy,
 	PDFMatrix,
 	PDFObject,
 	PDFOutline,
 	PDFPoint,
 	PDFRasterStrip,
+	PDFReference,
 	PDFResolvedFont,
 	PDFResourceBundle,
 	PDFScanState,
+	PDFStreamDecodeFunction,
 	PDFAnalysisState,
 	PDFPageAnalysis,
 	PDFPageCategory,
 	PDFPageMark,
 	PDFPageProfile,
-	PDFPageThresholds,
+	PDFPageThreshold,
 	PDFTextBlock,
 	PDFTextGlyph,
 	PDFTextLayoutOptions,
 	PDFTextPage,
 	PDFTextRun,
 	PDFTextState,
+	PDFTrueTypeFont,
+	PDFType1Font,
+	PDFXRefEntry,
+	PDFXRefSection,
 } from './types.js'
-import { isFiniteNumber, isRecord, isString } from '@orkestrel/contract'
+import { decodeLatin1, decodeUTF8 } from '@orkestrel/codec'
 import {
+	isArray,
+	isFiniteNumber,
+	isNonNegativeInteger,
+	isRecord,
+	isSafeInteger,
+	isString,
+	truncateFaultText,
+} from '@orkestrel/contract'
+import {
+	PDF_CFF_STANDARD_STRINGS,
+	PDF_CHARACTER_CHUNK,
+	PDF_CMAP_ENTRY_LIMIT,
+	PDF_CMAP_SPAN_LIMIT,
 	PDF_CMAP_TOKEN,
 	PDF_CRC32_TABLE,
 	PDF_DEFAULT_GRID_ALIGN,
-	PDF_DEFAULT_LIMITS,
+	PDF_DEFAULT_LIMIT_POLICY,
+	PDF_DEFAULT_PAGE_THRESHOLD,
 	PDF_DEFAULT_STRIP_ROWS,
+	PDF_DEFAULT_TEXT_LAYOUT,
+	PDF_GRAPHICS_DEPTH_LIMIT,
 	PDF_GRID_PRESET_TOKENS,
-	PDF_JOB_REFUSAL_CODES,
-	PDF_MAX_CMAP_ENTRIES,
-	PDF_MAX_GRAPHICS_DEPTH,
-	PDF_PAGE_THRESHOLDS,
+	PDF_HELVETICA_WIDTHS,
+	PDF_MACROMAN_UNICODE,
 	PDF_PAINT_OPERATORS,
 	PDF_PIECE_LIMIT,
+	PDF_STANDARD_ENCODING_NAMES,
 	PDF_STANDARD_STROKES,
 	PDF_TEXT_ASCENT,
 	PDF_TEXT_DESCENT,
-	PDF_TEXT_LAYOUT,
+	PDF_WINANSI_UNICODE,
 } from './constants.js'
 import { PDFError, isPDFError } from './errors.js'
+import { parsePDFGlyphName, parsePDFHexDigit, parsePDFLiteralString } from './parsers.js'
 import {
 	isPDFByteArray,
+	isPDFDictionary,
 	isPDFName,
-	isPDFNonNegativeInteger,
 	isPDFPositiveInteger,
 	isPDFPositiveNumber,
+	isPDFReference,
+	isPDFStream,
 } from './validators.js'
 
 /**
  * Quotes untrusted text as a JSON string truncated to 160 characters for safe diagnostic messages.
+ *
+ * @remarks
+ * Truncates through {@link truncateFaultText}, which never splits a surrogate pair.
  *
  * @param text - Raw diagnostic text
  * @returns JSON-quoted bounded string
@@ -81,8 +112,7 @@ import {
  * ```
  */
 export function quotePDFFaultText(text: string): string {
-	const clipped = text.length > 160 ? `${text.slice(0, 157)}...` : text
-	return JSON.stringify(clipped)
+	return JSON.stringify(truncateFaultText(text, 160))
 }
 
 /**
@@ -145,7 +175,12 @@ export function checkPDFSignal(signal: AbortSignal | undefined, subject: string)
  * ```
  */
 export function checkPDFRead(offset: number, length: number, size: number): void {
-	if (!isPDFNonNegativeInteger(offset) || !isPDFNonNegativeInteger(length)) {
+	if (
+		!isNonNegativeInteger(offset) ||
+		!isSafeInteger(offset) ||
+		!isNonNegativeInteger(length) ||
+		!isSafeInteger(length)
+	) {
 		throw new PDFError(
 			`A read takes a non-negative integer offset and length; received offset ${String(offset)} and length ${String(length)}.`,
 			{ code: 'SOURCE', context: { offset, length } },
@@ -172,7 +207,7 @@ export function checkPDFRead(offset: number, length: number, size: number): void
  * ```
  */
 export function checkPDFSourceSize(size: number, subject: string): void {
-	if (isPDFNonNegativeInteger(size)) return
+	if (isNonNegativeInteger(size) && isSafeInteger(size)) return
 	throw new PDFError(`${subject} takes a non-negative integer size; received ${String(size)}.`, {
 		code: 'SOURCE',
 		context: { size },
@@ -257,10 +292,10 @@ export function buildPDFRangeHeaders(
  *
  * @example
  * ```ts
- * renderPDFRangeResponse(new Response(null, { status: 200 })) // 'status 200 and Content-Range "null"'
+ * describePDFRangeResponse(new Response(null, { status: 200 })) // 'status 200 and Content-Range "null"'
  * ```
  */
-export function renderPDFRangeResponse(response: Response): string {
+export function describePDFRangeResponse(response: Response): string {
 	return `status ${response.status} and Content-Range ${quotePDFFaultText(String(response.headers.get('content-range')))}`
 }
 
@@ -321,24 +356,24 @@ export async function readPDFResponseBytes(
 }
 
 /**
- * Renders a received option value for a refusal message without serializing nested data.
+ * Describes a received option value for a refusal message without serializing nested data.
  *
  * @param value - Value a caller supplied
  * @returns A quoted string, a primitive's text, or a short description of a composite value
  *
  * @example
  * ```ts
- * renderPDFReceivedValue('64') // '"64"'
- * renderPDFReceivedValue(Number.NaN) // 'NaN'
- * renderPDFReceivedValue([1]) // 'an array'
+ * describePDFReceivedValue('64') // '"64"'
+ * describePDFReceivedValue(Number.NaN) // 'NaN'
+ * describePDFReceivedValue([1]) // 'an array'
  * ```
  */
-export function renderPDFReceivedValue(value: unknown): string {
+export function describePDFReceivedValue(value: unknown): string {
 	if (isString(value)) return quotePDFFaultText(value)
 	if (value === null || typeof value !== 'object') {
 		return typeof value === 'function' ? 'a function' : String(value)
 	}
-	return Array.isArray(value) ? 'an array' : 'an object'
+	return isArray(value) ? 'an array' : 'an object'
 }
 
 /**
@@ -361,7 +396,7 @@ export function checkPDFLimitGroup(
 ): asserts value is Readonly<Record<string, unknown>> {
 	if (!isRecord(value)) {
 		throw new PDFError(
-			`The PDF limit ${path} must be a plain record of ${keys.join(', ')}; it received ${renderPDFReceivedValue(value)}.`,
+			`The PDF limit ${path} must be a plain record of ${keys.join(', ')}; it received ${describePDFReceivedValue(value)}.`,
 			{ code: 'LIMIT', context: { path } },
 		)
 	}
@@ -387,7 +422,7 @@ export function checkPDFLimitGroup(
  *
  * @example
  * ```ts
- * resolvePDFLimit(undefined, 256, 'limits.hops', isPDFNonNegativeInteger, 'a non-negative integer') // 256
+ * resolvePDFLimit(undefined, 256, 'limits.hops', isNonNegativeInteger, 'a non-negative integer') // 256
  * ```
  */
 export function resolvePDFLimit(
@@ -400,7 +435,7 @@ export function resolvePDFLimit(
 	if (value === undefined) return fallback
 	if (!guard(value)) {
 		throw new PDFError(
-			`The PDF limit ${path} must be ${expected}; it received ${renderPDFReceivedValue(value)}.`,
+			`The PDF limit ${path} must be ${expected}; it received ${describePDFReceivedValue(value)}.`,
 			{ code: 'LIMIT', context: { path } },
 		)
 	}
@@ -408,10 +443,10 @@ export function resolvePDFLimit(
 }
 
 /**
- * Merges limit overrides with {@link PDF_DEFAULT_LIMITS} after admitting the override record whole.
+ * Merges limit overrides with {@link PDF_DEFAULT_LIMIT_POLICY} after admitting the override record whole.
  *
  * @remarks
- * Refuses a value that is not a plain record, a key outside {@link PDFLimits}, and a cap of the wrong
+ * Refuses a value that is not a plain record, a key outside {@link PDFLimitPolicy}, and a cap of the wrong
  * shape, naming the key path in each refusal. Caps that count things are positive integers, `hops`
  * and `stream.floor` are non-negative integers, and `stream.ratio` and `extent` are positive numbers.
  *
@@ -425,14 +460,17 @@ export function resolvePDFLimit(
  * resolvePDFLimits({ stream: { bytes: 1024 } }).stream.ratio // 100
  * ```
  */
-export function resolvePDFLimits(limits?: PDFLimitsInput): PDFLimits {
-	if (limits === undefined) return PDF_DEFAULT_LIMITS
-	const defaults = PDF_DEFAULT_LIMITS
+export function resolvePDFLimits(limits?: PDFLimitInput): PDFLimitPolicy {
+	if (limits === undefined) return PDF_DEFAULT_LIMIT_POLICY
+	const defaults = PDF_DEFAULT_LIMIT_POLICY
 	checkPDFLimitGroup(limits, 'limits', Object.keys(defaults))
-	const stream: unknown = limits.stream ?? {}
-	const depth: unknown = limits.depth ?? {}
-	checkPDFLimitGroup(stream, 'limits.stream', Object.keys(defaults.stream))
-	checkPDFLimitGroup(depth, 'limits.depth', Object.keys(defaults.depth))
+	const root = { ...limits }
+	const rawStream = root.stream ?? {}
+	const rawDepth = root.depth ?? {}
+	checkPDFLimitGroup(rawStream, 'limits.stream', Object.keys(defaults.stream))
+	checkPDFLimitGroup(rawDepth, 'limits.depth', Object.keys(defaults.depth))
+	const stream = { ...rawStream }
+	const depth = { ...rawDepth }
 	const integer = 'a positive integer'
 	return Object.freeze({
 		stream: Object.freeze({
@@ -454,15 +492,15 @@ export function resolvePDFLimits(limits?: PDFLimitsInput): PDFLimits {
 				stream.floor,
 				defaults.stream.floor,
 				'limits.stream.floor',
-				isPDFNonNegativeInteger,
+				(value): value is number => isNonNegativeInteger(value) && isSafeInteger(value),
 				'a non-negative integer',
 			),
 		}),
 		hops: resolvePDFLimit(
-			limits.hops,
+			root.hops,
 			defaults.hops,
 			'limits.hops',
-			isPDFNonNegativeInteger,
+			(value): value is number => isNonNegativeInteger(value) && isSafeInteger(value),
 			'a non-negative integer',
 		),
 		depth: Object.freeze({
@@ -482,21 +520,21 @@ export function resolvePDFLimits(limits?: PDFLimitsInput): PDFLimits {
 			),
 		}),
 		extent: resolvePDFLimit(
-			limits.extent,
+			root.extent,
 			defaults.extent,
 			'limits.extent',
 			isPDFPositiveNumber,
 			'a positive finite number',
 		),
-		objects: resolvePDFLimit(
-			limits.objects,
-			defaults.objects,
-			'limits.objects',
+		contents: resolvePDFLimit(
+			root.contents,
+			defaults.contents,
+			'limits.contents',
 			isPDFPositiveInteger,
 			integer,
 		),
 		cache: resolvePDFLimit(
-			limits.cache,
+			root.cache,
 			defaults.cache,
 			'limits.cache',
 			isPDFPositiveInteger,
@@ -533,10 +571,10 @@ export function snapPDFGridSide(value: number, align: number): number {
  *
  * @example
  * ```ts
- * fitPDFGridSides(20, 25, 400, 0.8) // [18, 22]
+ * computePDFGridSides(20, 25, 400, 0.8) // [18, 22]
  * ```
  */
-export function fitPDFGridSides(
+export function computePDFGridSides(
 	columns: number,
 	rows: number,
 	budget: number,
@@ -550,8 +588,8 @@ export function fitPDFGridSides(
 		columns > 1 ? Math.abs((columns - 1) / rows - aspect) : Number.POSITIVE_INFINITY
 	const dropRow = rows > 1 ? Math.abs(columns / (rows - 1) - aspect) : Number.POSITIVE_INFINITY
 	return dropColumn < dropRow
-		? fitPDFGridSides(columns - 1, rows, budget, aspect, depth + 1)
-		: fitPDFGridSides(columns, rows - 1, budget, aspect, depth + 1)
+		? computePDFGridSides(columns - 1, rows, budget, aspect, depth + 1)
+		: computePDFGridSides(columns, rows - 1, budget, aspect, depth + 1)
 }
 
 /**
@@ -595,16 +633,21 @@ export function computePDFGrid(
 	options?: PDFGridOptions,
 ): PDFGrid {
 	checkPDFPageExtent(widthPt, heightPt)
-	const align = options?.align ?? PDF_DEFAULT_GRID_ALIGN
+	const {
+		align = PDF_DEFAULT_GRID_ALIGN,
+		width: rawW,
+		height: rawH,
+		dpi,
+		tokens: rawTokens,
+		preset = 'balanced',
+	} = options ?? {}
 	if (!isPDFPositiveInteger(align)) {
 		throw new PDFError(`Invalid grid align multiple ${String(align)}.`, {
 			code: 'FORMAT',
 			context: { align },
 		})
 	}
-	if (options?.width !== undefined || options?.height !== undefined) {
-		const rawW = options.width
-		const rawH = options.height
+	if (rawW !== undefined || rawH !== undefined) {
 		if (
 			(rawW !== undefined && (!isFiniteNumber(rawW) || rawW <= 0)) ||
 			(rawH !== undefined && (!isFiniteNumber(rawH) || rawH <= 0))
@@ -632,12 +675,12 @@ export function computePDFGrid(
 			scale: [width / widthPt, height / heightPt],
 		}
 	}
-	if (options?.dpi !== undefined) {
-		if (!isFiniteNumber(options.dpi) || options.dpi <= 0) {
-			throw new PDFError(`Invalid grid DPI ${String(options.dpi)}.`, { code: 'FORMAT' })
+	if (dpi !== undefined) {
+		if (!isFiniteNumber(dpi) || dpi <= 0) {
+			throw new PDFError(`Invalid grid DPI ${String(dpi)}.`, { code: 'FORMAT' })
 		}
-		const width = snapPDFGridSide((widthPt * options.dpi) / 72, align)
-		const height = snapPDFGridSide((heightPt * options.dpi) / 72, align)
+		const width = snapPDFGridSide((widthPt * dpi) / 72, align)
+		const height = snapPDFGridSide((heightPt * dpi) / 72, align)
 		const columns = width / align
 		const rows = height / align
 		return {
@@ -649,10 +692,10 @@ export function computePDFGrid(
 			scale: [width / widthPt, height / heightPt],
 		}
 	}
-	const budget = options?.tokens ?? PDF_GRID_PRESET_TOKENS[options?.preset ?? 'balanced']
+	const budget = rawTokens ?? PDF_GRID_PRESET_TOKENS[preset]
 	if (!isPDFPositiveInteger(budget)) {
 		throw new PDFError(
-			`Invalid grid tokens ${renderPDFReceivedValue(budget)}; expected a positive integer.`,
+			`Invalid grid tokens ${describePDFReceivedValue(budget)}; expected a positive integer.`,
 			{
 				code: 'FORMAT',
 				context: { tokens: budget },
@@ -664,7 +707,7 @@ export function computePDFGrid(
 	const idealCols = (widthPt * scale) / align
 	const idealRows = (heightPt * scale) / align
 	const aspect = widthPt / heightPt
-	const [cols, rows] = fitPDFGridSides(
+	const [cols, rows] = computePDFGridSides(
 		Math.max(1, Math.round(idealCols)),
 		Math.max(1, Math.round(idealRows)),
 		budget,
@@ -702,34 +745,40 @@ export function resolvePDFRenderDimensions(
 	options?: PDFGridOptions,
 ): { readonly width: number; readonly height: number } {
 	checkPDFPageExtent(widthPt, heightPt)
-	if (options?.align === undefined) {
-		if (options?.width !== undefined && options?.height !== undefined) {
+	if (options === undefined) {
+		const grid = computePDFGrid(widthPt, heightPt)
+		return { width: grid.width, height: grid.height }
+	}
+	const snapshot: PDFGridOptions = { ...options }
+	const { align, width: rawWidth, height: rawHeight, dpi } = snapshot
+	if (align === undefined) {
+		if (rawWidth !== undefined && rawHeight !== undefined) {
 			if (
-				!isFiniteNumber(options.width) ||
-				options.width <= 0 ||
-				!isFiniteNumber(options.height) ||
-				options.height <= 0
+				!isFiniteNumber(rawWidth) ||
+				rawWidth <= 0 ||
+				!isFiniteNumber(rawHeight) ||
+				rawHeight <= 0
 			) {
 				throw new PDFError('Render width and height must be positive finite numbers.', {
 					code: 'FORMAT',
 				})
 			}
 			return {
-				width: Math.max(1, Math.round(options.width)),
-				height: Math.max(1, Math.round(options.height)),
+				width: Math.max(1, Math.round(rawWidth)),
+				height: Math.max(1, Math.round(rawHeight)),
 			}
 		}
-		if (options?.dpi !== undefined) {
-			if (!isFiniteNumber(options.dpi) || options.dpi <= 0) {
-				throw new PDFError(`Invalid render DPI ${String(options.dpi)}.`, { code: 'FORMAT' })
+		if (dpi !== undefined) {
+			if (!isFiniteNumber(dpi) || dpi <= 0) {
+				throw new PDFError(`Invalid render DPI ${String(dpi)}.`, { code: 'FORMAT' })
 			}
 			return {
-				width: Math.max(1, Math.round((widthPt * options.dpi) / 72)),
-				height: Math.max(1, Math.round((heightPt * options.dpi) / 72)),
+				width: Math.max(1, Math.round((widthPt * dpi) / 72)),
+				height: Math.max(1, Math.round((heightPt * dpi) / 72)),
 			}
 		}
 	}
-	const grid = computePDFGrid(widthPt, heightPt, options)
+	const grid = computePDFGrid(widthPt, heightPt, snapshot)
 	return { width: grid.width, height: grid.height }
 }
 
@@ -756,7 +805,7 @@ export function computePDFCRC32(bytes: Uint8Array, seed = 0): number {
 /**
  * Builds one length-prefixed, CRC-32-authenticated PNG chunk.
  *
- * @param chunkType - Four-character ASCII chunk tag such as `'IHDR'` or `'IDAT'`
+ * @param tag - Four-character ASCII chunk tag such as `'IHDR'` or `'IDAT'`
  * @param payload - Chunk data bytes
  * @returns Complete PNG chunk byte array
  *
@@ -765,12 +814,12 @@ export function computePDFCRC32(bytes: Uint8Array, seed = 0): number {
  * buildPDFPNGChunk('IEND', new Uint8Array(0)).length // 12
  * ```
  */
-export function buildPDFPNGChunk(chunkType: string, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+export function buildPDFPNGChunk(tag: string, payload: Uint8Array): Uint8Array<ArrayBuffer> {
 	const out = new Uint8Array(12 + payload.length)
 	const view = new DataView(out.buffer)
 	view.setUint32(0, payload.length, false)
 	for (let index = 0; index < 4; index += 1) {
-		out[4 + index] = chunkType.charCodeAt(index)
+		out[4 + index] = tag.charCodeAt(index)
 	}
 	out.set(payload, 8)
 	view.setUint32(8 + payload.length, computePDFCRC32(out.subarray(4, 8 + payload.length)), false)
@@ -875,7 +924,7 @@ export async function encodePDFPNG(
 }
 
 /**
- * Parses PDF whitespace and `%` comment runs starting at `offset`.
+ * Advances past the PDF whitespace and `%` comment runs that start at `offset`.
  *
  * @param bytes - Source byte buffer
  * @param offset - Starting byte offset
@@ -883,10 +932,10 @@ export async function encodePDFPNG(
  *
  * @example
  * ```ts
- * skipPDFTrivia(new TextEncoder().encode('  % c\n42'), 0) // 6
+ * advancePDFTrivia(new TextEncoder().encode('  % c\n42'), 0) // 6
  * ```
  */
-export function skipPDFTrivia(bytes: Uint8Array, offset: number): number {
+export function advancePDFTrivia(bytes: Uint8Array, offset: number): number {
 	let pos = offset
 	let inComment = false
 	for (let step = offset; step < bytes.length; step += 1) {
@@ -914,7 +963,7 @@ export function skipPDFTrivia(bytes: Uint8Array, offset: number): number {
 }
 
 /**
- * Parses an unsigned big-endian integer of `width` bytes (`0 <= width <= 6`) from `bytes`.
+ * Reads an unsigned big-endian integer of `width` bytes (`0 <= width <= 6`) from `bytes`.
  *
  * @param bytes - Source byte buffer
  * @param offset - Starting byte offset
@@ -1175,11 +1224,11 @@ export function readPDFBigEndianBits(
  *
  * @example
  * ```ts
- * computePDFCFFSubrBias(1239) // 107
- * computePDFCFFSubrBias(1240) // 1131
+ * computePDFCFFSubroutineBias(1239) // 107
+ * computePDFCFFSubroutineBias(1240) // 1131
  * ```
  */
-export function computePDFCFFSubrBias(count: number): number {
+export function computePDFCFFSubroutineBias(count: number): number {
 	return count < 1240 ? 107 : count < 33_900 ? 1131 : 32_768
 }
 
@@ -1202,17 +1251,17 @@ export function buildPDFJPEGHuffmanTable(
 ): PDFJPEGHuffmanTable {
 	const fast = new Int32Array(256)
 	fast.fill(-1)
-	const maxCode = new Int32Array(17)
-	maxCode.fill(-1)
-	const valOffset = new Int32Array(17)
+	const limits = new Int32Array(17)
+	limits.fill(-1)
+	const offsets = new Int32Array(17)
 	const codes: number[] = []
 	let code = 0
 	let valIdx = 0
 	for (let bits = 1; bits <= 16; bits += 1) {
 		const cnt = counts[bits - 1] ?? 0
-		valOffset[bits] = valIdx - code
+		offsets[bits] = valIdx - code
 		if (cnt > 0) {
-			maxCode[bits] = code + cnt - 1
+			limits[bits] = code + cnt - 1
 			for (let k = 0; k < cnt; k += 1) {
 				const sym = values[valIdx + k] ?? 0
 				codes.push(code + k)
@@ -1234,8 +1283,8 @@ export function buildPDFJPEGHuffmanTable(
 		fast,
 		codes,
 		values: new Uint8Array(values),
-		maxCode,
-		valOffset,
+		limits,
+		offsets,
 	}
 }
 
@@ -1248,19 +1297,19 @@ export function buildPDFJPEGHuffmanTable(
  *
  * @example
  * ```ts
- * resolvePDFDashStart([3, 2], 4) // { index: 1, remaining: 1 }
+ * resolvePDFDashStart([3, 2], 4) // { index: 1, left: 1 }
  * ```
  */
 export function resolvePDFDashStart(pattern: readonly number[], dashPhase: number): PDFDashStart {
 	const total = pattern.reduce((sum, value) => sum + Math.max(0, value), 0)
-	const fallback: PDFDashStart = { index: 0, remaining: Math.max(1e-4, pattern[0] ?? 1) }
+	const fallback: PDFDashStart = { index: 0, left: Math.max(1e-4, pattern[0] ?? 1) }
 	if (!(total > 0)) return fallback
 	const phase = ((dashPhase % total) + total) % total
 	let consumed = 0
 	for (let index = 0; index < pattern.length; index += 1) {
 		const length = Math.max(0, pattern[index] ?? 0)
-		const left = phase - consumed
-		if (left < length) return { index, remaining: length - left }
+		const into = phase - consumed
+		if (into < length) return { index, left: length - into }
 		consumed += length
 	}
 	return fallback
@@ -1371,12 +1420,12 @@ export function growPDFInflateOutput(
  *
  * @example
  * ```ts
- * resolvePDFCIDGlyphId({ ...font, cidToGid: Uint8Array.of(0, 0, 0, 7) }, 1) // 7
+ * resolvePDFCIDGlyphId({ ...font, cidToGID: Uint8Array.of(0, 0, 0, 7) }, 1) // 7
  * ```
  */
 export function resolvePDFCIDGlyphId(font: PDFResolvedFont, code: number): number {
-	return font.cidToGid !== undefined
-		? ((font.cidToGid[code * 2] ?? 0) << 8) | (font.cidToGid[code * 2 + 1] ?? 0)
+	return font.cidToGID !== undefined
+		? ((font.cidToGID[code * 2] ?? 0) << 8) | (font.cidToGID[code * 2 + 1] ?? 0)
 		: code
 }
 
@@ -1414,7 +1463,7 @@ export function decryptPDFType1Cipher(
  * Reverses PNG scanline filtering (`Predictor` `10` through `15`) on decoded stream bytes.
  *
  * @param bytes - Filtered bytes: one filter-type byte then one row of samples, repeated per row
- * @param parms - Predictor geometry from `/DecodeParms`; each of `colors`, `bitsPerComponent`, and `columns` defaults to the PDF default
+ * @param parameters - Predictor geometry from `/DecodeParms`; each of `colors`, `bitsPerComponent`, and `columns` defaults to the PDF default
  * @returns The unfiltered rows without their filter-type bytes
  * @throws {@link PDFError} With `FORMAT` on invalid geometry or an unknown row filter type
  *
@@ -1425,11 +1474,11 @@ export function decryptPDFType1Cipher(
  */
 export function applyPDFPNGPredictor(
 	bytes: Uint8Array,
-	parms?: PDFDecodeParms,
+	parameters?: PDFDecodePolicy,
 ): Uint8Array<ArrayBuffer> {
-	const colors = parms?.colors ?? 1
-	const bpc = parms?.bitsPerComponent ?? 8
-	const columns = parms?.columns ?? 1
+	const colors = parameters?.colors ?? 1
+	const bpc = parameters?.bitsPerComponent ?? 8
+	const columns = parameters?.columns ?? 1
 	if (
 		!isPDFPositiveInteger(colors) ||
 		!isPDFPositiveInteger(bpc) ||
@@ -1482,7 +1531,7 @@ export function applyPDFPNGPredictor(
  * Reverses TIFF Predictor 2 horizontal differencing on decoded stream bytes.
  *
  * @param bytes - Differenced rows
- * @param parms - Predictor geometry from `/DecodeParms`; each of `colors`, `bitsPerComponent`, and `columns` defaults to the PDF default
+ * @param parameters - Predictor geometry from `/DecodeParms`; each of `colors`, `bitsPerComponent`, and `columns` defaults to the PDF default
  * @returns A copy of `bytes` with every sample summed with the sample one pixel to its left
  * @throws {@link PDFError} With `FORMAT` on invalid geometry or `UNSUPPORTED` on a `bitsPerComponent` other than `1`, `2`, `4`, `8`, or `16`
  *
@@ -1493,11 +1542,11 @@ export function applyPDFPNGPredictor(
  */
 export function applyPDFTIFFPredictor(
 	bytes: Uint8Array,
-	parms?: PDFDecodeParms,
+	parameters?: PDFDecodePolicy,
 ): Uint8Array<ArrayBuffer> {
-	const colors = parms?.colors ?? 1
-	const bpc = parms?.bitsPerComponent ?? 8
-	const columns = parms?.columns ?? 1
+	const colors = parameters?.colors ?? 1
+	const bpc = parameters?.bitsPerComponent ?? 8
+	const columns = parameters?.columns ?? 1
 	if (!isPDFPositiveInteger(colors) || !isPDFPositiveInteger(columns)) {
 		throw new PDFError('Invalid TIFF predictor /DecodeParms geometry.', { code: 'FORMAT' })
 	}
@@ -1568,10 +1617,10 @@ export function applyPDFTIFFPredictor(
  *
  * @example
  * ```ts
- * validatePDFBox([0, 0, 612, 792], 14_400) // [0, 0, 612, 792]
+ * checkPDFBox([0, 0, 612, 792], 14_400) // [0, 0, 612, 792]
  * ```
  */
-export function validatePDFBox(box: PDFBox, maxExtent: number): PDFBox {
+export function checkPDFBox(box: PDFBox, maxExtent: number): PDFBox {
 	const width = box[2] - box[0]
 	const height = box[3] - box[1]
 	if (!(width > 0 && height > 0)) {
@@ -1651,10 +1700,10 @@ export function normalizePDFRotate(value: PDFObject | undefined, fallback: numbe
  *
  * @example
  * ```ts
- * popPDFNumbers([{ category: 'number', value: 1 }, { category: 'number', value: 2 }], 2) // [1, 2]
+ * readPDFNumberSlice([{ category: 'number', value: 1 }, { category: 'number', value: 2 }], 2) // [1, 2]
  * ```
  */
-export function popPDFNumbers(
+export function readPDFNumberSlice(
 	operands: readonly PDFContentToken[],
 	count: number,
 ): readonly number[] | undefined {
@@ -1666,17 +1715,17 @@ export function popPDFNumbers(
 }
 
 /**
- * Reads the final content stream operand as a number.
+ * Finds the final content stream operand's number.
  *
  * @param operands - Operand tokens collected before an operator
  * @returns The last operand's value, or `undefined` when there is none or it is not a number
  *
  * @example
  * ```ts
- * readPDFLastNumber([{ category: 'number', value: 4 }]) // 4
+ * findPDFLastNumber([{ category: 'number', value: 4 }]) // 4
  * ```
  */
-export function readPDFLastNumber(operands: readonly PDFContentToken[]): number | undefined {
+export function findPDFLastNumber(operands: readonly PDFContentToken[]): number | undefined {
 	const last = operands[operands.length - 1]
 	return last?.category === 'number' ? last.value : undefined
 }
@@ -1790,19 +1839,19 @@ export function dashPDFContours(
 ): readonly PDFDashedContour[] {
 	const pattern = dashArray.length % 2 === 1 ? [...dashArray, ...dashArray] : dashArray
 	const cycle = pattern.reduce((sum, v) => sum + Math.max(0, v), 0)
-	if (cycle <= 1e-4) return contours.map((poly) => ({ poly, closed }))
+	if (cycle <= 1e-4) return contours.map((points) => ({ points, closed }))
 	const startDash = resolvePDFDashStart(pattern, dashPhase)
 	const result: PDFDashedContour[] = []
-	for (const poly of contours) {
-		if (poly.length < 2) continue
-		const first = poly[0]
+	for (const points of contours) {
+		if (points.length < 2) continue
+		const first = points[0]
 		// Appends only drawn points; `from` marks where the dash in progress begins.
 		const trail: PDFPoint[] = first !== undefined && startDash.index % 2 === 0 ? [first] : []
-		let state = { index: startDash.index, remaining: startDash.remaining, from: 0 }
-		const segCount = closed ? poly.length : poly.length - 1
+		let state = { index: startDash.index, left: startDash.left, from: 0 }
+		const segCount = closed ? points.length : points.length - 1
 		for (let i = 0; i < segCount; i += 1) {
-			const a = poly[i]
-			const b = poly[(i + 1) % poly.length]
+			const a = points[i]
+			const b = points[(i + 1) % points.length]
 			if (a === undefined || b === undefined) continue
 			const segLen = Math.hypot(b[0] - a[0], b[1] - a[1])
 			if (segLen < 1e-5) continue
@@ -1810,7 +1859,7 @@ export function dashPDFContours(
 			let steps = 0
 			for (let at = pos; at < segLen - 1e-5 && steps < 10_000; at = pos) {
 				const drawing = state.index % 2 === 0
-				const stepLen = Math.min(state.remaining, segLen - at)
+				const stepLen = Math.min(state.left, segLen - at)
 				const nextPos = at + stepLen
 				const t = nextPos / segLen
 				steps += 1
@@ -1822,20 +1871,20 @@ export function dashPDFContours(
 					trail.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
 				}
 				pos = nextPos
-				const remaining = state.remaining - stepLen
-				if (remaining > 1e-5) {
-					state = { ...state, remaining }
+				const left = state.left - stepLen
+				if (left > 1e-5) {
+					state = { ...state, left }
 					continue
 				}
 				if (drawing && trail.length - state.from >= 2) {
-					result.push({ poly: trail.slice(state.from), closed: false })
+					result.push({ points: trail.slice(state.from), closed: false })
 				}
 				const index = (state.index + 1) % pattern.length
-				state = { index, remaining: Math.max(1e-4, pattern[index] ?? 1), from: trail.length }
+				state = { index, left: Math.max(1e-4, pattern[index] ?? 1), from: trail.length }
 			}
 		}
 		if (state.index % 2 === 0 && trail.length - state.from >= 2) {
-			result.push({ poly: trail.slice(state.from), closed: false })
+			result.push({ points: trail.slice(state.from), closed: false })
 		}
 	}
 	return result
@@ -1922,10 +1971,10 @@ export function accumulatePDFScanlineCoverage(
  * @example
  * ```ts
  * const sfnt = Uint8Array.of(5)
- * readPDFTrueTypeCoords(sfnt, new DataView(sfnt.buffer), [2 | 16], 0, 2, 16, 0.5)[0][0] // 2.5
+ * readPDFTrueTypeCoordinates(sfnt, new DataView(sfnt.buffer), [2 | 16], 0, 2, 16, 0.5)[0][0] // 2.5
  * ```
  */
-export function readPDFTrueTypeCoords(
+export function readPDFTrueTypeCoordinates(
 	sfnt: Uint8Array,
 	dv: DataView,
 	flags: readonly number[],
@@ -2067,10 +2116,10 @@ export function computePDFChromaRowPair(
  *
  * @example
  * ```ts
- * convertPDFColorToRGB({ category: 'gray' }, [0.5]) // [128, 128, 128]
+ * colorToPDFRGB({ category: 'gray' }, [0.5]) // [128, 128, 128]
  * ```
  */
-export function convertPDFColorToRGB(
+export function colorToPDFRGB(
 	space: PDFColorSpace,
 	values: readonly number[],
 ): readonly [number, number, number] {
@@ -2097,7 +2146,7 @@ export function convertPDFColorToRGB(
 		for (let c = 0; c < compCount; c += 1) {
 			baseValues.push((space.lookup[baseOffset + c] ?? 0) / 255)
 		}
-		return convertPDFColorToRGB(space.base, baseValues)
+		return colorToPDFRGB(space.base, baseValues)
 	}
 	return [
 		Math.max(0, Math.min(255, Math.round((values[0] ?? 0) * 255))),
@@ -2115,7 +2164,7 @@ export function convertPDFColorToRGB(
  *
  * @example
  * ```ts
- * buildPDFClipRegion([[[0, 0], [10, 0], [10, 5], [0, 5]]], 'nonzero')?.rect // [0, 0, 10, 5]
+ * buildPDFClipRegion([[[0, 0], [10, 0], [10, 5], [0, 5]]], 'nonzero')?.rectangle // [0, 0, 10, 5]
  * ```
  */
 export function buildPDFClipRegion(
@@ -2137,7 +2186,7 @@ export function buildPDFClipRegion(
 				Math.abs((first[2]?.[1] ?? 0) - (first[3]?.[1] ?? 0)) < 1e-4 &&
 				Math.abs((first[1]?.[0] ?? 0) - (first[2]?.[0] ?? 0)) < 1e-4 &&
 				Math.abs((first[3]?.[0] ?? 0) - (first[0]?.[0] ?? 0)) < 1e-4))
-	return { contours, rule, bounds, ...(isAxisRect ? { rect: bounds } : {}) }
+	return { contours, rule, bounds, ...(isAxisRect ? { rectangle: bounds } : {}) }
 }
 
 /**
@@ -2222,7 +2271,7 @@ export function buildPDFDecodedImage(
 				rgb[pixIdx * 3 + 2] = maskFillRgb[2]
 				if (alpha !== undefined) alpha[pixIdx] = painted ? 255 : 0
 			} else {
-				const [r, g, b] = convertPDFColorToRGB(space, normComps)
+				const [r, g, b] = colorToPDFRGB(space, normComps)
 				rgb[pixIdx * 3] = r
 				rgb[pixIdx * 3 + 1] = g
 				rgb[pixIdx * 3 + 2] = b
@@ -2243,7 +2292,7 @@ export function buildPDFDecodedImage(
 			for (let x = 0; x < width; x += 1) {
 				const sx = Math.min(smask.width - 1, Math.floor((x * smask.width) / width))
 				const maskVal = smask.samples[sy * smask.width + sx] ?? 255
-				const effAlpha = smask.binaryMask === true ? (maskVal > 0 ? 255 : 0) : maskVal
+				const effAlpha = smask.binary === true ? (maskVal > 0 ? 255 : 0) : maskVal
 				const idx = y * width + x
 				alpha[idx] = Math.round(((alpha[idx] ?? 255) * effAlpha) / 255)
 			}
@@ -2290,9 +2339,9 @@ export function strokePDFContours(
 	const dashedContours =
 		dashArray.length > 0 && dashArray.some((d) => d > 0)
 			? dashPDFContours(contours, dashArray, dashPhase, closed)
-			: contours.map((poly) => ({ poly, closed }))
+			: contours.map((points) => ({ points, closed }))
 
-	for (const { poly, closed: isClosed } of dashedContours) {
+	for (const { points: poly, closed: isClosed } of dashedContours) {
 		if (poly.length < 2) continue
 		const segCount = isClosed ? poly.length : poly.length - 1
 		for (let i = 0; i < segCount; i += 1) {
@@ -2423,12 +2472,13 @@ export function rasterizePDFContoursIntoStrip(
 	const endX = Math.min(width - 1, Math.ceil(clipBounds.maxX) - 1)
 	if (startY > endY || startX > endX) return
 
-	const hasPolyClips = clips.some((clip) => clip.rect === undefined)
-	const singleRect = clips.length === 1 && clips[0]?.rect !== undefined ? clips[0].rect : undefined
-	const polyClips = hasPolyClips ? clips.filter((clip) => clip.rect === undefined) : []
+	const hasPolyClips = clips.some((clip) => clip.rectangle === undefined)
+	const singleRect =
+		clips.length === 1 && clips[0]?.rectangle !== undefined ? clips[0].rectangle : undefined
+	const polyClips = hasPolyClips ? clips.filter((clip) => clip.rectangle === undefined) : []
 	const rectClips =
 		singleRect === undefined && clips.length > 0
-			? clips.filter((clip) => clip.rect !== undefined)
+			? clips.filter((clip) => clip.rectangle !== undefined)
 			: []
 	const [r, g, b] = rgb
 
@@ -2469,7 +2519,7 @@ export function rasterizePDFContoursIntoStrip(
 				: rectClips.length === 0
 					? 1
 					: rectClips.reduce((acc, clip) => {
-							const rect = clip.rect
+							const rect = clip.rectangle
 							if (rect === undefined) return acc
 							return acc * Math.max(0, Math.min(py + 1, rect[3]) - Math.max(py, rect[1]))
 						}, 1)
@@ -2487,7 +2537,7 @@ export function rasterizePDFContoursIntoStrip(
 					: rectClips.length === 0
 						? rowClipFactor
 						: rectClips.reduce((acc, clip) => {
-								const rect = clip.rect
+								const rect = clip.rectangle
 								if (rect === undefined || (px >= rect[0] && px + 1 <= rect[2])) return acc
 								return acc * Math.max(0, Math.min(px + 1, rect[2]) - Math.max(px, rect[0]))
 							}, rowClipFactor)
@@ -2669,7 +2719,7 @@ export function readPDFInflateSymbol(
  */
 export function scanPDFCMapTokens(
 	text: string,
-	limit: number = PDF_MAX_CMAP_ENTRIES * 3,
+	limit: number = PDF_CMAP_ENTRY_LIMIT * 3,
 ): readonly PDFCMapToken[] {
 	const tokens: PDFCMapToken[] = []
 	for (const [, hex, bracket, word] of text.matchAll(PDF_CMAP_TOKEN)) {
@@ -2708,7 +2758,7 @@ export function findPDFCMapRunEnd(tokens: readonly PDFCMapToken[], from: number)
 }
 
 /**
- * Lists the code-to-glyph-name pairs a font encoding's `/Differences` array assigns.
+ * Collects the code-to-glyph-name pairs a font encoding's `/Differences` array assigns.
  *
  * @remarks
  * A number sets the code of the next name, and each name takes the next code in turn. A name
@@ -2720,10 +2770,10 @@ export function findPDFCMapRunEnd(tokens: readonly PDFCMapToken[], from: number)
  *
  * @example
  * ```ts
- * listPDFDifferences([65, { category: 'name', value: 'Euro' }, { category: 'name', value: 'B' }]) // [[65, 'Euro'], [66, 'B']]
+ * collectPDFDifferences([65, { category: 'name', value: 'Euro' }, { category: 'name', value: 'B' }]) // [[65, 'Euro'], [66, 'B']]
  * ```
  */
-export function listPDFDifferences(
+export function collectPDFDifferences(
 	differences: readonly PDFObject[],
 ): ReadonlyArray<readonly [code: number, name: string]> {
 	const starts = [
@@ -2756,14 +2806,14 @@ export function listPDFDifferences(
  *
  * @example
  * ```ts
- * decodePDFGlyph({ composite: false, baseFont: 'Helvetica', defaultWidth: 500, widths: new Map(), codeToName: new Map(), codeToUnicode: new Map([[65, 65]]) }, 65) // 'A'
+ * decodePDFGlyph({ composite: false, widths: { missing: 500, codes: new Map() }, encoding: { names: new Map(), unicodes: new Map([[65, 65]]) } }, 65) // 'A'
  * ```
  */
 export function decodePDFGlyph(font: PDFResolvedFont, code: number): string | undefined {
 	const mapped = font.toUnicode?.get(code)
 	if (mapped !== undefined) return mapped
 	if (font.composite) return undefined
-	const point = font.codeToUnicode.get(code)
+	const point = font.encoding.unicodes.get(code)
 	return point === undefined ? undefined : String.fromCodePoint(point)
 }
 
@@ -2819,7 +2869,7 @@ export function showPDFText(
 			continue
 		}
 		const width =
-			(font.widths.get(code) ?? font.standardWidths?.get(code) ?? font.defaultWidth) / 1000
+			(font.widths.codes.get(code) ?? font.widths.standard?.get(code) ?? font.widths.missing) / 1000
 		glyphs.push({
 			code,
 			matrix: multiplyPDFMatrix(matrix, [style.size * scale, 0, 0, style.size, 0, style.rise]),
@@ -2850,7 +2900,7 @@ export function showPDFText(
  * @param step - Next content step of the stream
  * @param fonts - Resolved fonts keyed by resource name
  * @returns The text state after `step`
- * @throws {@link PDFError} With `LIMIT` when `q` nests past {@link PDF_MAX_GRAPHICS_DEPTH}
+ * @throws {@link PDFError} With `LIMIT` when `q` nests past {@link PDF_GRAPHICS_DEPTH_LIMIT}
  *
  * @example
  * ```ts
@@ -2869,10 +2919,10 @@ export function advancePDFText(
 	const operator = token.value
 	const { style } = state
 	if (operator === 'q') {
-		if (state.stack.length >= PDF_MAX_GRAPHICS_DEPTH) {
+		if (state.stack.length >= PDF_GRAPHICS_DEPTH_LIMIT) {
 			throw new PDFError(
-				`Graphics state nesting passed the limit of ${PDF_MAX_GRAPHICS_DEPTH} saved states.`,
-				{ code: 'LIMIT', context: { limit: PDF_MAX_GRAPHICS_DEPTH } },
+				`Graphics state nesting passed the limit of ${PDF_GRAPHICS_DEPTH_LIMIT} saved states.`,
+				{ code: 'LIMIT', context: { limit: PDF_GRAPHICS_DEPTH_LIMIT } },
 			)
 		}
 		return { ...cleared, stack: [...state.stack, style] }
@@ -2892,7 +2942,7 @@ export function advancePDFText(
 			: cleared
 	}
 	if (operator === 'Tm' && operands.length >= 6) {
-		const numbers = popPDFNumbers(operands, 6)
+		const numbers = readPDFNumberSlice(operands, 6)
 		if (numbers === undefined) return cleared
 		const matrix: PDFMatrix = [
 			numbers[0] ?? 1,
@@ -2905,7 +2955,7 @@ export function advancePDFText(
 		return { ...cleared, matrix, line: matrix }
 	}
 	if ((operator === 'Td' || operator === 'TD') && operands.length >= 2) {
-		const numbers = popPDFNumbers(operands, 2)
+		const numbers = readPDFNumberSlice(operands, 2)
 		if (numbers === undefined) return cleared
 		const tx = numbers[0] ?? 0
 		const ty = numbers[1] ?? 0
@@ -2921,7 +2971,7 @@ export function advancePDFText(
 		const line = multiplyPDFMatrix(state.line, [1, 0, 0, 1, 0, -style.leading])
 		return { ...cleared, matrix: line, line }
 	}
-	const value = operands.length >= 1 ? readPDFLastNumber(operands) : undefined
+	const value = operands.length >= 1 ? findPDFLastNumber(operands) : undefined
 	if (operator === 'Tc' && value !== undefined) {
 		return { ...cleared, style: { ...style, character: value } }
 	}
@@ -2992,11 +3042,11 @@ export function advancePDFText(
  * @param step - Next content step of the stream
  * @param bundle - Resources the stream names
  * @returns The analysis state after `step`, holding that step's marks
- * @throws {@link PDFError} With `LIMIT` when `q` nests past {@link PDF_MAX_GRAPHICS_DEPTH}
+ * @throws {@link PDFError} With `LIMIT` when `q` nests past {@link PDF_GRAPHICS_DEPTH_LIMIT}
  *
  * @example
  * ```ts
- * const bundle: PDFResourceBundle = { fonts: new Map(), xobjects: new Map(), extGStates: new Map(), colorSpaces: new Map() }
+ * const bundle: PDFResourceBundle = { fonts: new Map(), xobjects: new Map(), states: new Map(), spaces: new Map() }
  * const state: PDFAnalysisState = { ctm: [1, 0, 0, 1, 0, 0], stack: [], text: PDF_TEXT_INITIAL, marks: [] }
  * advancePDFAnalysis(state, { token: { category: 'operator', value: 'f' }, operands: [] }, bundle).marks // [{ category: 'path' }]
  * ```
@@ -3024,7 +3074,7 @@ export function advancePDFAnalysis(
 		}
 	}
 	if (operator === 'cm' && operands.length >= 6) {
-		const numbers = popPDFNumbers(operands, 6)
+		const numbers = readPDFNumberSlice(operands, 6)
 		return {
 			...state,
 			text,
@@ -3327,7 +3377,7 @@ export function findPDFGaps(
 }
 
 /**
- * Resolves text layout options against {@link PDF_TEXT_LAYOUT}.
+ * Resolves text layout options against {@link PDF_DEFAULT_TEXT_LAYOUT}.
  *
  * @param options - Optional thresholds in em
  * @returns Every threshold, each given value in place of its default
@@ -3342,15 +3392,15 @@ export function resolvePDFTextLayout(
 	options?: PDFTextLayoutOptions,
 ): Required<PDFTextLayoutOptions> {
 	const layout = {
-		word: options?.word ?? PDF_TEXT_LAYOUT.word,
-		line: options?.line ?? PDF_TEXT_LAYOUT.line,
-		gutter: options?.gutter ?? PDF_TEXT_LAYOUT.gutter,
-		block: options?.block ?? PDF_TEXT_LAYOUT.block,
+		word: options?.word ?? PDF_DEFAULT_TEXT_LAYOUT.word,
+		line: options?.line ?? PDF_DEFAULT_TEXT_LAYOUT.line,
+		gutter: options?.gutter ?? PDF_DEFAULT_TEXT_LAYOUT.gutter,
+		block: options?.block ?? PDF_DEFAULT_TEXT_LAYOUT.block,
 	}
 	const invalid = Object.entries(layout).find(([, value]) => !isFiniteNumber(value) || value < 0)
 	if (invalid !== undefined) {
 		throw new PDFError(
-			`A text layout needs ${invalid[0]} to be a finite number of at least 0; it received ${renderPDFReceivedValue(invalid[1])}.`,
+			`A text layout needs ${invalid[0]} to be a finite number of at least 0; it received ${describePDFReceivedValue(invalid[1])}.`,
 			{ code: 'FORMAT', context: { [invalid[0]]: invalid[1] } },
 		)
 	}
@@ -3375,7 +3425,7 @@ export function resolvePDFTextLayout(
  * ```ts
  * const left: PDFTextRun = { box: [0, 0, 10, 10], text: 'A', size: 10, hidden: false }
  * const right: PDFTextRun = { box: [100, 0, 110, 10], text: 'B', size: 10, hidden: false }
- * cutPDFTextRuns([right, left], PDF_TEXT_LAYOUT).length // 2
+ * cutPDFTextRuns([right, left], PDF_DEFAULT_TEXT_LAYOUT).length // 2
  * ```
  */
 export function cutPDFTextRuns(
@@ -3446,7 +3496,7 @@ export function cutPDFTextRuns(
  * 	{ box: [20, 0, 30, 10], text: 'b', size: 10, hidden: false },
  * 	{ box: [0, 0, 10, 10], text: 'a', size: 10, hidden: false },
  * ]
- * collectPDFTextLines(runs, PDF_TEXT_LAYOUT) // ['a b']
+ * collectPDFTextLines(runs, PDF_DEFAULT_TEXT_LAYOUT) // ['a b']
  * ```
  */
 export function collectPDFTextLines(
@@ -3671,7 +3721,7 @@ export function computePDFPageAnalysis(
  * `coverage`, `'mixed'` when it paints at least `paths` paths, and `'blank'` otherwise.
  *
  * @param profile - Page profile
- * @param thresholds - Category thresholds. Default: {@link PDF_PAGE_THRESHOLDS}
+ * @param threshold - Category threshold. Default: {@link PDF_DEFAULT_PAGE_THRESHOLD}
  * @returns The page category
  *
  * @example
@@ -3681,12 +3731,12 @@ export function computePDFPageAnalysis(
  */
 export function inferPDFPageCategory(
 	profile: PDFPageProfile,
-	thresholds: PDFPageThresholds = PDF_PAGE_THRESHOLDS,
+	threshold: PDFPageThreshold = PDF_DEFAULT_PAGE_THRESHOLD,
 ): PDFPageCategory {
-	const scan = profile.coverage >= thresholds.coverage
-	if (profile.glyphs - profile.hidden >= thresholds.glyphs) return scan ? 'mixed' : 'digital'
+	const scan = profile.coverage >= threshold.coverage
+	if (profile.glyphs - profile.hidden >= threshold.glyphs) return scan ? 'mixed' : 'digital'
 	if (scan) return 'scanned'
-	return profile.paths >= thresholds.paths ? 'mixed' : 'blank'
+	return profile.paths >= threshold.paths ? 'mixed' : 'blank'
 }
 
 /**
@@ -3744,7 +3794,7 @@ export function collectPDFJobBuffers(outcome: PDFJobOutcome): readonly ArrayBuff
 				: outcome.operation === 'png'
 					? [outcome.png]
 					: outcome.operation === 'scan' && outcome.image !== undefined
-						? outcome.image.encoding === 'jpeg'
+						? outcome.image.format === 'jpeg'
 							? [outcome.image.pixels, outcome.image.jpeg]
 							: [outcome.image.pixels]
 						: []
@@ -3760,27 +3810,2030 @@ export function collectPDFJobBuffers(outcome: PDFJobOutcome): readonly ArrayBuff
 }
 
 /**
- * Projects a caught failure onto a {@link PDFJobRefusal} when it is a deterministic {@link PDFError}.
+ * Reads a single PDF delimiter or regular token starting at `offset`.
  *
- * @remarks
- * Answers a `PDFError` whose `code` is one of {@link PDF_JOB_REFUSAL_CODES}. An `ABORT` or `SOURCE`
- * error, any other error, and any non-error answer `undefined`, so the caller rethrows them.
- *
- * @param operation - Operation the failed job requested
- * @param error - Caught failure
- * @returns The refusal, or `undefined` when the failure is not a deterministic refusal
+ * @param bytes - Source byte buffer
+ * @param offset - Starting byte offset
+ * @returns Tuple `[token, nextOffset]`, or `undefined` when at end of buffer
  *
  * @example
  * ```ts
- * toPDFJobRefusal('count', new PDFError('Encrypted.', { code: 'ENCRYPTED' })) // { operation: 'count', code: 'ENCRYPTED', message: 'Encrypted.' }
- * toPDFJobRefusal('count', new PDFError('Aborted.', { code: 'ABORT' })) // undefined
+ * readPDFToken(new TextEncoder().encode('obj 1'), 0) // ['obj', 3]
  * ```
  */
-export function toPDFJobRefusal(
-	operation: PDFJobOperation,
-	error: unknown,
-): PDFJobRefusal | undefined {
-	if (!isPDFError(error)) return undefined
-	const code = PDF_JOB_REFUSAL_CODES.find((declared) => declared === error.code)
-	return code === undefined ? undefined : { operation, code, message: error.message }
+export function readPDFToken(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [token: string, nextOffset: number] | undefined {
+	const start = advancePDFTrivia(bytes, offset)
+	if (start >= bytes.length) return undefined
+	const first = bytes[start] ?? 0
+	if (first === 60 && bytes[start + 1] === 60) return ['<<', start + 2]
+	if (first === 62 && bytes[start + 1] === 62) return ['>>', start + 2]
+	if (
+		first === 40 ||
+		first === 41 ||
+		first === 60 ||
+		first === 62 ||
+		first === 91 ||
+		first === 93 ||
+		first === 123 ||
+		first === 125 ||
+		first === 47 ||
+		first === 37
+	) {
+		return [String.fromCharCode(first), start + 1]
+	}
+	let end = start
+	for (let step = start; step < bytes.length; step += 1) {
+		const b = bytes[step] ?? 0
+		if (
+			b === 0 ||
+			b === 9 ||
+			b === 10 ||
+			b === 12 ||
+			b === 13 ||
+			b === 32 ||
+			b === 40 ||
+			b === 41 ||
+			b === 60 ||
+			b === 62 ||
+			b === 91 ||
+			b === 93 ||
+			b === 123 ||
+			b === 125 ||
+			b === 47 ||
+			b === 37
+		) {
+			break
+		}
+		end = step + 1
+	}
+	return [decodeLatin1(bytes.subarray(start, end)), end]
+}
+
+/**
+ * Reads a PDF `/Name` token starting at its leading `/` byte.
+ *
+ * @param bytes - Source byte buffer
+ * @param offset - Byte offset of the `/` delimiter
+ * @returns Tuple `[nameObject, nextOffset]`
+ * @throws {@link PDFError} When a `#XX` hex escape in the name is malformed
+ *
+ * @example
+ * ```ts
+ * readPDFName(new TextEncoder().encode('/A#20B '), 0) // [{ category: 'name', value: 'A B' }, 6]
+ * ```
+ */
+export function readPDFName(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [value: PDFObject, nextOffset: number] {
+	const rawBytes: number[] = []
+	let end = offset + 1
+	let skip = 0
+	for (let step = offset + 1; step < bytes.length; step += 1) {
+		if (skip > 0) {
+			skip -= 1
+			continue
+		}
+		const b = bytes[step] ?? 0
+		if (
+			b === 0 ||
+			b === 9 ||
+			b === 10 ||
+			b === 12 ||
+			b === 13 ||
+			b === 32 ||
+			b === 40 ||
+			b === 41 ||
+			b === 60 ||
+			b === 62 ||
+			b === 91 ||
+			b === 93 ||
+			b === 123 ||
+			b === 125 ||
+			b === 47 ||
+			b === 37
+		) {
+			break
+		}
+		if (b === 35) {
+			const hi = parsePDFHexDigit(bytes[step + 1] ?? -1)
+			const lo = parsePDFHexDigit(bytes[step + 2] ?? -1)
+			if (hi === undefined || lo === undefined) {
+				throw new PDFError(`Malformed hex escape in PDF name at offset ${step}.`, {
+					code: 'FORMAT',
+					context: { offset: step },
+				})
+			}
+			rawBytes.push((hi << 4) | lo)
+			skip = 2
+			end = step + 3
+		} else {
+			rawBytes.push(b)
+			end = step + 1
+		}
+	}
+	const raw = new Uint8Array(rawBytes)
+	const value = decodeUTF8(raw) ?? decodeLatin1(raw)
+	return [{ category: 'name', value }, end]
+}
+
+/**
+ * Reads a PDF hex string `<...>` starting at its opening `<` byte.
+ *
+ * @param bytes - Source byte buffer
+ * @param offset - Byte offset of the opening `<`
+ * @returns Tuple `[hexBytes, nextOffset]`, or `undefined` when truncated before closing `>`
+ * @throws {@link PDFError} When a non-whitespace byte inside `<...>` is not a hex digit
+ *
+ * @example
+ * ```ts
+ * readPDFHexString(new TextEncoder().encode('<4142>'), 0)?.[0] // Uint8Array [65, 66]
+ * ```
+ */
+export function readPDFHexString(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [value: Uint8Array<ArrayBuffer>, nextOffset: number] | undefined {
+	const nibbles: number[] = []
+	let closed = false
+	let end = offset + 1
+	for (let step = offset + 1; step < bytes.length; step += 1) {
+		const b = bytes[step] ?? 0
+		if (b === 62) {
+			closed = true
+			end = step + 1
+			break
+		}
+		if (b === 0 || b === 9 || b === 10 || b === 12 || b === 13 || b === 32) {
+			continue
+		}
+		const nibble = parsePDFHexDigit(b)
+		if (nibble === undefined) {
+			throw new PDFError(`Invalid hex digit byte ${b} in PDF hex string at offset ${step}.`, {
+				code: 'FORMAT',
+				context: { offset: step, byte: b },
+			})
+		}
+		nibbles.push(nibble)
+	}
+	if (!closed) return undefined
+	const byteCount = Math.ceil(nibbles.length / 2)
+	const out = new Uint8Array(byteCount)
+	for (let index = 0; index < byteCount; index += 1) {
+		const hi = nibbles[index * 2] ?? 0
+		const lo = nibbles[index * 2 + 1] ?? 0
+		out[index] = (hi << 4) | lo
+	}
+	return [out, end]
+}
+
+/**
+ * Reads a single PDF value starting at `offset`, returning `undefined` on buffer truncation.
+ *
+ * @param bytes - Source byte buffer
+ * @param offset - Starting byte offset. Default: `0`
+ * @param maxDepth - Maximum nested array and dictionary depth. Default: {@link PDF_DEFAULT_LIMIT_POLICY}`.depth.objects`
+ * @param depth - Current recursion depth. Default: `0`
+ * @returns Tuple `[value, nextOffset]`, or `undefined` when the value runs past `bytes.length`
+ * @throws {@link PDFError} With `LIMIT` when nesting exceeds `maxDepth`, or `FORMAT` on invalid syntax
+ *
+ * @example
+ * ```ts
+ * readPDFValue(new TextEncoder().encode('[1 2 3]'))?.[0] // [1, 2, 3]
+ * ```
+ */
+export function readPDFValue(
+	bytes: Uint8Array,
+	offset = 0,
+	maxDepth = PDF_DEFAULT_LIMIT_POLICY.depth.objects,
+	depth = 0,
+): readonly [value: PDFObject, nextOffset: number] | undefined {
+	if (depth > maxDepth) {
+		throw new PDFError(`PDF object nesting depth exceeded ${maxDepth}.`, {
+			code: 'LIMIT',
+			context: { depth, maxDepth },
+		})
+	}
+	const start = advancePDFTrivia(bytes, offset)
+	if (start >= bytes.length) return undefined
+	const first = bytes[start] ?? 0
+	if (first === 47) return readPDFName(bytes, start)
+	if (first === 40) return parsePDFLiteralString(bytes, start)
+	if (first === 60 && bytes[start + 1] === 60) {
+		const entries = new Map<string, PDFObject>()
+		let cursor = start + 2
+		let closed = false
+		for (let index = cursor; index < bytes.length; index = cursor) {
+			const next = advancePDFTrivia(bytes, index)
+			if (next >= bytes.length) break
+			if (bytes[next] === 62 && bytes[next + 1] === 62) {
+				cursor = next + 2
+				closed = true
+				break
+			}
+			const parsedKey = readPDFValue(bytes, next, maxDepth, depth + 1)
+			if (parsedKey === undefined) break
+			const [keyObj, afterKey] = parsedKey
+			if (!isPDFName(keyObj)) {
+				throw new PDFError(`Expected PDF name key in dictionary at offset ${next}.`, {
+					code: 'FORMAT',
+					context: { offset: next },
+				})
+			}
+			const parsedVal = readPDFValue(bytes, afterKey, maxDepth, depth + 1)
+			if (parsedVal === undefined) break
+			entries.set(keyObj.value, parsedVal[0])
+			cursor = parsedVal[1]
+		}
+		return closed ? [entries, cursor] : undefined
+	}
+	if (first === 60) return readPDFHexString(bytes, start)
+	if (first === 91) {
+		const items: PDFObject[] = []
+		let cursor = start + 1
+		let closed = false
+		for (let index = cursor; index < bytes.length; index = cursor) {
+			const next = advancePDFTrivia(bytes, index)
+			if (next >= bytes.length) break
+			if (bytes[next] === 93) {
+				cursor = next + 1
+				closed = true
+				break
+			}
+			const parsedItem = readPDFValue(bytes, next, maxDepth, depth + 1)
+			if (parsedItem === undefined) break
+			items.push(parsedItem[0])
+			cursor = parsedItem[1]
+		}
+		return closed ? [items, cursor] : undefined
+	}
+	const parsedToken = readPDFToken(bytes, start)
+	if (parsedToken === undefined) return undefined
+	const [token, afterToken] = parsedToken
+	if (token === 'null') return [null, afterToken]
+	if (token === 'true') return [true, afterToken]
+	if (token === 'false') return [false, afterToken]
+	if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/u.test(token)) {
+		const num = Number(token)
+		if (isNonNegativeInteger(num) && isSafeInteger(num)) {
+			const genToken = readPDFToken(bytes, afterToken)
+			if (genToken !== undefined && /^\d+$/u.test(genToken[0])) {
+				const generation = Number(genToken[0])
+				const rToken = readPDFToken(bytes, genToken[1])
+				if (rToken !== undefined && rToken[0] === 'R' && isSafeInteger(generation)) {
+					const reference: PDFReference = { category: 'reference', id: num, generation }
+					return [reference, rToken[1]]
+				}
+			}
+		}
+		return [num, afterToken]
+	}
+	throw new PDFError(`Unexpected PDF token "${token}" at offset ${start}.`, {
+		code: 'FORMAT',
+		context: { offset: start, token },
+	})
+}
+
+/**
+ * Reads an indirect PDF object `<id> <gen> obj <value>` that starts at `offset`.
+ *
+ * @param bytes - Source byte buffer holding the object
+ * @param offset - Byte offset of the object number
+ * @param maxDepth - Maximum nested array and dictionary depth. Default: {@link PDF_DEFAULT_LIMIT_POLICY}`.depth.objects`
+ * @returns The parsed object, or `undefined` when the buffer ends before the object does
+ * @throws {@link PDFError} With `FORMAT` on a malformed header, `endobj`, or `stream` keyword
+ *
+ * @example
+ * ```ts
+ * readPDFIndirectObject(new TextEncoder().encode('4 0 obj 42 endobj'))?.value // 42
+ * ```
+ */
+export function readPDFIndirectObject(
+	bytes: Uint8Array,
+	offset = 0,
+	maxDepth = PDF_DEFAULT_LIMIT_POLICY.depth.objects,
+): PDFIndirectObjectResult | undefined {
+	const idTok = readPDFToken(bytes, offset)
+	if (idTok === undefined) return undefined
+	const genTok = readPDFToken(bytes, idTok[1])
+	if (genTok === undefined) return undefined
+	const objTok = readPDFToken(bytes, genTok[1])
+	if (objTok === undefined) return undefined
+	if (!/^\d+$/u.test(idTok[0]) || !/^\d+$/u.test(genTok[0]) || objTok[0] !== 'obj') {
+		throw new PDFError(`Invalid indirect object header at offset ${offset}.`, {
+			code: 'FORMAT',
+			context: { offset },
+		})
+	}
+	const id = Number(idTok[0])
+	const generation = Number(genTok[0])
+	const parsed = readPDFValue(bytes, objTok[1], maxDepth, 0)
+	if (parsed === undefined) return undefined
+	const [value, afterValue] = parsed
+	if (isPDFDictionary(value)) {
+		const keywordStart = advancePDFTrivia(bytes, afterValue)
+		if (keywordStart >= bytes.length) return undefined
+		if (decodeLatin1(bytes.subarray(keywordStart, keywordStart + 6)) === 'stream') {
+			const afterKeyword = keywordStart + 6
+			if (afterKeyword >= bytes.length) return undefined
+			const b0 = bytes[afterKeyword]
+			const b1 = bytes[afterKeyword + 1]
+			const eolLen = b0 === 13 && b1 === 10 ? 2 : b0 === 10 || b0 === 13 ? 1 : 0
+			if (eolLen === 0) {
+				if (b0 === 13 && afterKeyword + 1 >= bytes.length) return undefined
+				throw new PDFError(`Stream keyword missing line break at offset ${keywordStart}.`, {
+					code: 'FORMAT',
+					context: { offset: keywordStart },
+				})
+			}
+			const streamOffset = afterKeyword + eolLen
+			return { id, generation, value, stream: streamOffset, next: streamOffset }
+		}
+	}
+	const endTok = readPDFToken(bytes, afterValue)
+	if (endTok === undefined) return undefined
+	if (endTok[0] !== 'endobj') {
+		throw new PDFError(`Expected "endobj" after object ${id} ${generation}.`, {
+			code: 'FORMAT',
+			context: { id, generation, token: endTok[0] },
+		})
+	}
+	return { id, generation, value, next: endTok[1] }
+}
+
+/**
+ * Reads a classic PDF `xref` cross-reference table and its trailing `trailer` dictionary.
+ *
+ * @param bytes - Source byte buffer starting at the `xref` keyword
+ * @param maxDepth - Maximum nested array and dictionary depth. Default: {@link PDF_DEFAULT_LIMIT_POLICY}`.depth.objects`
+ * @returns The entries and the trailer dictionary, or `undefined` when the buffer ends inside the table
+ * @throws {@link PDFError} With `FORMAT` on a malformed subsection header, entry, or trailer
+ *
+ * @example
+ * ```ts
+ * const table = new TextEncoder().encode('xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>')
+ * readPDFXRefTable(table)?.entries.size // 1
+ * ```
+ */
+export function readPDFXRefTable(
+	bytes: Uint8Array,
+	maxDepth = PDF_DEFAULT_LIMIT_POLICY.depth.objects,
+): PDFXRefSection | undefined {
+	const header = readPDFToken(bytes, 0)
+	if (header === undefined) return undefined
+	if (header[0] !== 'xref') {
+		throw new PDFError(`Expected "xref" table header, received "${header[0]}".`, {
+			code: 'FORMAT',
+			context: { token: header[0] },
+		})
+	}
+	const entries = new Map<number, PDFXRefEntry>()
+	let cursor = header[1]
+	let foundTrailer = false
+	for (let index = cursor; index < bytes.length; index = cursor) {
+		const firstTok = readPDFToken(bytes, index)
+		if (firstTok === undefined) break
+		if (firstTok[0] === 'trailer') {
+			cursor = firstTok[1]
+			foundTrailer = true
+			break
+		}
+		const countTok = readPDFToken(bytes, firstTok[1])
+		if (countTok === undefined) break
+		if (!/^\d+$/u.test(firstTok[0]) || !/^\d+$/u.test(countTok[0])) {
+			throw new PDFError(`Malformed xref subsection header "${firstTok[0]} ${countTok[0]}".`, {
+				code: 'FORMAT',
+			})
+		}
+		const startId = Number(firstTok[0])
+		const count = Number(countTok[0])
+		if (!isSafeInteger(startId) || !isSafeInteger(count)) {
+			throw new PDFError('XRef subsection range exceeds safe integer bounds.', { code: 'FORMAT' })
+		}
+		cursor = countTok[1]
+		for (let idx = 0; idx < count; idx += 1) {
+			const offTok = readPDFToken(bytes, cursor)
+			const genTok = offTok === undefined ? undefined : readPDFToken(bytes, offTok[1])
+			const flagTok = genTok === undefined ? undefined : readPDFToken(bytes, genTok[1])
+			if (offTok === undefined || genTok === undefined || flagTok === undefined) {
+				return undefined
+			}
+			if (!/^\d+$/u.test(offTok[0]) || !/^\d+$/u.test(genTok[0])) {
+				throw new PDFError(`Invalid xref entry numbers "${offTok[0]} ${genTok[0]}".`, {
+					code: 'FORMAT',
+				})
+			}
+			const value = Number(offTok[0])
+			const generation = Number(genTok[0])
+			if (!isSafeInteger(value) || !isSafeInteger(generation)) {
+				throw new PDFError('XRef entry offset or generation exceeds safe bounds.', {
+					code: 'FORMAT',
+				})
+			}
+			if (flagTok[0] !== 'n' && flagTok[0] !== 'f') {
+				throw new PDFError(`Invalid xref entry flag "${flagTok[0]}".`, {
+					code: 'FORMAT',
+					context: { flag: flagTok[0] },
+				})
+			}
+			const id = startId + idx
+			if (!entries.has(id)) {
+				entries.set(
+					id,
+					flagTok[0] === 'n'
+						? { category: 'inuse', offset: value, generation }
+						: { category: 'free', next: value, generation },
+				)
+			}
+			cursor = flagTok[1]
+		}
+	}
+	if (!foundTrailer) return undefined
+	const parsedTrailer = readPDFValue(bytes, cursor, maxDepth, 0)
+	if (parsedTrailer === undefined) return undefined
+	if (!isPDFDictionary(parsedTrailer[0])) {
+		throw new PDFError('Classic xref trailer is not a PDF dictionary.', { code: 'FORMAT' })
+	}
+	return { entries, trailer: parsedTrailer[0] }
+}
+
+/**
+ * Reads decoded PDF 1.5+ `/XRef` stream entries using the `/W`, `/Size`, and `/Index` entries of its dictionary.
+ *
+ * @param dictionary - The `/XRef` stream dictionary
+ * @param decoded - The decoded stream bytes
+ * @returns Cross-reference entries keyed by object number
+ * @throws {@link PDFError} With `FORMAT` when `/W`, `/Size`, or `/Index` is invalid or the data is short
+ *
+ * @example
+ * ```ts
+ * const dictionary = new Map<string, PDFObject>([['W', [1, 1, 0]], ['Size', 1]])
+ * readPDFXRefStreamEntries(dictionary, Uint8Array.of(1, 15)).get(0) // { category: 'inuse', offset: 15, generation: 0 }
+ * ```
+ */
+export function readPDFXRefStreamEntries(
+	dictionary: PDFDictionary,
+	decoded: Uint8Array,
+): ReadonlyMap<number, PDFXRefEntry> {
+	const rawW = dictionary.get('W')
+	if (!isArray(rawW) || rawW.length !== 3) {
+		throw new PDFError('/XRef stream missing valid 3-element /W array.', { code: 'FORMAT' })
+	}
+	const [w0, w1, w2] = rawW
+	if (
+		!isNonNegativeInteger(w0) ||
+		!isNonNegativeInteger(w1) ||
+		!isNonNegativeInteger(w2) ||
+		w0 > 6 ||
+		w1 > 6 ||
+		w2 > 6 ||
+		w0 + w1 + w2 === 0
+	) {
+		throw new PDFError('/XRef stream /W widths are invalid.', { code: 'FORMAT' })
+	}
+	const sizeVal = dictionary.get('Size')
+	if (!isNonNegativeInteger(sizeVal) || !isSafeInteger(sizeVal)) {
+		throw new PDFError('/XRef stream missing valid /Size.', { code: 'FORMAT' })
+	}
+	const rawIndex = dictionary.get('Index')
+	if (rawIndex !== undefined && (!isArray(rawIndex) || rawIndex.length % 2 !== 0)) {
+		throw new PDFError('/XRef stream /Index must have an even number of entries.', {
+			code: 'FORMAT',
+		})
+	}
+	const indexArr: readonly number[] =
+		rawIndex === undefined
+			? [0, sizeVal]
+			: rawIndex.map((entry) => {
+					if (!isNonNegativeInteger(entry) || !isSafeInteger(entry)) {
+						throw new PDFError('/XRef stream /Index contains invalid integer.', {
+							code: 'FORMAT',
+						})
+					}
+					return entry
+				})
+	const entryWidth = w0 + w1 + w2
+	const entries = new Map<number, PDFXRefEntry>()
+	let cursor = 0
+	for (let pair = 0; pair < indexArr.length; pair += 2) {
+		const firstId = indexArr[pair] ?? 0
+		const count = indexArr[pair + 1] ?? 0
+		if (cursor + count * entryWidth > decoded.length) {
+			throw new PDFError('/XRef stream data shorter than declared /Index entries.', {
+				code: 'FORMAT',
+				context: { expected: cursor + count * entryWidth, actual: decoded.length },
+			})
+		}
+		for (let offsetIdx = 0; offsetIdx < count; offsetIdx += 1) {
+			const id = firstId + offsetIdx
+			const entryType = w0 === 0 ? 1 : readPDFBigEndianUint(decoded, cursor, w0)
+			const f1 = readPDFBigEndianUint(decoded, cursor + w0, w1)
+			const f2 = readPDFBigEndianUint(decoded, cursor + w0 + w1, w2)
+			cursor += entryWidth
+			if (!entries.has(id)) {
+				if (entryType === 0) {
+					entries.set(id, { category: 'free', next: f1, generation: f2 })
+				} else if (entryType === 1) {
+					entries.set(id, { category: 'inuse', offset: f1, generation: f2 })
+				} else if (entryType === 2) {
+					entries.set(id, { category: 'compressed', stream: f1, index: f2 })
+				}
+			}
+		}
+	}
+	return entries
+}
+
+/**
+ * Reads `/ObjStm` header object-number and offset pairs and slices each embedded object payload.
+ *
+ * @param bytes - Decoded object stream bytes
+ * @param count - Declared number of embedded objects (`/N`)
+ * @param first - Declared byte offset of the first object (`/First`)
+ * @returns Embedded object payload slices keyed by object number
+ * @throws {@link PDFError} With `FORMAT` when the header bounds, pairs, or offsets are invalid
+ *
+ * @example
+ * ```ts
+ * const bytes = new TextEncoder().encode('7 0 true')
+ * readPDFObjectStreamSlices(bytes, 1, 4).has(7) // true
+ * ```
+ */
+export function readPDFObjectStreamSlices(
+	bytes: Uint8Array,
+	count: number,
+	first: number,
+): ReadonlyMap<number, Uint8Array<ArrayBuffer>> {
+	if (
+		!isNonNegativeInteger(count) ||
+		!isSafeInteger(count) ||
+		!isNonNegativeInteger(first) ||
+		!isSafeInteger(first) ||
+		first > bytes.length
+	) {
+		throw new PDFError('/ObjStm /N or /First header bounds are invalid.', {
+			code: 'FORMAT',
+			context: { count, first, length: bytes.length },
+		})
+	}
+	const pairs: Array<readonly [id: number, start: number]> = []
+	let cursor = 0
+	for (let index = 0; index < count; index += 1) {
+		const idTok = readPDFToken(bytes, cursor)
+		const offTok = idTok === undefined ? undefined : readPDFToken(bytes, idTok[1])
+		if (idTok === undefined || offTok === undefined) {
+			throw new PDFError('/ObjStm header ended before declared /N pairs.', {
+				code: 'FORMAT',
+				context: { index, count },
+			})
+		}
+		if (!/^\d+$/u.test(idTok[0]) || !/^\d+$/u.test(offTok[0])) {
+			throw new PDFError('/ObjStm header contains non-integer entry.', { code: 'FORMAT' })
+		}
+		const id = Number(idTok[0])
+		const relOffset = Number(offTok[0])
+		if (!isSafeInteger(id) || !isSafeInteger(relOffset)) {
+			throw new PDFError('/ObjStm header entry exceeds safe bounds.', { code: 'FORMAT' })
+		}
+		if (first + relOffset > bytes.length) {
+			throw new PDFError('/ObjStm entry offset runs past stream length.', {
+				code: 'FORMAT',
+				context: { id, relOffset, first, length: bytes.length },
+			})
+		}
+		pairs.push([id, first + relOffset])
+		cursor = offTok[1]
+	}
+	const slices = new Map<number, Uint8Array<ArrayBuffer>>()
+	for (let index = 0; index < pairs.length; index += 1) {
+		const entry = pairs[index]
+		if (entry === undefined) continue
+		const [id, start] = entry
+		const end = index + 1 < pairs.length ? (pairs[index + 1]?.[1] ?? bytes.length) : bytes.length
+		if (end < start) {
+			throw new PDFError('/ObjStm offsets are not non-decreasing.', { code: 'FORMAT' })
+		}
+		slices.set(id, new Uint8Array(bytes.subarray(start, end)))
+	}
+	return slices
+}
+
+/**
+ * Decodes hexadecimal digit bytes into the raw bytes they spell, skipping every non-digit byte.
+ *
+ * @param bytes - Bytes holding hex digits and optional whitespace or other separators
+ * @returns Decoded bytes, two digits per byte, dropping a trailing odd digit
+ *
+ * @example
+ * ```ts
+ * decodePDFHexBytes(new TextEncoder().encode('41 42 4')) // Uint8Array [65, 66]
+ * ```
+ */
+export function decodePDFHexBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+	const digits = Array.from(bytes, (byte) => parsePDFHexDigit(byte)).filter(
+		(digit): digit is number => digit !== undefined,
+	)
+	return Uint8Array.from(
+		{ length: Math.floor(digits.length / 2) },
+		(_, index) => ((digits[index * 2] ?? 0) << 4) | (digits[index * 2 + 1] ?? 0),
+	)
+}
+
+/**
+ * Decodes a hex-encoded UTF-16BE string from a `/ToUnicode` CMap into a JavaScript string.
+ *
+ * @param hex - Hexadecimal digits of one or more UTF-16 code units
+ * @returns The decoded string
+ *
+ * @example
+ * ```ts
+ * decodePDFToUnicodeHex('00480069') // 'Hi'
+ * ```
+ */
+export function decodePDFToUnicodeHex(hex: string): string {
+	const units = Array.from({ length: hex.length >> 2 }, (_, index) =>
+		Number.parseInt(hex.slice(index * 4, index * 4 + 4), 16),
+	)
+	if (units.length === 0) return hex.length > 0 ? String.fromCharCode(Number.parseInt(hex, 16)) : ''
+	// Each call spreads at most one chunk, so a long run of units cannot overflow the call stack.
+	return Array.from({ length: Math.ceil(units.length / PDF_CHARACTER_CHUNK) }, (_, chunk) =>
+		String.fromCharCode(
+			...units.slice(chunk * PDF_CHARACTER_CHUNK, (chunk + 1) * PDF_CHARACTER_CHUNK),
+		),
+	).join('')
+}
+
+/**
+ * Advances a `/ToUnicode` destination hex string by an offset applied to its final character.
+ *
+ * @remarks
+ * A destination of two code units that form a surrogate pair advances as one code point; any other
+ * destination, a ligature included, advances its final UTF-16 code unit.
+ *
+ * @param hex - Hexadecimal digits of the first destination
+ * @param offset - Number of characters past the first destination
+ * @returns The advanced destination, or `undefined` when the advance leaves the final code unit's or code point's range
+ *
+ * @example
+ * ```ts
+ * offsetPDFToUnicodeHex('0061', 2) // 'c'
+ * offsetPDFToUnicodeHex('D83DDE00', 1)?.codePointAt(0)?.toString(16) // '1f601'
+ * offsetPDFToUnicodeHex('00660069', 1) // 'fj'
+ * offsetPDFToUnicodeHex('FFFF', 1) // undefined
+ * ```
+ */
+export function offsetPDFToUnicodeHex(hex: string, offset: number): string | undefined {
+	if (hex.length === 0) return undefined
+	const count = hex.length >> 2
+	const last = Number.parseInt(hex.slice(Math.max(0, count - 1) * 4, count * 4 || undefined), 16)
+	const first = Number.parseInt(hex.slice(0, 4), 16)
+	if (count === 2 && first >= 0xd800 && first <= 0xdbff && last >= 0xdc00 && last <= 0xdfff) {
+		const scalar = 0x10000 + ((first - 0xd800) << 10) + (last - 0xdc00) + offset
+		return scalar <= 0x10ffff ? String.fromCodePoint(scalar) : undefined
+	}
+	const unit = last + offset
+	if (unit > 0xffff) return undefined
+	return `${decodePDFToUnicodeHex(hex.slice(0, Math.max(0, count - 1) * 4))}${String.fromCharCode(unit)}`
+}
+
+/**
+ * Reads a PDF `/ToUnicode` CMap stream into a map from character or CID codes to Unicode strings.
+ *
+ * @param bytes - Decoded CMap stream bytes
+ * @returns Strings keyed by source code from the `bfchar` and `bfrange` blocks
+ * @throws {@link PDFError} With `LIMIT` when the CMap maps more than {@link PDF_CMAP_ENTRY_LIMIT} codes
+ *
+ * @example
+ * ```ts
+ * const cmap = new TextEncoder().encode('beginbfchar\n<01> <0041>\nendbfchar')
+ * readPDFToUnicodeCMap(cmap).get(1) // 'A'
+ * ```
+ */
+export function readPDFToUnicodeCMap(bytes: Uint8Array): ReadonlyMap<number, string> {
+	const tokens = scanPDFCMapTokens(decodeLatin1(bytes))
+	const map = new Map<number, string>()
+	let section: 'bfchar' | 'bfrange' | undefined = undefined
+	let next = 0
+	for (let at = 0; at < tokens.length; at = next) {
+		const token = tokens[at]
+		next = at + 1
+		if (token?.category === 'keyword') {
+			section =
+				token.value === 'beginbfchar'
+					? 'bfchar'
+					: token.value === 'beginbfrange'
+						? 'bfrange'
+						: undefined
+		} else if (token?.category === 'hex' && section === 'bfchar') {
+			const target = tokens[at + 1]
+			if (target?.category === 'hex' && token.value.length > 0) {
+				map.set(Number.parseInt(token.value, 16), decodePDFToUnicodeHex(target.value))
+				next = at + 2
+			}
+		} else if (token?.category === 'hex' && section === 'bfrange') {
+			const stop = tokens[at + 1]
+			const target = tokens[at + 2]
+			const start = Number.parseInt(token.value, 16)
+			const end = Number.parseInt(stop?.value ?? '', 16)
+			if (stop?.category === 'hex' && target?.category === 'hex') {
+				const span = Math.min(PDF_CMAP_SPAN_LIMIT - 1, end - start)
+				for (let offset = 0; offset <= span; offset += 1) {
+					const text = offsetPDFToUnicodeHex(target.value, offset)
+					if (text === undefined) break
+					map.set(start + offset, text)
+				}
+				next = at + 3
+			} else if (
+				stop?.category === 'hex' &&
+				target?.category === 'bracket' &&
+				target.value === '['
+			) {
+				const close = findPDFCMapRunEnd(tokens, at + 3)
+				const count = Math.min(close - at - 3, end - start + 1, PDF_CMAP_SPAN_LIMIT)
+				for (let offset = 0; offset < count; offset += 1) {
+					const entry = tokens[at + 3 + offset]
+					if (entry?.category === 'hex') map.set(start + offset, decodePDFToUnicodeHex(entry.value))
+				}
+				next = tokens[close]?.category === 'bracket' ? close + 1 : close
+			}
+		}
+		if (map.size > PDF_CMAP_ENTRY_LIMIT) {
+			throw new PDFError(`A CMap maps more than ${PDF_CMAP_ENTRY_LIMIT} codes.`, {
+				code: 'LIMIT',
+				context: { limit: PDF_CMAP_ENTRY_LIMIT },
+			})
+		}
+	}
+	return map
+}
+
+/**
+ * Reads a CFF `INDEX` structure starting at `offset` into its item slices and the offset after it.
+ *
+ * @param bytes - CFF table bytes
+ * @param offset - Byte offset of the `INDEX` count field
+ * @returns Tuple `[items, nextOffset]`, or `undefined` when the structure is truncated or malformed
+ *
+ * @example
+ * ```ts
+ * readPDFCFFIndex(Uint8Array.of(0, 1, 1, 1, 3, 65, 66), 0)?.[0].length // 1
+ * ```
+ */
+export function readPDFCFFIndex(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [items: ReadonlyArray<Uint8Array<ArrayBuffer>>, nextOffset: number] | undefined {
+	if (offset + 2 > bytes.length) return undefined
+	const count = ((bytes[offset] ?? 0) << 8) | (bytes[offset + 1] ?? 0)
+	if (count === 0) return [[], offset + 2]
+	if (offset + 3 > bytes.length) return undefined
+	const offSize = bytes[offset + 2] ?? 0
+	if (offSize < 1 || offSize > 4) return undefined
+	const tableStart = offset + 3
+	const dataStart = tableStart + (count + 1) * offSize - 1
+	if (tableStart + (count + 1) * offSize > bytes.length) return undefined
+	const offsets: number[] = []
+	for (let index = 0; index <= count; index += 1) {
+		offsets.push(readPDFBigEndianUint(bytes, tableStart + index * offSize, offSize))
+	}
+	const items: Array<Uint8Array<ArrayBuffer>> = []
+	for (let index = 0; index < count; index += 1) {
+		const start = dataStart + (offsets[index] ?? 1)
+		const end = dataStart + (offsets[index + 1] ?? 1)
+		if (end < start || end > bytes.length) return undefined
+		items.push(new Uint8Array(bytes.subarray(start, end)))
+	}
+	const lastOff = offsets[count] ?? 1
+	return [items, dataStart + lastOff]
+}
+
+/**
+ * Reads a CFF DICT binary-coded real number whose `0x1e` marker byte sits at `offset`.
+ *
+ * @param bytes - CFF DICT bytes
+ * @param offset - Byte offset of the `0x1e` marker
+ * @returns Tuple `[value, nextOffset]`; the value is `0` when the digits do not spell a number
+ *
+ * @example
+ * ```ts
+ * readPDFCFFReal(Uint8Array.of(0x1e, 0x0a, 0x20, 0x5f), 0) // [0.205, 4]
+ * ```
+ */
+export function readPDFCFFReal(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [value: number, nextOffset: number] {
+	const nibbles = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', 'E', 'E-', '', '-', '']
+	const chars: string[] = []
+	let end = offset + 1
+	for (let index = offset + 1; index < Math.min(bytes.length, offset + 65); index += 1) {
+		const byte = bytes[index] ?? 0xff
+		end = index + 1
+		const high = byte >>> 4
+		const low = byte & 0x0f
+		if (high === 0x0f) break
+		chars.push(nibbles[high] ?? '')
+		if (low === 0x0f) break
+		chars.push(nibbles[low] ?? '')
+	}
+	return [Number(chars.join('')) || 0, end]
+}
+
+/**
+ * Reads a CFF DICT byte slice into operator-keyed numeric operand arrays.
+ *
+ * @param bytes - CFF DICT bytes
+ * @returns Operands keyed by operator, with two-byte `12 x` operators keyed as `(12 << 8) | x`
+ *
+ * @example
+ * ```ts
+ * readPDFCFFDictionary(Uint8Array.of(139, 17)).get(17) // [0]
+ * ```
+ */
+export function readPDFCFFDictionary(bytes: Uint8Array): ReadonlyMap<number, readonly number[]> {
+	const dictionary = new Map<number, readonly number[]>()
+	let operands: readonly number[] = []
+	let cursor = 0
+	for (let at = 0; at < bytes.length; at = cursor) {
+		const b0 = bytes[at] ?? 0
+		if (b0 <= 21) {
+			const wide = b0 === 12 && at + 1 < bytes.length
+			dictionary.set(wide ? (12 << 8) | (bytes[at + 1] ?? 0) : b0, operands)
+			operands = []
+			cursor = at + (wide ? 2 : 1)
+		} else if (b0 === 28 && at + 2 < bytes.length) {
+			const raw = ((bytes[at + 1] ?? 0) << 8) | (bytes[at + 2] ?? 0)
+			operands = [...operands, raw >= 0x8000 ? raw - 0x10000 : raw]
+			cursor = at + 3
+		} else if (b0 === 29 && at + 4 < bytes.length) {
+			const raw =
+				((bytes[at + 1] ?? 0) << 24) |
+				((bytes[at + 2] ?? 0) << 16) |
+				((bytes[at + 3] ?? 0) << 8) |
+				(bytes[at + 4] ?? 0)
+			operands = [...operands, raw | 0]
+			cursor = at + 5
+		} else if (b0 === 30) {
+			const [value, next] = readPDFCFFReal(bytes, at)
+			operands = [...operands, value]
+			cursor = next
+		} else if (b0 >= 32 && b0 <= 246) {
+			operands = [...operands, b0 - 139]
+			cursor = at + 1
+		} else if (b0 >= 247 && b0 <= 250 && at + 1 < bytes.length) {
+			operands = [...operands, (b0 - 247) * 256 + (bytes[at + 1] ?? 0) + 108]
+			cursor = at + 2
+		} else if (b0 >= 251 && b0 <= 254 && at + 1 < bytes.length) {
+			operands = [...operands, -(b0 - 251) * 256 - (bytes[at + 1] ?? 0) - 108]
+			cursor = at + 2
+		} else {
+			cursor = at + 1
+		}
+	}
+	return dictionary
+}
+
+/**
+ * Reads a content stream array literal `[...]` that starts at its opening `[` byte into an array token.
+ *
+ * @param bytes - Content stream bytes
+ * @param offset - Byte offset of the opening `[`
+ * @param depth - Number of arrays already open around this one. Default: `0`
+ * @returns Tuple `[token, nextOffset]`, or `undefined` when the array is truncated before its `]` or nests more than 16 arrays deep
+ * @throws {@link PDFError} With `FORMAT` on a malformed name or hex string inside the array
+ *
+ * @example
+ * ```ts
+ * readPDFContentArray(new TextEncoder().encode('[(A) -20 (B)]'), 0)?.[0].category // 'array'
+ * ```
+ */
+export function readPDFContentArray(
+	bytes: Uint8Array,
+	offset: number,
+	depth = 0,
+): readonly [token: PDFContentToken, nextOffset: number] | undefined {
+	if (depth > 16) return undefined
+	const items: PDFContentToken[] = []
+	let cursor = offset + 1
+	let closed = false
+	for (let index = cursor; index < bytes.length; index = cursor) {
+		const next = advancePDFTrivia(bytes, index)
+		if (next >= bytes.length) break
+		const ch = bytes[next] ?? 0
+		if (ch === 93) {
+			cursor = next + 1
+			closed = true
+			break
+		}
+		if (ch === 40) {
+			const str = parsePDFLiteralString(bytes, next)
+			if (str === undefined) break
+			items.push({ category: 'bytes', value: str[0] })
+			cursor = str[1]
+		} else if (ch === 60 && bytes[next + 1] !== 60) {
+			const hex = readPDFHexString(bytes, next)
+			if (hex === undefined) break
+			items.push({ category: 'bytes', value: hex[0] })
+			cursor = hex[1]
+		} else if (ch === 47) {
+			const name = readPDFName(bytes, next)
+			if (isPDFName(name[0])) items.push({ category: 'name', value: name[0].value })
+			cursor = name[1]
+		} else if (ch === 91) {
+			const nested = readPDFContentArray(bytes, next, depth + 1)
+			if (nested === undefined) break
+			items.push(nested[0])
+			cursor = nested[1]
+		} else {
+			const tok = readPDFToken(bytes, next)
+			if (tok === undefined) break
+			if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/u.test(tok[0])) {
+				items.push({ category: 'number', value: Number(tok[0]) })
+			} else {
+				items.push({ category: 'operator', value: tok[0] })
+			}
+			cursor = tok[1]
+		}
+	}
+	return closed ? [{ category: 'array', value: items }, cursor] : undefined
+}
+
+/**
+ * Reads an inline image `BI ... ID <data> EI` block that starts right after the `BI` operator.
+ *
+ * @param bytes - Content stream bytes
+ * @param offset - Byte offset right after `BI`
+ * @returns Tuple `[imageToken, nextOffset]` with abbreviated keys and names expanded, or `undefined` when no `ID` keyword follows
+ * @throws {@link PDFError} With `FORMAT` on a malformed inline image dictionary value
+ *
+ * @example
+ * ```ts
+ * const bytes = new TextEncoder().encode(' /W 1 /H 1 ID \u0000 EI')
+ * readPDFInlineImage(bytes, 0)?.[0].category // 'image'
+ * ```
+ */
+export function readPDFInlineImage(
+	bytes: Uint8Array,
+	offset: number,
+): readonly [token: PDFContentToken, nextOffset: number] | undefined {
+	const rawDict = new Map<string, PDFObject>()
+	let cursor = offset
+	let sawId = false
+	for (let index = offset; index < bytes.length && rawDict.size < 64; index = cursor) {
+		const next = advancePDFTrivia(bytes, index)
+		if (next >= bytes.length) break
+		if (
+			bytes[next] === 73 &&
+			bytes[next + 1] === 68 &&
+			(next + 2 >= bytes.length ||
+				bytes[next + 2] === 0 ||
+				bytes[next + 2] === 9 ||
+				bytes[next + 2] === 10 ||
+				bytes[next + 2] === 12 ||
+				bytes[next + 2] === 13 ||
+				bytes[next + 2] === 32)
+		) {
+			cursor = next + 2
+			sawId = true
+			break
+		}
+		const parsedKey = readPDFValue(bytes, next, 8, 0)
+		if (parsedKey === undefined || !isPDFName(parsedKey[0])) break
+		const parsedVal = readPDFValue(bytes, parsedKey[1], 8, 0)
+		if (parsedVal === undefined) break
+		rawDict.set(parsedKey[0].value, parsedVal[0])
+		cursor = parsedVal[1]
+	}
+	if (!sawId) return undefined
+	const dataStart = cursor < bytes.length ? cursor + 1 : cursor
+	const keyMap: Readonly<Record<string, string>> = {
+		BPC: 'BitsPerComponent',
+		CS: 'ColorSpace',
+		D: 'Decode',
+		DP: 'DecodeParms',
+		F: 'Filter',
+		H: 'Height',
+		IM: 'ImageMask',
+		I: 'Interpolate',
+		W: 'Width',
+	}
+	const valMap: Readonly<Record<string, string>> = {
+		G: 'DeviceGray',
+		RGB: 'DeviceRGB',
+		CMYK: 'DeviceCMYK',
+		I: 'Indexed',
+		AHx: 'ASCIIHexDecode',
+		A85: 'ASCII85Decode',
+		LZW: 'LZWDecode',
+		Fl: 'FlateDecode',
+		DCT: 'DCTDecode',
+	}
+	const normalized = new Map<string, PDFObject>()
+	for (const [key, value] of rawDict) {
+		const mappedKey = keyMap[key] ?? key
+		const mappedVal: PDFObject = isPDFName(value)
+			? { category: 'name', value: valMap[value.value] ?? value.value }
+			: Array.isArray(value)
+				? value.map((entry) =>
+						isPDFName(entry)
+							? { category: 'name', value: valMap[entry.value] ?? entry.value }
+							: entry,
+					)
+				: value
+		normalized.set(mappedKey, mappedVal)
+	}
+	let end = bytes.length
+	let afterEnd = bytes.length
+	for (let pos = dataStart; pos + 2 <= bytes.length; pos += 1) {
+		const prev = pos > dataStart ? (bytes[pos - 1] ?? 0) : 32
+		const prevIsWs =
+			prev === 0 || prev === 9 || prev === 10 || prev === 12 || prev === 13 || prev === 32
+		if (prevIsWs && bytes[pos] === 69 && bytes[pos + 1] === 73) {
+			const next = pos + 2 < bytes.length ? (bytes[pos + 2] ?? 32) : 32
+			const nextIsDelimOrWs =
+				next === 0 ||
+				next === 9 ||
+				next === 10 ||
+				next === 12 ||
+				next === 13 ||
+				next === 32 ||
+				next === 47 ||
+				next === 60 ||
+				next === 91 ||
+				next === 40
+			if (nextIsDelimOrWs) {
+				end = pos > dataStart ? pos - 1 : pos
+				afterEnd = pos + 2
+				break
+			}
+		}
+	}
+	const raw = new Uint8Array(bytes.subarray(dataStart, end))
+	return [{ category: 'image', dictionary: normalized, raw }, afterEnd]
+}
+
+/**
+ * Reads a PDF content stream buffer into a sequence of content tokens, inline images included.
+ *
+ * @param bytes - Decoded content stream bytes
+ * @returns Tokens in stream order; reading stops at the first truncated string, array, or dictionary
+ * @throws {@link PDFError} With `FORMAT` on a malformed name, hex string, or dictionary
+ *
+ * @example
+ * ```ts
+ * readPDFContentTokens(new TextEncoder().encode('1 0 0 rg')).map((token) => token.category) // ['number', 'number', 'number', 'operator']
+ * ```
+ */
+export function readPDFContentTokens(bytes: Uint8Array): readonly PDFContentToken[] {
+	const tokens: PDFContentToken[] = []
+	let cursor = 0
+	for (let index = cursor; index < bytes.length; index = cursor) {
+		const start = advancePDFTrivia(bytes, index)
+		if (start >= bytes.length) break
+		const b = bytes[start] ?? 0
+		if (b === 40) {
+			const str = parsePDFLiteralString(bytes, start)
+			if (str === undefined) break
+			tokens.push({ category: 'bytes', value: str[0] })
+			cursor = str[1]
+		} else if (b === 60 && bytes[start + 1] === 60) {
+			const dictionary = readPDFValue(bytes, start, 16, 0)
+			if (dictionary === undefined) break
+			if (isPDFDictionary(dictionary[0])) {
+				tokens.push({ category: 'dictionary', value: dictionary[0] })
+			}
+			cursor = dictionary[1]
+		} else if (b === 60) {
+			const hex = readPDFHexString(bytes, start)
+			if (hex === undefined) break
+			tokens.push({ category: 'bytes', value: hex[0] })
+			cursor = hex[1]
+		} else if (b === 91) {
+			const arr = readPDFContentArray(bytes, start)
+			if (arr === undefined) break
+			tokens.push(arr[0])
+			cursor = arr[1]
+		} else if (b === 47) {
+			const name = readPDFName(bytes, start)
+			if (isPDFName(name[0])) tokens.push({ category: 'name', value: name[0].value })
+			cursor = name[1]
+		} else {
+			const tok = readPDFToken(bytes, start)
+			if (tok === undefined) break
+			const word = tok[0]
+			const inline = word === 'BI' ? readPDFInlineImage(bytes, tok[1]) : undefined
+			if (inline !== undefined) {
+				tokens.push(inline[0])
+				cursor = inline[1]
+				continue
+			}
+			if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/u.test(word)) {
+				tokens.push({ category: 'number', value: Number(word) })
+			} else {
+				tokens.push({ category: 'operator', value: word })
+			}
+			cursor = tok[1]
+		}
+	}
+	return tokens
+}
+
+/**
+ * Resolves a CFF string identifier into its name from the standard strings plus the font's own strings.
+ *
+ * @param sid - CFF string identifier
+ * @param strings - Custom strings from the font's String INDEX
+ * @returns The string, or `'.notdef'` when `sid` names none
+ *
+ * @example
+ * ```ts
+ * resolvePDFCFFString(1, []) // 'space'
+ * ```
+ */
+export function resolvePDFCFFString(sid: number, strings: readonly string[]): string {
+	if (sid < PDF_CFF_STANDARD_STRINGS.length) return PDF_CFF_STANDARD_STRINGS[sid] ?? '.notdef'
+	return strings[sid - PDF_CFF_STANDARD_STRINGS.length] ?? '.notdef'
+}
+
+/**
+ * Reads a stream `/DecodeParms` entry into predictor and LZW parameters.
+ *
+ * @param value - Resolved `/DecodeParms` object, or `undefined` or `null` when the entry is absent
+ * @returns The numeric `Predictor`, `Colors`, `BitsPerComponent`, `Columns`, and `EarlyChange` entries that are present, or `undefined` when `value` is absent or `null`
+ * @throws {@link PDFError} With `FORMAT` when `value` is neither a dictionary nor `null`
+ *
+ * @example
+ * ```ts
+ * readPDFDecodePolicy(new Map([['Predictor', 12], ['Columns', 4]])) // { predictor: 12, columns: 4 }
+ * ```
+ */
+export function readPDFDecodePolicy(value: PDFObject | undefined): PDFDecodePolicy | undefined {
+	if (value === undefined || value === null) return undefined
+	if (!isPDFDictionary(value)) {
+		throw new PDFError('Stream /DecodeParms entry must be a dictionary or null.', {
+			code: 'FORMAT',
+		})
+	}
+	const predictor = value.get('Predictor')
+	const colors = value.get('Colors')
+	const bitsPerComponent = value.get('BitsPerComponent')
+	const columns = value.get('Columns')
+	const earlyChange = value.get('EarlyChange')
+	return {
+		...(isFiniteNumber(predictor) ? { predictor } : {}),
+		...(isFiniteNumber(colors) ? { colors } : {}),
+		...(isFiniteNumber(bitsPerComponent) ? { bitsPerComponent } : {}),
+		...(isFiniteNumber(columns) ? { columns } : {}),
+		...(isFiniteNumber(earlyChange) ? { earlyChange } : {}),
+	}
+}
+
+/**
+ * Resolves a PDF `/ColorSpace` entry into a {@link PDFColorSpace}.
+ *
+ * @param value - Resolved `/ColorSpace` name or array
+ * @param decode - Decodes an indexed lookup stream; an indexed space without it gets an empty lookup
+ * @returns The resolved space, with `rgb` for an unknown or absent value
+ *
+ * @example
+ * ```ts
+ * resolvePDFColorSpace({ category: 'name', value: 'DeviceCMYK' }) // { category: 'cmyk' }
+ * ```
+ */
+export function resolvePDFColorSpace(
+	value: PDFObject | undefined,
+	decode?: PDFStreamDecodeFunction,
+): PDFColorSpace {
+	if (isPDFName(value)) {
+		if (value.value === 'DeviceGray' || value.value === 'CalGray' || value.value === 'G') {
+			return { category: 'gray' }
+		}
+		if (value.value === 'DeviceCMYK' || value.value === 'CMYK') {
+			return { category: 'cmyk' }
+		}
+		return { category: 'rgb' }
+	}
+	if (isArray(value) && value.length > 0 && isPDFName(value[0])) {
+		const head = value[0].value
+		if (head === 'CalGray') return { category: 'gray' }
+		if (head === 'CalRGB') return { category: 'rgb' }
+		if (head === 'ICCBased') {
+			const profile = value[1]
+			if (isPDFStream(profile)) {
+				const n = profile.dictionary.get('N')
+				if (n === 1) return { category: 'gray' }
+				if (n === 4) return { category: 'cmyk' }
+				const alt = profile.dictionary.get('Alternate')
+				if (alt !== undefined) return resolvePDFColorSpace(alt, decode)
+			}
+			return { category: 'rgb' }
+		}
+		if (head === 'Indexed' || head === 'I') {
+			const base = resolvePDFColorSpace(value[1], decode)
+			const hival = isFiniteNumber(value[2])
+				? Math.max(0, Math.min(255, Math.floor(value[2])))
+				: 255
+			const rawLookup = value[3]
+			const lookup =
+				rawLookup instanceof Uint8Array
+					? new Uint8Array(rawLookup)
+					: isPDFStream(rawLookup) && decode !== undefined
+						? decode(rawLookup)
+						: new Uint8Array(0)
+			return { category: 'indexed', base, hival, lookup }
+		}
+		if (head === 'Separation' || head === 'DeviceN') {
+			return resolvePDFColorSpace(value[2], decode)
+		}
+	}
+	return { category: 'rgb' }
+}
+
+/**
+ * Extracts a Compact Font Format (CFF) table's charstrings, subroutines, charset, and encoding.
+ *
+ * @param cff - Bytes of a bare CFF table
+ * @returns The extracted font, or `undefined` when a required structure is missing or truncated
+ *
+ * @example
+ * ```ts
+ * extractPDFCFFFont(new Uint8Array(0)) // undefined
+ * ```
+ */
+export function extractPDFCFFFont(cff: Uint8Array): PDFCFFFont | undefined {
+	if (cff.length < 4) return undefined
+	const hdrSize = cff[2] ?? 4
+	const nameIdx = readPDFCFFIndex(cff, hdrSize)
+	if (nameIdx === undefined) return undefined
+	const topIdx = readPDFCFFIndex(cff, nameIdx[1])
+	if (topIdx === undefined || topIdx[0].length === 0) return undefined
+	const strIdx = readPDFCFFIndex(cff, topIdx[1])
+	if (strIdx === undefined) return undefined
+	const gsubrIdx = readPDFCFFIndex(cff, strIdx[1])
+	if (gsubrIdx === undefined) return undefined
+	const customStrings = strIdx[0].map((slice) => decodeLatin1(slice))
+	const topDict = readPDFCFFDictionary(topIdx[0][0] ?? new Uint8Array(0))
+	const charStringsOff = topDict.get(17)?.[0]
+	if (charStringsOff === undefined || charStringsOff <= 0) return undefined
+	const charIdx = readPDFCFFIndex(cff, charStringsOff)
+	if (charIdx === undefined) return undefined
+	const charStrings = charIdx[0]
+	const glyphCount = charStrings.length
+	const matrixVals = topDict.get((12 << 8) | 7)
+	const fontMatrix: PDFMatrix =
+		matrixVals !== undefined && matrixVals.length >= 6
+			? [
+					matrixVals[0] ?? 0.001,
+					matrixVals[1] ?? 0,
+					matrixVals[2] ?? 0,
+					matrixVals[3] ?? 0.001,
+					matrixVals[4] ?? 0,
+					matrixVals[5] ?? 0,
+				]
+			: [0.001, 0, 0, 0.001, 0, 0]
+
+	const privEntry = topDict.get(18)
+	const privSize = privEntry?.[0] ?? 0
+	const privOff = privEntry?.[1] ?? 0
+	const privDict =
+		privSize > 0 && privOff > 0 && privOff + privSize <= cff.length
+			? readPDFCFFDictionary(cff.subarray(privOff, privOff + privSize))
+			: new Map<number, readonly number[]>()
+	const subrRel = privDict.get(19)?.[0] ?? 0
+	const localSubrs =
+		subrRel > 0 && privOff + subrRel < cff.length
+			? (readPDFCFFIndex(cff, privOff + subrRel)?.[0] ?? [])
+			: []
+
+	// Read the charset for name -> GID
+	const nameToGid = new Map<string, number>([['.notdef', 0]])
+	const charsetOff = topDict.get(15)?.[0] ?? 0
+	if (charsetOff > 2 && charsetOff < cff.length) {
+		const fmt = cff[charsetOff] ?? 0
+		if (fmt === 0) {
+			for (
+				let gid = 1;
+				gid < glyphCount && charsetOff + 1 + (gid - 1) * 2 + 2 <= cff.length;
+				gid += 1
+			) {
+				const sid =
+					((cff[charsetOff + 1 + (gid - 1) * 2] ?? 0) << 8) |
+					(cff[charsetOff + 2 + (gid - 1) * 2] ?? 0)
+				nameToGid.set(resolvePDFCFFString(sid, customStrings), gid)
+			}
+		} else if (fmt === 1 || fmt === 2) {
+			const entrySize = fmt === 1 ? 3 : 4
+			let pos = charsetOff + 1
+			let gid = 1
+			for (
+				let step = 0;
+				step < glyphCount && gid < glyphCount && pos + entrySize <= cff.length;
+				step += 1
+			) {
+				const firstSid = ((cff[pos] ?? 0) << 8) | (cff[pos + 1] ?? 0)
+				const nLeft =
+					fmt === 1 ? (cff[pos + 2] ?? 0) : ((cff[pos + 2] ?? 0) << 8) | (cff[pos + 3] ?? 0)
+				pos += entrySize
+				for (let k = 0; k <= nLeft && gid < glyphCount; k += 1) {
+					nameToGid.set(resolvePDFCFFString(firstSid + k, customStrings), gid)
+					gid += 1
+				}
+			}
+		}
+	}
+
+	// Read the CFF internal encoding
+	const codeToGid = new Map<number, number>()
+	const encOff = topDict.get(16)?.[0] ?? 0
+	if (encOff > 1 && encOff < cff.length) {
+		const fmt = (cff[encOff] ?? 0) & 0x7f
+		if (fmt === 0) {
+			const nCodes = cff[encOff + 1] ?? 0
+			for (let i = 0; i < nCodes && encOff + 2 + i < cff.length; i += 1) {
+				codeToGid.set(cff[encOff + 2 + i] ?? 0, i + 1)
+			}
+		} else if (fmt === 1) {
+			const nRanges = cff[encOff + 1] ?? 0
+			let gid = 1
+			for (let r = 0; r < nRanges && encOff + 2 + r * 2 + 2 <= cff.length; r += 1) {
+				const first = cff[encOff + 2 + r * 2] ?? 0
+				const nLeft = cff[encOff + 3 + r * 2] ?? 0
+				for (let k = 0; k <= nLeft; k += 1) {
+					codeToGid.set(first + k, gid)
+					gid += 1
+				}
+			}
+		}
+	}
+
+	// CID-keyed FDArray & FDSelect
+	const privates: Array<{ readonly subroutines: ReadonlyArray<Uint8Array<ArrayBuffer>> }> = []
+	const fdArrayOff = topDict.get((12 << 8) | 36)?.[0]
+	if (fdArrayOff !== undefined && fdArrayOff > 0) {
+		const fdIdx = readPDFCFFIndex(cff, fdArrayOff)
+		if (fdIdx !== undefined) {
+			for (const fdBytes of fdIdx[0]) {
+				const fdDict = readPDFCFFDictionary(fdBytes)
+				const fPriv = fdDict.get(18)
+				const fSize = fPriv?.[0] ?? 0
+				const fOff = fPriv?.[1] ?? 0
+				const fpDict =
+					fSize > 0 && fOff > 0 && fOff + fSize <= cff.length
+						? readPDFCFFDictionary(cff.subarray(fOff, fOff + fSize))
+						: new Map<number, readonly number[]>()
+				const fSubrRel = fpDict.get(19)?.[0] ?? 0
+				privates.push({
+					subroutines:
+						fSubrRel > 0 && fOff + fSubrRel < cff.length
+							? (readPDFCFFIndex(cff, fOff + fSubrRel)?.[0] ?? [])
+							: [],
+				})
+			}
+		}
+	}
+	const fdSelectMap = new Map<number, number>()
+	const fdSelectOff = topDict.get((12 << 8) | 37)?.[0]
+	if (fdSelectOff !== undefined && fdSelectOff > 0 && fdSelectOff < cff.length) {
+		const fmt = cff[fdSelectOff] ?? 0
+		if (fmt === 0) {
+			for (let gid = 0; gid < glyphCount && fdSelectOff + 1 + gid < cff.length; gid += 1) {
+				fdSelectMap.set(gid, cff[fdSelectOff + 1 + gid] ?? 0)
+			}
+		} else if (fmt === 3 && fdSelectOff + 3 <= cff.length) {
+			const nRanges = ((cff[fdSelectOff + 1] ?? 0) << 8) | (cff[fdSelectOff + 2] ?? 0)
+			for (let r = 0; r < nRanges && fdSelectOff + 3 + r * 3 + 5 <= cff.length; r += 1) {
+				const base = fdSelectOff + 3 + r * 3
+				const firstGid = ((cff[base] ?? 0) << 8) | (cff[base + 1] ?? 0)
+				const fd = cff[base + 2] ?? 0
+				const nextGid = ((cff[base + 3] ?? 0) << 8) | (cff[base + 4] ?? 0)
+				for (let gid = firstGid; gid < nextGid; gid += 1) {
+					fdSelectMap.set(gid, fd)
+				}
+			}
+		}
+	}
+
+	return {
+		cff: new Uint8Array(cff),
+		charStrings,
+		subroutines: { global: gsubrIdx[0], local: localSubrs },
+		fontMatrix,
+		gids: { name: nameToGid, code: codeToGid },
+		privates,
+		...(fdSelectMap.size > 0 ? { fdSelect: fdSelectMap } : {}),
+	}
+}
+
+/**
+ * Extracts an embedded Type 1 `/FontFile` (PFB or PFA) program's charstrings, subroutines, and encoding.
+ *
+ * @param bytes - Bytes of a PFB or PFA font program
+ * @returns The extracted font, or `undefined` when the program is too short or holds no `eexec` section
+ *
+ * @example
+ * ```ts
+ * extractPDFType1Font(new Uint8Array(0)) // undefined
+ * ```
+ */
+export function extractPDFType1Font(bytes: Uint8Array): PDFType1Font | undefined {
+	if (bytes.length < 16) return undefined
+	const parts: Uint8Array[] = []
+	if (bytes[0] === 0x80) {
+		let pos = 0
+		for (let at = pos; at + 2 <= bytes.length; at = pos) {
+			if (bytes[at] !== 0x80) break
+			const segType = bytes[at + 1] ?? 0
+			if (segType === 3) break
+			if (pos + 6 > bytes.length) break
+			const len =
+				(bytes[pos + 2] ?? 0) |
+				((bytes[pos + 3] ?? 0) << 8) |
+				((bytes[pos + 4] ?? 0) << 16) |
+				((bytes[pos + 5] ?? 0) << 24)
+			const start = pos + 6
+			const end = Math.min(bytes.length, start + Math.max(0, len))
+			parts.push(bytes.subarray(start, end))
+			pos = end
+		}
+	} else {
+		parts.push(bytes)
+	}
+	const totalLen = parts.reduce((sum, part) => sum + part.length, 0)
+	const flat = new Uint8Array(totalLen)
+	let writePos = 0
+	for (let i = 0; i < parts.length; i += 1) {
+		const part = parts[i]
+		if (part === undefined) continue
+		flat.set(part, writePos)
+		writePos += part.length
+	}
+	const headText = decodeLatin1(flat.subarray(0, Math.min(flat.length, 65_536)))
+	const fmMatch =
+		/\/FontMatrix\s*\[\s*([+-]?[\d.]+)\s+([+-]?[\d.]+)\s+([+-]?[\d.]+)\s+([+-]?[\d.]+)\s+([+-]?[\d.]+)\s+([+-]?[\d.]+)\s*\]/u.exec(
+			headText,
+		)
+	const fontMatrix: PDFMatrix =
+		fmMatch !== null
+			? [
+					Number(fmMatch[1]),
+					Number(fmMatch[2]),
+					Number(fmMatch[3]),
+					Number(fmMatch[4]),
+					Number(fmMatch[5]),
+					Number(fmMatch[6]),
+				]
+			: [0.001, 0, 0, 0.001, 0, 0]
+	const encoding = new Map<number, string>()
+	for (const match of headText.matchAll(/dup\s+(\d+)\s+\/([^\s/[\]{}()<>%]+)\s+put/gu)) {
+		const code = Number(match[1])
+		const name = match[2]
+		if (name !== undefined && code >= 0 && code <= 255) encoding.set(code, name)
+	}
+	const eexecIdx = headText.indexOf('eexec')
+	if (eexecIdx === -1) return undefined
+	const afterEexec = eexecIdx + 5
+	const eexecStart =
+		flat[afterEexec] === 13 && flat[afterEexec + 1] === 10
+			? afterEexec + 2
+			: flat[afterEexec] === 10 || flat[afterEexec] === 13 || flat[afterEexec] === 32
+				? afterEexec + 1
+				: afterEexec
+	const encryptedSlice = flat.subarray(eexecStart)
+	const isHex = /^[0-9A-Fa-f\s]{16,}/u.test(decodeLatin1(encryptedSlice.subarray(0, 32)))
+	const cipherBytes = isHex ? decodePDFHexBytes(encryptedSlice) : encryptedSlice
+	const plain = decryptPDFType1Cipher(cipherBytes, 55_665, 4)
+	const plainText = decodeLatin1(plain)
+	const lenIVMatch = /\/lenIV\s+(\d+)/u.exec(plainText)
+	const lenIV = lenIVMatch !== null ? Number(lenIVMatch[1]) : 4
+	const subroutines: Array<Uint8Array<ArrayBuffer> | undefined> = []
+	const subrsMatch =
+		/\/Subrs\s+(\d+)\s+array([\s\S]*?)ND|\/Subrs\s+(\d+)\s+array([\s\S]*?)\|-/u.exec(plainText)
+	if (subrsMatch !== null) {
+		for (const m of plainText.matchAll(/dup\s+(\d+)\s+(\d+)\s+(?:RD|-\|)\s/gu)) {
+			const idx = Number(m[1])
+			const len = Number(m[2])
+			const start = (m.index ?? 0) + m[0].length
+			if (start + len <= plain.length) {
+				subroutines[idx] = decryptPDFType1Cipher(plain.subarray(start, start + len), 4330, lenIV)
+			}
+		}
+	}
+	const charStrings = new Map<string, Uint8Array<ArrayBuffer>>()
+	const csStart = plainText.indexOf('/CharStrings')
+	if (csStart !== -1) {
+		const csTail = plainText.slice(csStart)
+		for (const m of csTail.matchAll(/\/([^\s/[\]{}()<>%]+)\s+(\d+)\s+(?:RD|-\|)\s/gu)) {
+			const glyphName = m[1]
+			const len = Number(m[2])
+			const start = csStart + (m.index ?? 0) + m[0].length
+			if (glyphName !== undefined && start + len <= plain.length) {
+				charStrings.set(
+					glyphName,
+					decryptPDFType1Cipher(plain.subarray(start, start + len), 4330, lenIV),
+				)
+			}
+		}
+	}
+	return { lenIV, fontMatrix, subroutines, charStrings, encoding }
+}
+
+/**
+ * Extracts a TrueType or OpenType SFNT font's table offsets and `cmap` glyph mappings.
+ *
+ * @param sfnt - Bytes of an SFNT container
+ * @returns The extracted font, or `undefined` when the table directory is truncated
+ *
+ * @example
+ * ```ts
+ * extractPDFTrueTypeFont(new Uint8Array(0)) // undefined
+ * ```
+ */
+export function extractPDFTrueTypeFont(sfnt: Uint8Array): PDFTrueTypeFont | undefined {
+	if (sfnt.length < 12) return undefined
+	const dv = new DataView(sfnt.buffer, sfnt.byteOffset, sfnt.byteLength)
+	const numTables = dv.getUint16(4, false)
+	if (12 + numTables * 16 > sfnt.length) return undefined
+	const tables = new Map<string, readonly [offset: number, length: number]>()
+	for (let i = 0; i < numTables; i += 1) {
+		const rec = 12 + i * 16
+		const tag = decodeLatin1(sfnt.subarray(rec, rec + 4))
+		const off = dv.getUint32(rec + 8, false)
+		const len = dv.getUint32(rec + 12, false)
+		if (off + len <= sfnt.length) tables.set(tag, [off, len])
+	}
+	const head = tables.get('head')
+	const unitsPerEm =
+		head !== undefined && head[0] + 52 <= sfnt.length
+			? dv.getUint16(head[0] + 18, false) || 1000
+			: 1000
+	const indexToLocFormat =
+		head !== undefined && head[0] + 52 <= sfnt.length ? dv.getInt16(head[0] + 50, false) : 0
+	const maxp = tables.get('maxp')
+	const count =
+		maxp !== undefined && maxp[0] + 6 <= sfnt.length ? dv.getUint16(maxp[0] + 4, false) : 0
+
+	const unicodeToGid = new Map<number, number>()
+	const codeToGid = new Map<number, number>()
+	const cmap = tables.get('cmap')
+	if (cmap !== undefined && cmap[0] + 4 <= sfnt.length) {
+		const cmapOff = cmap[0]
+		const numSub = dv.getUint16(cmapOff + 2, false)
+		for (let i = 0; i < numSub && cmapOff + 4 + (i + 1) * 8 <= sfnt.length; i += 1) {
+			const rec = cmapOff + 4 + i * 8
+			const platformId = dv.getUint16(rec, false)
+			const encodingId = dv.getUint16(rec + 2, false)
+			const subOff = cmapOff + dv.getUint32(rec + 4, false)
+			if (subOff + 6 > sfnt.length) continue
+			const fmt = dv.getUint16(subOff, false)
+			const isUnicode =
+				platformId === 0 || (platformId === 3 && (encodingId === 1 || encodingId === 10))
+			const target = isUnicode ? unicodeToGid : codeToGid
+			if (fmt === 0 && subOff + 262 <= sfnt.length) {
+				for (let c = 0; c < 256; c += 1) {
+					const gid = sfnt[subOff + 6 + c] ?? 0
+					if (gid !== 0 && !target.has(c)) target.set(c, gid)
+				}
+			} else if (fmt === 4 && subOff + 14 <= sfnt.length) {
+				const segCount = dv.getUint16(subOff + 6, false) >>> 1
+				const endCodesOff = subOff + 14
+				const startCodesOff = endCodesOff + segCount * 2 + 2
+				const deltasOff = startCodesOff + segCount * 2
+				const rangeOffsOff = deltasOff + segCount * 2
+				if (rangeOffsOff + segCount * 2 <= sfnt.length) {
+					for (let s = 0; s < segCount; s += 1) {
+						const startCode = dv.getUint16(startCodesOff + s * 2, false)
+						const endCode = dv.getUint16(endCodesOff + s * 2, false)
+						const idDelta = dv.getInt16(deltasOff + s * 2, false)
+						const rangeOff = dv.getUint16(rangeOffsOff + s * 2, false)
+						if (startCode === 0xffff && endCode === 0xffff) break
+						for (let c = startCode; c <= endCode; c += 1) {
+							const ptr = rangeOffsOff + s * 2 + rangeOff + (c - startCode) * 2
+							const rawGlyph =
+								rangeOff !== 0 && ptr + 2 <= sfnt.length ? dv.getUint16(ptr, false) : 0
+							const gid =
+								rangeOff === 0
+									? (c + idDelta) & 0xffff
+									: rawGlyph === 0
+										? 0
+										: (rawGlyph + idDelta) & 0xffff
+							if (gid !== 0 && !target.has(c)) target.set(c, gid)
+						}
+					}
+				}
+			} else if (fmt === 6 && subOff + 10 <= sfnt.length) {
+				const firstCode = dv.getUint16(subOff + 6, false)
+				const entryCount = dv.getUint16(subOff + 8, false)
+				for (let k = 0; k < entryCount && subOff + 10 + k * 2 + 2 <= sfnt.length; k += 1) {
+					const gid = dv.getUint16(subOff + 10 + k * 2, false)
+					if (gid !== 0 && !target.has(firstCode + k)) target.set(firstCode + k, gid)
+				}
+			} else if (fmt === 12 && subOff + 16 <= sfnt.length) {
+				const numGroups = dv.getUint32(subOff + 12, false)
+				for (let g = 0; g < numGroups && subOff + 16 + (g + 1) * 12 <= sfnt.length; g += 1) {
+					const base = subOff + 16 + g * 12
+					const startChar = dv.getUint32(base, false)
+					const endChar = dv.getUint32(base + 4, false)
+					const startGid = dv.getUint32(base + 8, false)
+					const span = Math.min(65_536, endChar - startChar)
+					for (let k = 0; k <= span; k += 1) {
+						if (!target.has(startChar + k)) target.set(startChar + k, startGid + k)
+					}
+				}
+			}
+		}
+	}
+	const cffTable = tables.get('CFF ')
+	const cff =
+		cffTable !== undefined
+			? extractPDFCFFFont(sfnt.subarray(cffTable[0], cffTable[0] + cffTable[1]))
+			: undefined
+
+	return {
+		sfnt: new Uint8Array(sfnt),
+		unitsPerEm,
+		indexToLocFormat,
+		offsets: { glyf: tables.get('glyf')?.[0] ?? 0, loca: tables.get('loca')?.[0] ?? 0 },
+		count,
+		gids: { unicode: unicodeToGid, code: codeToGid },
+		...(cff !== undefined ? { cff } : {}),
+	}
+}
+
+/**
+ * Extracts a composite font `/W` array into widths keyed by CID.
+ *
+ * @remarks
+ * Reads both forms the array mixes: `c [w1 w2 ...]` gives consecutive CIDs from `c` their widths,
+ * and `cFirst cLast w` gives every CID in the range one width, capped at 65 536 CIDs per range.
+ *
+ * @param value - Resolved `/W` array (mirrors PDF `/W`)
+ * @returns Widths in 1/1000 em keyed by CID; empty when `value` is not an array
+ *
+ * @example
+ * ```ts
+ * extractPDFCIDWidths([1, [500, 600], 10, 12, 250]).get(2) // 600
+ * ```
+ */
+export function extractPDFCIDWidths(value: PDFObject): ReadonlyMap<number, number> {
+	if (!isArray(value)) return new Map()
+	// A run of numbers ends at the next array or other non-number entry, or at the end of `/W`.
+	const stops = [
+		...value.flatMap((item, index) => (isFiniteNumber(item) ? [] : [index])),
+		value.length,
+	]
+	return new Map(
+		stops.flatMap((stop, position) => {
+			const run = value.slice((stops[position - 1] ?? -1) + 1, stop).filter(isFiniteNumber)
+			const ranges = Array.from({ length: Math.floor(run.length / 3) }, (_slot, index) => {
+				const [first = 0, last = 0, width = 0] = run.slice(index * 3, index * 3 + 3)
+				const count = Math.max(0, Math.floor(Math.min(first + 65_535, last) - first) + 1)
+				return Array.from({ length: count }, (_cid, offset) => [first + offset, width] as const)
+			}).flat()
+			const next = value[stop]
+			const start = run.length % 3 === 0 ? undefined : run.at(-1)
+			const listed =
+				isArray(next) && start !== undefined
+					? next.flatMap((width, offset) =>
+							isFiniteNumber(width) ? [[start + offset, width] as const] : [],
+						)
+					: []
+			return [...ranges, ...listed]
+		}),
+	)
+}
+
+/**
+ * Reads an object through a document, resolving an indirect reference.
+ *
+ * @param document - Document that resolves indirect references
+ * @param value - Direct object, indirect reference, or `undefined`
+ * @param signal - Optional abort signal cancelling the read
+ * @returns The resolved object, or `null` for `undefined`, `null`, or a free entry
+ *
+ * @example
+ * ```ts
+ * await readPDFObject(document, { category: 'reference', id: 5, generation: 0 }) // the stream object 5 holds
+ * ```
+ */
+export async function readPDFObject(
+	document: PDFDocumentInterface,
+	value: PDFObject | undefined,
+	signal?: AbortSignal,
+): Promise<PDFObject> {
+	if (value === undefined || value === null) return null
+	return isPDFReference(value) ? document.resolve(value, signal) : value
+}
+
+/**
+ * Resolves a simple font's `/Encoding` into code-to-glyph-name and code-to-Unicode tables.
+ *
+ * @remarks
+ * Starts from the named base encoding (`MacRomanEncoding`, `StandardEncoding`, or
+ * `WinAnsiEncoding`), from `fallback` when the font names none, or from `WinAnsiEncoding` when
+ * neither exists, which includes an `/Encoding` dictionary without `/BaseEncoding`. A
+ * `/Differences` array then replaces the entries it names: a name with no Unicode mapping under
+ * {@link parsePDFGlyphName} removes the code's mapping, and a name whose code falls outside
+ * `0..255` is dropped.
+ *
+ * @param encoding - Resolved `/Encoding` name or dictionary, or `undefined`
+ * @param fallback - Built-in code-to-glyph-name encoding of the embedded font program
+ * @returns The code-to-name and code-to-Unicode tables
+ *
+ * @example
+ * ```ts
+ * const differences = new Map([['Differences', [65, { category: 'name', value: 'uni20AC' }]]])
+ * resolvePDFFontEncoding(differences).unicodes.get(65) // 0x20AC
+ * ```
+ */
+export function resolvePDFFontEncoding(
+	encoding: PDFObject | undefined,
+	fallback?: ReadonlyMap<number, string>,
+): PDFFontEncoding {
+	const baseEncoding = isPDFDictionary(encoding) ? encoding.get('BaseEncoding') : undefined
+	const baseName = isPDFName(encoding)
+		? encoding.value
+		: isPDFName(baseEncoding)
+			? baseEncoding.value
+			: undefined
+	const names: ReadonlyArray<readonly [code: number, name: string]> =
+		baseName === 'StandardEncoding'
+			? PDF_STANDARD_ENCODING_NAMES
+			: baseName === 'MacRomanEncoding' || baseName === 'WinAnsiEncoding'
+				? []
+				: [...(fallback ?? [])]
+	const table =
+		baseName === 'MacRomanEncoding'
+			? PDF_MACROMAN_UNICODE
+			: baseName === 'WinAnsiEncoding' || (baseName === undefined && fallback === undefined)
+				? PDF_WINANSI_UNICODE
+				: []
+	const differences = isPDFDictionary(encoding) ? encoding.get('Differences') : undefined
+	const changes = isArray(differences) ? collectPDFDifferences(differences) : []
+	const unicode: ReadonlyArray<readonly [code: number, point: number | undefined]> = [
+		...table.flatMap((point, code) => (code < 256 ? [[code, point] as const] : [])),
+		...names.map(([code, name]) => [code, parsePDFGlyphName(name)] as const),
+		...changes.map(([code, name]) => [code, parsePDFGlyphName(name)] as const),
+	]
+	return {
+		names: new Map([...names, ...changes]),
+		unicodes: new Map(
+			[...new Map(unicode)].flatMap(([code, point]) =>
+				point === undefined ? [] : [[code, point] as const],
+			),
+		),
+	}
+}
+
+/**
+ * Reads the first embedded `/FontFile2`, `/FontFile3`, or `/FontFile` program a font descriptor names.
+ *
+ * @param document - Document that resolves and decodes the font file streams
+ * @param descriptor - Resolved `/FontDescriptor` dictionary
+ * @param load - Builds a font program from decoded font file bytes, throwing a `PDFError` with `UNSUPPORTED` for a format it cannot read
+ * @param signal - Optional abort signal cancelling the reads
+ * @returns The first program `load` accepts, or `undefined` when none does
+ *
+ * @example
+ * ```ts
+ * const program = await readPDFFontProgram(document, descriptor, (bytes) => new PDFFontProgram(bytes))
+ * ```
+ */
+export async function readPDFFontProgram(
+	document: PDFDocumentInterface,
+	descriptor: PDFDictionary,
+	load: (bytes: Uint8Array<ArrayBuffer>) => PDFFontProgramInterface,
+	signal?: AbortSignal,
+): Promise<PDFFontProgramInterface | undefined> {
+	for (const key of ['FontFile2', 'FontFile3', 'FontFile']) {
+		const file = await readPDFObject(document, descriptor.get(key), signal)
+		if (!isPDFStream(file)) continue
+		const bytes = document.decode(file)
+		try {
+			return load(bytes)
+		} catch (error) {
+			if (!isPDFError(error) || error.code !== 'UNSUPPORTED') throw error
+		}
+	}
+	return undefined
+}
+
+/**
+ * Reads a font dictionary into its widths, encoding, `/ToUnicode` map, and embedded program.
+ *
+ * @remarks
+ * A `/Type0` font reads its first descendant's `/DW`, `/W`, `/CIDToGIDMap`, and descriptor; any
+ * other font reads `/FirstChar`, `/Widths`, `/Encoding` through {@link resolvePDFFontEncoding},
+ * and the descriptor's `/MissingWidth`, with the Helvetica widths as the Standard-14 fallback.
+ *
+ * @param document - Document that resolves and decodes the font's objects
+ * @param dictionary - Resolved font dictionary
+ * @param load - Builds a font program from decoded font file bytes, as {@link readPDFFontProgram} calls it
+ * @param signal - Optional abort signal cancelling the reads
+ * @returns The resolved font
+ *
+ * @example
+ * ```ts
+ * const font = await readPDFFont(document, dictionary, (bytes) => new PDFFontProgram(bytes))
+ * font.composite // false
+ * ```
+ */
+export async function readPDFFont(
+	document: PDFDocumentInterface,
+	dictionary: PDFDictionary,
+	load: (bytes: Uint8Array<ArrayBuffer>) => PDFFontProgramInterface,
+	signal?: AbortSignal,
+): Promise<PDFResolvedFont> {
+	const subtype = dictionary.get('Subtype')
+	const toUnicodeObject = await readPDFObject(document, dictionary.get('ToUnicode'), signal)
+	const toUnicode = isPDFStream(toUnicodeObject)
+		? readPDFToUnicodeCMap(document.decode(toUnicodeObject))
+		: undefined
+	const mapping = toUnicode === undefined ? {} : { toUnicode }
+	if (isPDFName(subtype) && subtype.value === 'Type0') {
+		const descendants = await readPDFObject(document, dictionary.get('DescendantFonts'), signal)
+		const descendant = isArray(descendants)
+			? await readPDFObject(document, descendants[0], signal)
+			: null
+		if (!isPDFDictionary(descendant)) {
+			return {
+				composite: true,
+				widths: { missing: 1000, codes: new Map() },
+				...mapping,
+				encoding: { names: new Map(), unicodes: new Map() },
+			}
+		}
+		const missing = descendant.get('DW')
+		const codes = extractPDFCIDWidths(await readPDFObject(document, descendant.get('W'), signal))
+		const map = await readPDFObject(document, descendant.get('CIDToGIDMap'), signal)
+		const descriptor = await readPDFObject(document, descendant.get('FontDescriptor'), signal)
+		const program = isPDFDictionary(descriptor)
+			? await readPDFFontProgram(document, descriptor, load, signal)
+			: undefined
+		return {
+			composite: true,
+			widths: { missing: isFiniteNumber(missing) ? missing : 1000, codes },
+			...mapping,
+			encoding: { names: new Map(), unicodes: new Map() },
+			...(isPDFStream(map) ? { cidToGID: document.decode(map) } : {}),
+			...(program === undefined ? {} : { program }),
+		}
+	}
+	const firstChar = dictionary.get('FirstChar')
+	const first = isFiniteNumber(firstChar) ? firstChar : 0
+	const widths = await readPDFObject(document, dictionary.get('Widths'), signal)
+	const descriptor = await readPDFObject(document, dictionary.get('FontDescriptor'), signal)
+	const program = isPDFDictionary(descriptor)
+		? await readPDFFontProgram(document, descriptor, load, signal)
+		: undefined
+	const encoding = await readPDFObject(document, dictionary.get('Encoding'), signal)
+	const missingWidth = isPDFDictionary(descriptor) ? descriptor.get('MissingWidth') : undefined
+	return {
+		composite: false,
+		widths: {
+			missing: isFiniteNumber(missingWidth) ? missingWidth : 500,
+			codes: new Map(
+				isArray(widths)
+					? widths.flatMap((width, index) =>
+							isFiniteNumber(width) ? [[first + index, width] as const] : [],
+						)
+					: [],
+			),
+			standard: new Map(
+				PDF_HELVETICA_WIDTHS.flatMap((width, code) => (code < 256 ? [[code, width] as const] : [])),
+			),
+		},
+		...mapping,
+		encoding: resolvePDFFontEncoding(encoding === null ? undefined : encoding, program?.encoding),
+		...(program === undefined ? {} : { program }),
+	}
+}
+
+/**
+ * Reads a color space object, resolving the references an `/Indexed` or `/ICCBased` space holds.
+ *
+ * @param document - Document that resolves references and decodes lookup and profile streams
+ * @param value - Color space name, array, or reference
+ * @param signal - Optional abort signal cancelling the reads
+ * @returns The resolved space, with `rgb` for an unknown or absent value
+ *
+ * @example
+ * ```ts
+ * await readPDFColorSpace(document, { category: 'name', value: 'DeviceGray' }) // { category: 'gray' }
+ * ```
+ */
+export async function readPDFColorSpace(
+	document: PDFDocumentInterface,
+	value: PDFObject | undefined,
+	signal?: AbortSignal,
+): Promise<PDFColorSpace> {
+	const resolved = await readPDFObject(document, value, signal)
+	if (isArray(resolved) && resolved.length > 0 && isPDFName(resolved[0])) {
+		const head = resolved[0].value
+		if (head === 'Indexed' || head === 'I') {
+			const base = await readPDFColorSpace(document, resolved[1], signal)
+			const hival = isFiniteNumber(resolved[2])
+				? Math.max(0, Math.min(255, Math.floor(resolved[2])))
+				: 255
+			const lookup = await readPDFObject(document, resolved[3], signal)
+			return {
+				category: 'indexed',
+				base,
+				hival,
+				lookup:
+					lookup instanceof Uint8Array
+						? new Uint8Array(lookup)
+						: isPDFStream(lookup)
+							? document.decode(lookup)
+							: new Uint8Array(0),
+			}
+		}
+		if (head === 'ICCBased') {
+			const profile = await readPDFObject(document, resolved[1], signal)
+			if (isPDFStream(profile)) {
+				const channels = profile.dictionary.get('N')
+				return channels === 1
+					? { category: 'gray' }
+					: channels === 4
+						? { category: 'cmyk' }
+						: { category: 'rgb' }
+			}
+		}
+	}
+	return resolvePDFColorSpace(resolved, (stream) => document.decode(stream))
+}
+
+/**
+ * Reads a resource sub-dictionary such as `/Font` or `/XObject` into its resolved entries.
+ *
+ * @param document - Document that resolves the sub-dictionary and each entry
+ * @param value - Sub-dictionary or reference to one
+ * @param signal - Optional abort signal cancelling the reads
+ * @returns The resource names with their resolved objects, in dictionary order; empty when `value` is no dictionary
+ *
+ * @example
+ * ```ts
+ * const fonts = await readPDFEntries(document, resources.get('Font'))
+ * fonts[0]?.[0] // 'F1'
+ * ```
+ */
+export async function readPDFEntries(
+	document: PDFDocumentInterface,
+	value: PDFObject | undefined,
+	signal?: AbortSignal,
+): Promise<ReadonlyArray<readonly [name: string, value: PDFObject]>> {
+	const dictionary = await readPDFObject(document, value, signal)
+	if (!isPDFDictionary(dictionary)) return []
+	const entries: Array<readonly [name: string, value: PDFObject]> = []
+	for (const [name, entry] of dictionary) {
+		entries.push([name, await readPDFObject(document, entry, signal)])
+	}
+	return entries
+}
+
+/**
+ * Reads the fonts, XObjects, graphics-state dictionaries, and color spaces one resource dictionary names.
+ *
+ * @param document - Document that resolves and decodes the resources
+ * @param resources - Resolved `/Resources` dictionary, or `undefined` for none
+ * @param load - Builds a font program from decoded font file bytes, as {@link readPDFFontProgram} calls it
+ * @param signal - Optional abort signal cancelling the reads
+ * @returns The resource bundle; empty maps when `resources` is `undefined`
+ *
+ * @example
+ * ```ts
+ * const bundle = await readPDFResources(document, await page.resources(), (bytes) => new PDFFontProgram(bytes))
+ * bundle.fonts.has('F1') // true
+ * ```
+ */
+export async function readPDFResources(
+	document: PDFDocumentInterface,
+	resources: PDFDictionary | undefined,
+	load: (bytes: Uint8Array<ArrayBuffer>) => PDFFontProgramInterface,
+	signal?: AbortSignal,
+): Promise<PDFResourceBundle> {
+	const fontEntries = await readPDFEntries(document, resources?.get('Font'), signal)
+	const fonts: Array<readonly [name: string, font: PDFResolvedFont]> = []
+	for (const [name, entry] of fontEntries) {
+		if (isPDFDictionary(entry)) fonts.push([name, await readPDFFont(document, entry, load, signal)])
+	}
+	const xobjects = await readPDFEntries(document, resources?.get('XObject'), signal)
+	const states = await readPDFEntries(document, resources?.get('ExtGState'), signal)
+	const spaceEntries = await readPDFEntries(document, resources?.get('ColorSpace'), signal)
+	const spaces: Array<readonly [name: string, space: PDFColorSpace]> = []
+	for (const [name, entry] of spaceEntries) {
+		spaces.push([name, await readPDFColorSpace(document, entry, signal)])
+	}
+	return {
+		fonts: new Map(fonts),
+		xobjects: new Map(
+			xobjects.flatMap(([name, entry]) => (isPDFStream(entry) ? [[name, entry] as const] : [])),
+		),
+		states: new Map(
+			states.flatMap(([name, entry]) => (isPDFDictionary(entry) ? [[name, entry] as const] : [])),
+		),
+		spaces: new Map(spaces),
+	}
 }

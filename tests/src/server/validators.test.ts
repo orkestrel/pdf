@@ -17,14 +17,14 @@ describe('isPDFNodeJobSource', () => {
 		expect(isPDFNodeJobSource(null)).toBe(false)
 	})
 
-	it('returns false for a hostile getter and a revoked proxy', () => {
+	it('returns false for a throwing getter and a revoked proxy', () => {
 		const revoked = Proxy.revocable({}, {})
 		revoked.revoke()
 		expect(
 			isPDFNodeJobSource({
 				via: 'path',
 				get path(): unknown {
-					throw new Error('hostile path')
+					throw new Error('throwing path')
 				},
 			}),
 		).toBe(false)

@@ -45,7 +45,7 @@ describe('PDFPage', () => {
 			],
 			1,
 		)
-		const doc = await createPDFDocument(pdf, { limits: { objects: 1 } })
+		const doc = await createPDFDocument(pdf, { limits: { contents: 1 } })
 		const page = await doc.page(0)
 		await expect(page.contents()).rejects.toMatchObject({ code: 'LIMIT' })
 	})

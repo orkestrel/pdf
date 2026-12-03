@@ -1,21 +1,27 @@
 import type {
-	PDFCFFFontData,
+	PDFCFFFont,
 	PDFCharstringOutcome,
 	PDFFontProgramInterface,
 	PDFOutline,
 	PDFOutlineSegment,
 	PDFResolvedFont,
-	PDFTrueTypeFontData,
-	PDFType1FontData,
+	PDFTrueTypeFont,
+	PDFType1Font,
 } from '../types.js'
 import { decodeLatin1 } from '@orkestrel/codec'
-import { PDF_GLYPH_NAME_UNICODE, PDF_STANDARD_ENCODING_NAMES } from '../constants.js'
+import { PDF_GLYPH_UNICODES, PDF_STANDARD_ENCODING_NAMES } from '../constants.js'
 import { PDFError } from '../errors.js'
-import { computePDFCFFSubrBias, readPDFTrueTypeCoords, resolvePDFCIDGlyphId } from '../helpers.js'
-import { parsePDFCFFFont, parsePDFTrueTypeFont, parsePDFType1Font } from '../parsers.js'
+import {
+	computePDFCFFSubroutineBias,
+	extractPDFCFFFont,
+	extractPDFTrueTypeFont,
+	extractPDFType1Font,
+	readPDFTrueTypeCoordinates,
+	resolvePDFCIDGlyphId,
+} from '../helpers.js'
 
 /**
- * Parses one embedded TrueType, OpenType, CFF, or Type 1 font program and extracts glyph outlines.
+ * Reads one embedded TrueType, OpenType, CFF, or Type 1 font program and extracts glyph outlines.
  *
  * @remarks
  * Recognizes the program from its leading bytes: an sfnt version tag (`0x00010000`, `true`, `OTTO`)
@@ -29,9 +35,9 @@ import { parsePDFCFFFont, parsePDFTrueTypeFont, parsePDFType1Font } from '../par
  * ```
  */
 export class PDFFontProgram implements PDFFontProgramInterface {
-	readonly #trueType: PDFTrueTypeFontData | undefined
-	readonly #cff: PDFCFFFontData | undefined
-	readonly #type1: PDFType1FontData | undefined
+	readonly #trueType: PDFTrueTypeFont | undefined
+	readonly #cff: PDFCFFFont | undefined
+	readonly #type1: PDFType1Font | undefined
 	readonly #glyphNames: ReadonlyMap<number, string>
 	readonly #standardNames: ReadonlyMap<number, string> = new Map(PDF_STANDARD_ENCODING_NAMES)
 
@@ -42,13 +48,13 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 	 * @throws {@link PDFError} With `UNSUPPORTED` when no font parser accepts the bytes
 	 */
 	constructor(bytes: Uint8Array) {
-		this.#glyphNames = new Map(PDF_GLYPH_NAME_UNICODE.map(([name, code]) => [code, name] as const))
+		this.#glyphNames = new Map([...PDF_GLYPH_UNICODES].map(([name, code]) => [code, name] as const))
 		const tag = decodeLatin1(bytes.subarray(0, 4))
 		const sfnt = tag === '\u0000\u0001\u0000\u0000' || tag === 'true' || tag === 'OTTO'
 		const type1 = bytes[0] === 0x80 || tag.startsWith('%!')
-		this.#trueType = sfnt ? parsePDFTrueTypeFont(bytes) : undefined
-		this.#cff = this.#trueType?.cff ?? (sfnt || type1 ? undefined : parsePDFCFFFont(bytes))
-		this.#type1 = type1 ? parsePDFType1Font(bytes) : undefined
+		this.#trueType = sfnt ? extractPDFTrueTypeFont(bytes) : undefined
+		this.#cff = this.#trueType?.cff ?? (sfnt || type1 ? undefined : extractPDFCFFFont(bytes))
+		this.#type1 = type1 ? extractPDFType1Font(bytes) : undefined
 		if (this.#trueType === undefined && this.#cff === undefined && this.#type1 === undefined) {
 			throw new PDFError(`The ${bytes.length}-byte font program matches no supported format.`, {
 				code: 'UNSUPPORTED',
@@ -79,24 +85,24 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 				return this.#extractTrueTypeOutline(trueType, resolvePDFCIDGlyphId(font, code))
 			const mappedUnicode = font.toUnicode?.get(code)
 			const uni =
-				font.codeToUnicode.get(code) ??
+				font.encoding.unicodes.get(code) ??
 				(mappedUnicode !== undefined && mappedUnicode.length > 0
 					? mappedUnicode.codePointAt(0)
 					: undefined) ??
 				code
 			const gid =
-				trueType.unicodeToGid.get(uni) ??
-				trueType.codeToGid.get(code) ??
-				trueType.unicodeToGid.get(code) ??
+				trueType.gids.unicode.get(uni) ??
+				trueType.gids.code.get(code) ??
+				trueType.gids.unicode.get(code) ??
 				code
 			return this.#extractTrueTypeOutline(trueType, gid)
 		}
 		const type1 = this.#type1
 		if (type1 === undefined) return []
 		const name =
-			font.codeToName.get(code) ??
+			font.encoding.names.get(code) ??
 			type1.encoding.get(code) ??
-			this.#glyphNames.get(font.codeToUnicode.get(code) ?? code) ??
+			this.#glyphNames.get(font.encoding.unicodes.get(code) ?? code) ??
 			this.#standardNames.get(code) ??
 			'.notdef'
 		return this.#extractType1Outline(type1, name)
@@ -104,7 +110,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 
 	// Executes a single CFF Type 2 charstring byte slice, recursively invoking subroutines up to depth 16.
 	#execType2Slice(
-		font: PDFCFFFontData,
+		font: PDFCFFFont,
 		localSubrs: ReadonlyArray<Uint8Array<ArrayBuffer>>,
 		bytes: Uint8Array,
 		initial: readonly number[],
@@ -247,8 +253,8 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 			} else {
 				pos += 1
 				if (b0 === 10 || b0 === 29) {
-					const subrs = b0 === 10 ? localSubrs : font.globalSubrs
-					const sub = subrs[(stack.at(-1) ?? 0) + computePDFCFFSubrBias(subrs.length)]
+					const subrs = b0 === 10 ? localSubrs : font.subroutines.global
+					const sub = subrs[(stack.at(-1) ?? 0) + computePDFCFFSubroutineBias(subrs.length)]
 					stack = stack.slice(0, -1)
 					if (sub !== undefined) {
 						const called = this.#execType2Slice(
@@ -414,14 +420,14 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 	}
 
 	// Executes a CFF Type 2 charstring program into normalized font-space outline segments.
-	#extractCFFOutline(font: PDFCFFFontData, gid: number): PDFOutline {
+	#extractCFFOutline(font: PDFCFFFont, gid: number): PDFOutline {
 		const charBytes = font.charStrings[gid]
 		if (charBytes === undefined) return []
 		const fdIdx = font.fdSelect?.get(gid)
 		const localSubrs =
 			fdIdx !== undefined
-				? (font.fdPrivates[fdIdx]?.localSubrs ?? font.localSubrs)
-				: font.localSubrs
+				? (font.privates[fdIdx]?.subroutines ?? font.subroutines.local)
+				: font.subroutines.local
 		const segments: PDFOutlineSegment[] = []
 		const state = { x: 0, y: 0, open: false, hasWidth: false, nStems: 0 }
 		this.#execType2Slice(font, localSubrs, charBytes, [], segments, state, 0)
@@ -448,7 +454,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 
 	// Executes a Type 1 charstring byte slice into outline segments.
 	#execType1Slice(
-		font: PDFType1FontData,
+		font: PDFType1Font,
 		bytes: Uint8Array,
 		initial: readonly number[],
 		psStack: number[],
@@ -509,7 +515,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 			} else {
 				pos += 1
 				if (b0 === 10) {
-					const sub = font.subrs[stack.at(-1) ?? 0]
+					const sub = font.subroutines[stack.at(-1) ?? 0]
 					stack = stack.slice(0, -1)
 					if (sub !== undefined) {
 						const called = this.#execType1Slice(
@@ -610,7 +616,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 	}
 
 	// Extracts normalized font-space vector outline segments for a Type 1 glyph by name.
-	#extractType1Outline(font: PDFType1FontData, glyphName: string): PDFOutline {
+	#extractType1Outline(font: PDFType1Font, glyphName: string): PDFOutline {
 		const bytes = font.charStrings.get(glyphName)
 		if (bytes === undefined) return []
 		const psStack: number[] = []
@@ -639,35 +645,37 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 	}
 
 	// Resolves a character or CID code to its glyph ID inside a CFF font program.
-	#resolveCFFGlyphId(font: PDFResolvedFont, cff: PDFCFFFontData, code: number): number {
+	#resolveCFFGlyphId(font: PDFResolvedFont, cff: PDFCFFFont, code: number): number {
 		if (font.composite) return resolvePDFCIDGlyphId(font, code)
 		const name =
-			font.codeToName.get(code) ?? this.#glyphNames.get(font.codeToUnicode.get(code) ?? code)
-		if (name !== undefined && cff.nameToGid.has(name)) {
-			return cff.nameToGid.get(name) ?? 0
+			font.encoding.names.get(code) ??
+			this.#glyphNames.get(font.encoding.unicodes.get(code) ?? code)
+		if (name !== undefined && cff.gids.name.has(name)) {
+			return cff.gids.name.get(name) ?? 0
 		}
-		return cff.codeToGid.get(code) ?? code
+		return cff.gids.code.get(code) ?? code
 	}
 
 	// Extracts vector outline segments in 1-em normalized coordinates for a TrueType glyph `gid`.
-	#extractTrueTypeOutline(font: PDFTrueTypeFontData, gid: number, depth = 0): PDFOutline {
-		if (depth > 8 || font.glyfOffset === 0 || font.locaOffset === 0 || gid < 0) return []
-		if (font.numGlyphs > 0 && gid >= font.numGlyphs) return []
+	#extractTrueTypeOutline(font: PDFTrueTypeFont, gid: number, depth = 0): PDFOutline {
+		const { glyf, loca } = font.offsets
+		if (depth > 8 || glyf === 0 || loca === 0 || gid < 0) return []
+		if (font.count > 0 && gid >= font.count) return []
 		const sfnt = font.sfnt
 		const dv = new DataView(sfnt.buffer, sfnt.byteOffset, sfnt.byteLength)
 		const locaEntryBytes = font.indexToLocFormat === 0 ? 2 : 4
-		if (font.locaOffset + (gid + 2) * locaEntryBytes > sfnt.length) return []
+		if (loca + (gid + 2) * locaEntryBytes > sfnt.length) return []
 		const gOff =
 			font.indexToLocFormat === 0
-				? dv.getUint16(font.locaOffset + gid * 2, false) * 2
-				: dv.getUint32(font.locaOffset + gid * 4, false)
+				? dv.getUint16(loca + gid * 2, false) * 2
+				: dv.getUint32(loca + gid * 4, false)
 		const gNext =
 			font.indexToLocFormat === 0
-				? dv.getUint16(font.locaOffset + (gid + 1) * 2, false) * 2
-				: dv.getUint32(font.locaOffset + (gid + 1) * 4, false)
-		if (gNext <= gOff || font.glyfOffset + gOff + 10 > sfnt.length) return []
+				? dv.getUint16(loca + (gid + 1) * 2, false) * 2
+				: dv.getUint32(loca + (gid + 1) * 4, false)
+		if (gNext <= gOff || glyf + gOff + 10 > sfnt.length) return []
 
-		const start = font.glyfOffset + gOff
+		const start = glyf + gOff
 		const numContours = dv.getInt16(start, false)
 		const invEm = 1 / font.unitsPerEm
 		if (numContours < 0) {
@@ -760,8 +768,8 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 			}
 		}
 		if (flags.length < numPts) return []
-		const [xs, ysPos] = readPDFTrueTypeCoords(sfnt, dv, flags, flagsPos, 2, 16, invEm)
-		const [ys] = readPDFTrueTypeCoords(sfnt, dv, flags, ysPos, 4, 32, invEm)
+		const [xs, ysPos] = readPDFTrueTypeCoordinates(sfnt, dv, flags, flagsPos, 2, 16, invEm)
+		const [ys] = readPDFTrueTypeCoordinates(sfnt, dv, flags, ysPos, 4, 32, invEm)
 		const out: PDFOutlineSegment[] = []
 		let first = 0
 		for (let contourIdx = 0; contourIdx < endPts.length; contourIdx += 1) {

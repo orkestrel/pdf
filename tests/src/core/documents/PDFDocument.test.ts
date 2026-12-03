@@ -23,9 +23,9 @@ describe('PDFDocument', () => {
 		expect(doc.count).toBe(1)
 		expect(doc.catalog.get('Type')).toStrictEqual({ category: 'name', value: 'Catalog' })
 		const callsBefore = doc.reads.calls
-		await doc.resolve({ category: 'ref', id: 4, generation: 0 })
+		await doc.resolve({ category: 'reference', id: 4, generation: 0 })
 		const callsAfterFirst = doc.reads.calls
-		await doc.resolve({ category: 'ref', id: 4, generation: 0 })
+		await doc.resolve({ category: 'reference', id: 4, generation: 0 })
 		expect(callsAfterFirst).toBeGreaterThan(callsBefore)
 		expect(doc.reads.calls).toBe(callsAfterFirst)
 	})

@@ -28,7 +28,7 @@ describe('shared PDF test setup builders', () => {
 		expect(await readPDFTextSample(pdf)).toContain('HELLO-PDF')
 	})
 
-	it('builds adversarial cyclic, encrypted, and javascript PDF fixtures', () => {
+	it('builds malformed cyclic, encrypted, and javascript PDF fixtures', () => {
 		expect(new TextDecoder().decode(buildCyclicPrevPDF())).toContain('/Prev')
 		expect(new TextDecoder().decode(buildCyclicPagesPDF())).toContain('/Kids [2 0 R]')
 		expect(new TextDecoder().decode(buildEncryptedPDF())).toContain('/Encrypt')

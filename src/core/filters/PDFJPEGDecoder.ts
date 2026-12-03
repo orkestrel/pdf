@@ -1,4 +1,9 @@
-import type { PDFDecodedImage, PDFJPEGComponent, PDFJPEGHuffmanTable } from '../types.js'
+import type {
+	PDFDecodedImage,
+	PDFJPEGComponent,
+	PDFJPEGDecoderInterface,
+	PDFJPEGHuffmanTable,
+} from '../types.js'
 import { PDF_JPEG_ZIGZAG } from '../constants.js'
 import { PDFError } from '../errors.js'
 import {
@@ -17,7 +22,7 @@ import {
  * decoded.rgb.length === decoded.width * decoded.height * 3 // true
  * ```
  */
-export class PDFJPEGDecoder {
+export class PDFJPEGDecoder implements PDFJPEGDecoderInterface {
 	readonly #bytes: Uint8Array
 	#pos = 0
 	#bitBuf = 0
@@ -57,7 +62,7 @@ export class PDFJPEGDecoder {
 	}
 
 	/**
-	 * Parses JPEG markers, decodes all scans, applies IDCT, upsamples chroma, and outputs RGB24 pixels.
+	 * Reads JPEG markers, decodes all scans, applies IDCT, upsamples chroma, and outputs RGB24 pixels.
 	 *
 	 * @returns Decoded {@link PDFDecodedImage}
 	 * @throws {@link PDFError} With `FORMAT` on invalid markers or truncated data, or `UNSUPPORTED` on arithmetic/12-bit JPEG
@@ -80,8 +85,8 @@ export class PDFJPEGDecoder {
 					const mcuCols = Math.ceil(this.#width / (this.#maxH * 8))
 					const mcuRows = Math.ceil(this.#height / (this.#maxV * 8))
 					for (const comp of this.#components) {
-						const cols = mcuCols * comp.hSample
-						const rows = mcuRows * comp.vSample
+						const cols = mcuCols * comp.sample.horizontal
+						const rows = mcuRows * comp.sample.vertical
 						blockDims.push([cols, rows])
 						coefficients.push(new Int16Array(cols * rows * 64))
 					}
@@ -127,7 +132,7 @@ export class PDFJPEGDecoder {
 					}
 				}
 			}
-			return { plane, planeW, planeH, hSample: comp.hSample, vSample: comp.vSample }
+			return { plane, planeW, planeH, sample: comp.sample }
 		})
 
 		return {
@@ -188,15 +193,16 @@ export class PDFJPEGDecoder {
 			const hv = this.#bytes[at + 1] ?? 0x11
 			return {
 				id: this.#bytes[at] ?? 0,
-				hSample: Math.max(1, Math.min(4, hv >>> 4)),
-				vSample: Math.max(1, Math.min(4, hv & 0x0f)),
+				sample: {
+					horizontal: Math.max(1, Math.min(4, hv >>> 4)),
+					vertical: Math.max(1, Math.min(4, hv & 0x0f)),
+				},
 				quantizer: this.#bytes[at + 2] ?? 0,
-				dcTable: 0,
-				acTable: 0,
+				tables: { dc: 0, ac: 0 },
 			}
 		})
-		this.#maxH = Math.max(1, ...this.#components.map((comp) => comp.hSample))
-		this.#maxV = Math.max(1, ...this.#components.map((comp) => comp.vSample))
+		this.#maxH = Math.max(1, ...this.#components.map((comp) => comp.sample.horizontal))
+		this.#maxV = Math.max(1, ...this.#components.map((comp) => comp.sample.vertical))
 		this.#pos = end
 	}
 
@@ -306,8 +312,7 @@ export class PDFJPEGDecoder {
 				if (existing !== undefined) {
 					this.#components[compIdx] = {
 						...existing,
-						dcTable: sel >>> 4,
-						acTable: sel & 0x0f,
+						tables: { dc: sel >>> 4, ac: sel & 0x0f },
 					}
 				}
 				scanIndices.push(compIdx)
@@ -331,8 +336,8 @@ export class PDFJPEGDecoder {
 			const dims = blockDims[compIdx]
 			const coeffs = coefficients[compIdx]
 			if (comp === undefined || dims === undefined || coeffs === undefined) return
-			const blocksX = Math.ceil((this.#width * comp.hSample) / (this.#maxH * 8))
-			const blocksY = Math.ceil((this.#height * comp.vSample) / (this.#maxV * 8))
+			const blocksX = Math.ceil((this.#width * comp.sample.horizontal) / (this.#maxH * 8))
+			const blocksY = Math.ceil((this.#height * comp.sample.vertical) / (this.#maxV * 8))
 			for (let by = 0; by < blocksY; by += 1) {
 				for (let bx = 0; bx < blocksX; bx += 1) {
 					this.#checkRestart(dcPreds)
@@ -353,12 +358,12 @@ export class PDFJPEGDecoder {
 					const dims = blockDims[compIdx]
 					const coeffs = coefficients[compIdx]
 					if (comp === undefined || dims === undefined || coeffs === undefined) continue
-					const hRun = scanIndices.length === 1 ? 1 : comp.hSample
-					const vRun = scanIndices.length === 1 ? 1 : comp.vSample
+					const hRun = scanIndices.length === 1 ? 1 : comp.sample.horizontal
+					const vRun = scanIndices.length === 1 ? 1 : comp.sample.vertical
 					for (let vy = 0; vy < vRun; vy += 1) {
 						for (let hx = 0; hx < hRun; hx += 1) {
-							const bx = mx * comp.hSample + hx
-							const by = my * comp.vSample + vy
+							const bx = mx * comp.sample.horizontal + hx
+							const by = my * comp.sample.vertical + vy
 							const offset = (by * dims[0] + bx) * 64
 							if (this.#progressive) {
 								this.#decodeProgBlock(comp, compIdx, coeffs, offset, ss, se, ah, al, dcPreds)
@@ -445,9 +450,9 @@ export class PDFJPEGDecoder {
 			code = (code << 1) | (this.#bitBuf >>> 31)
 			this.#bitBuf = (this.#bitBuf << 1) >>> 0
 			this.#bitCount = Math.max(0, this.#bitCount - 1)
-			const maxC = table.maxCode[bits] ?? -1
+			const maxC = table.limits[bits] ?? -1
 			if (maxC >= 0 && code <= maxC) {
-				const idx = (table.valOffset[bits] ?? 0) + code
+				const idx = (table.offsets[bits] ?? 0) + code
 				return table.values[idx] ?? 0
 			}
 		}
@@ -461,8 +466,8 @@ export class PDFJPEGDecoder {
 		offset: number,
 		dcPreds: Int32Array,
 	): void {
-		const dcTable = this.#dcTables[comp.dcTable]
-		const acTable = this.#acTables[comp.acTable]
+		const dcTable = this.#dcTables[comp.tables.dc]
+		const acTable = this.#acTables[comp.tables.ac]
 		const dcBits = this.#decodeHuffman(dcTable)
 		const dcDiff = dcBits > 0 ? extendPDFJPEGValue(this.#readBits(dcBits), dcBits) : 0
 		const dcVal = (dcPreds[compIdx] ?? 0) + dcDiff
@@ -501,7 +506,7 @@ export class PDFJPEGDecoder {
 	): void {
 		if (ss === 0) {
 			if (ah === 0) {
-				const bits = this.#decodeHuffman(this.#dcTables[comp.dcTable])
+				const bits = this.#decodeHuffman(this.#dcTables[comp.tables.dc])
 				const diff = bits > 0 ? extendPDFJPEGValue(this.#readBits(bits), bits) : 0
 				const val = (dcPreds[compIdx] ?? 0) + diff
 				dcPreds[compIdx] = val
@@ -511,7 +516,7 @@ export class PDFJPEGDecoder {
 			}
 			return
 		}
-		const acTable = this.#acTables[comp.acTable]
+		const acTable = this.#acTables[comp.tables.ac]
 		if (ah === 0) {
 			if (this.#eobRun > 0) {
 				this.#eobRun -= 1
@@ -591,8 +596,7 @@ export class PDFJPEGDecoder {
 			readonly plane: Uint8Array
 			readonly planeW: number
 			readonly planeH: number
-			readonly hSample: number
-			readonly vSample: number
+			readonly sample: PDFJPEGComponent['sample']
 		}>,
 	): Uint8Array<ArrayBuffer> {
 		const w = this.#width
@@ -622,14 +626,14 @@ export class PDFJPEGDecoder {
 				this.#components[2]?.id === 66)
 		const isCMYK = planes.length === 4
 		const p3 = planes[3]
-		const sx0 = p0.hSample / this.#maxH
-		const sy0 = p0.vSample / this.#maxV
-		const sx1 = p1.hSample / this.#maxH
-		const sy1 = p1.vSample / this.#maxV
-		const sx2 = p2.hSample / this.#maxH
-		const sy2 = p2.vSample / this.#maxV
-		const sx3 = p3 !== undefined ? p3.hSample / this.#maxH : 1
-		const sy3 = p3 !== undefined ? p3.vSample / this.#maxV : 1
+		const sx0 = p0.sample.horizontal / this.#maxH
+		const sy0 = p0.sample.vertical / this.#maxV
+		const sx1 = p1.sample.horizontal / this.#maxH
+		const sy1 = p1.sample.vertical / this.#maxV
+		const sx2 = p2.sample.horizontal / this.#maxH
+		const sy2 = p2.sample.vertical / this.#maxV
+		const sx3 = p3 !== undefined ? p3.sample.horizontal / this.#maxH : 1
+		const sy3 = p3 !== undefined ? p3.sample.vertical / this.#maxV : 1
 
 		for (let y = 0; y < h; y += 1) {
 			const y0 = Math.floor(y * sy0) * p0.planeW

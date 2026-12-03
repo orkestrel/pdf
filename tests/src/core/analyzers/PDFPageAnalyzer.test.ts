@@ -4,7 +4,7 @@ import {
 	createPDFPageAnalyzer,
 	inferPDFPageCategory,
 	isPDFError,
-	PDF_MAX_FORM_DEPTH,
+	PDF_FORM_DEPTH_LIMIT,
 	PDFPageAnalyzer,
 	renderPDFText,
 } from '@src/core'
@@ -187,7 +187,7 @@ describe('PDFPageAnalyzer', () => {
 		const box = (await form.text()).blocks[0]?.box
 		expect(box?.[0]).toBeCloseTo(10)
 		const loop = await createPDFPageAnalyzer(await document.page(6)).profile()
-		expect(loop.paths).toBe(PDF_MAX_FORM_DEPTH)
+		expect(loop.paths).toBe(PDF_FORM_DEPTH_LIMIT)
 	})
 
 	it('keeps content stream order across a form XObject and reads an indirect /Matrix', async () => {

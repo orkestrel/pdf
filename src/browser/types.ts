@@ -41,7 +41,7 @@ export type PDFWebJob = PDFJob<PDFWebJobSource>
  *
  * @remarks
  * `script` names a module that calls {@link servePDFWebWorker}. `grace` defaults to
- * {@link PDF_WEB_WORKER_GRACE}.
+ * {@link PDF_WORKER_GRACE}.
  *
  * @example
  * ```ts

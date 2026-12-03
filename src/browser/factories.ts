@@ -1,9 +1,8 @@
 import type { PDFJobOutcome } from '@src/core'
 import type { QueueInterface } from '@orkestrel/queue'
 import type { PDFBlobSourceOptions, PDFWebJob, PDFWebWorkerOptions } from './types.js'
-import { isPDFJobOutcome } from '@src/core'
+import { isPDFJobOutcome, PDF_WORKER_GRACE } from '@src/core'
 import { createWebWorker } from '@orkestrel/worker/browser'
-import { PDF_WEB_WORKER_GRACE } from './constants.js'
 import { PDFBlobSource } from './sources/PDFBlobSource.js'
 import { isPDFWebJob } from './validators.js'
 
@@ -31,7 +30,7 @@ export function createPDFBlobSource(blob: Blob, options?: PDFBlobSourceOptions):
  * Each job and each reply crosses the worker boundary through the {@link isPDFWebJob} and
  * {@link isPDFJobOutcome} guards. A job's bytes are copied, never transferred, so one caller
  * `Uint8Array` can feed concurrent jobs intact. An aborted or timed-out job terminates its worker
- * when it does not answer within `grace`. Default `grace`: {@link PDF_WEB_WORKER_GRACE}.
+ * when it does not answer within `grace`. Default `grace`: {@link PDF_WORKER_GRACE}.
  *
  * @param options - Worker script, concurrency, retries, timeout, grace, and queue hooks
  * @returns A queue whose `enqueue` resolves each job's result or refusal
@@ -46,10 +45,11 @@ export function createPDFBlobSource(blob: Blob, options?: PDFBlobSourceOptions):
 export function createPDFWebWorker(
 	options: PDFWebWorkerOptions,
 ): QueueInterface<PDFWebJob, PDFJobOutcome> {
+	const { grace = PDF_WORKER_GRACE } = options
 	return createWebWorker<PDFWebJob, PDFJobOutcome>({
 		...options,
 		input: isPDFWebJob,
 		result: isPDFJobOutcome,
-		grace: options.grace ?? PDF_WEB_WORKER_GRACE,
+		grace,
 	})
 }

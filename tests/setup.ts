@@ -1,6 +1,6 @@
 import type { PDFObject, PDFSourceInput, PDFSourceInterface, PDFStream } from '@src/core'
 import { encodeUTF8 } from '@orkestrel/codec'
-import { createPDFDocument, PDF_DEFAULT_LIMITS, PDFInflater } from '@src/core'
+import { createPDFDocument, PDF_DEFAULT_LIMIT_POLICY, PDFStreamDecoder } from '@src/core'
 
 export interface PDFFixtureObject {
 	readonly id: number
@@ -727,7 +727,9 @@ export function decodeRGB24PNGForTest(png: Uint8Array): {
 		pos += 12 + len
 		if (tag === 'IEND') break
 	}
-	const raw = new PDFInflater({ ...PDF_DEFAULT_LIMITS.stream, ratio: 10_000 }).decode({
+	const raw = new PDFStreamDecoder({
+		limits: { ...PDF_DEFAULT_LIMIT_POLICY.stream, ratio: 10_000 },
+	}).decode({
 		category: 'stream',
 		dictionary: new Map([['Filter', { category: 'name', value: 'FlateDecode' }]]),
 		raw: new Uint8Array(joinPDFBytes(idatParts)),

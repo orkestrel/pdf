@@ -92,40 +92,38 @@ export interface PDFHTTPSourceOptions {
 /**
  * Configures creation of an HTTP range byte source probed through a `bytes=0-0` request.
  *
+ * @remarks
+ * Takes every {@link PDFHTTPSourceOptions} setting but `size`, which the probe reads, plus the
+ * `signal` that cancels the probe request.
+ *
  * @example
  * ```ts
- * const options: PDFHTTPSourceInput = { headers: { authorization: 'Bearer token' } }
+ * const input: PDFHTTPSourceInput = { headers: { authorization: 'Bearer token' } }
  * ```
  */
-export interface PDFHTTPSourceInput {
-	/** Limits the maximum bytes requested per HTTP range request. */
-	readonly piece?: number
-	/** Supplies extra HTTP request headers merged with `Range`. */
-	readonly headers?: Readonly<Record<string, string>>
-	/** Supplies a custom `fetch` implementation. */
-	readonly fetch?: typeof fetch
+export type PDFHTTPSourceInput = Omit<PDFHTTPSourceOptions, 'size'> & {
 	/** Cancels the initial probe request when aborted. */
 	readonly signal?: AbortSignal
 }
 
 /**
- * Configures safety caps enforced while opening, parsing, and decoding a PDF document.
+ * Holds the safety caps enforced while opening, parsing, and decoding a PDF document.
  *
  * @remarks
  * `stream.bytes` caps decoded stream output, `stream.ratio` caps the decoded-to-encoded expansion
  * ratio, and `stream.floor` is the decoded size below which the ratio cap never refuses. `hops` caps
  * followed `/Prev` cross-reference sections, `depth.pages` caps `/Pages` tree nesting,
  * `depth.objects` caps array and dictionary nesting, `extent` caps `/MediaBox` and `/CropBox` width
- * or height in points, `objects` caps `/Contents` streams per page, and `cache` caps cached indirect
- * objects.
+ * or height in points, `contents` caps `/Contents` streams per page, and `cache` caps cached
+ * indirect objects.
  *
  * @example
  * ```ts
- * const limits: PDFLimits = PDF_DEFAULT_LIMITS
+ * const limits: PDFLimitPolicy = PDF_DEFAULT_LIMIT_POLICY
  * limits.stream.bytes // 67108864
  * ```
  */
-export interface PDFLimits {
+export interface PDFLimitPolicy {
 	/** Holds the stream decompression caps. */
 	readonly stream: {
 		readonly bytes: number
@@ -141,33 +139,46 @@ export interface PDFLimits {
 	}
 	/** Caps the width or height of `/MediaBox` and `/CropBox` in points. */
 	readonly extent: number
-	/** Caps the number of content streams resolved per page. */
-	readonly objects: number
+	/** Caps the number of content streams resolved per page (mirrors PDF `/Contents`). */
+	readonly contents: number
 	/** Caps the number of cached indirect objects in the document cache. */
 	readonly cache: number
 }
 
 /**
- * Overrides any subset of {@link PDFLimits}, nested groups included.
+ * Overrides any subset of {@link PDFLimitPolicy}, nested groups included.
  *
  * @example
  * ```ts
- * const input: PDFLimitsInput = { stream: { bytes: 1_048_576 }, extent: 10_000 }
+ * const input: PDFLimitInput = { stream: { bytes: 1_048_576 }, extent: 10_000 }
  * ```
  */
-export interface PDFLimitsInput {
+export interface PDFLimitInput {
 	/** Overrides any stream decompression cap. */
-	readonly stream?: Partial<PDFLimits['stream']>
+	readonly stream?: Partial<PDFLimitPolicy['stream']>
 	/** Overrides the `/Prev` hop cap. */
 	readonly hops?: number
 	/** Overrides any nesting cap. */
-	readonly depth?: Partial<PDFLimits['depth']>
+	readonly depth?: Partial<PDFLimitPolicy['depth']>
 	/** Overrides the page box extent cap. */
 	readonly extent?: number
 	/** Overrides the per-page content stream cap. */
-	readonly objects?: number
+	readonly contents?: number
 	/** Overrides the object cache cap. */
 	readonly cache?: number
+}
+
+/**
+ * Configures a stream decoder with the decompression caps it enforces.
+ *
+ * @example
+ * ```ts
+ * const options: PDFStreamDecoderOptions = { limits: PDF_DEFAULT_LIMIT_POLICY.stream }
+ * ```
+ */
+export interface PDFStreamDecoderOptions {
+	/** Holds the output byte cap, expansion ratio cap, and small-stream floor. */
+	readonly limits: PDFLimitPolicy['stream']
 }
 
 /**
@@ -175,12 +186,12 @@ export interface PDFLimitsInput {
  *
  * @example
  * ```ts
- * const inflater: PDFInflaterInterface = new PDFInflater(PDF_DEFAULT_LIMITS.stream)
+ * const decoder: PDFStreamDecoderInterface = new PDFStreamDecoder({ limits: PDF_DEFAULT_LIMIT_POLICY.stream })
  * ```
  */
-export interface PDFInflaterInterface {
+export interface PDFStreamDecoderInterface {
 	/** Holds the decompression caps this decoder enforces. */
-	readonly limits: PDFLimits['stream']
+	readonly limits: PDFLimitPolicy['stream']
 	/**
 	 * Decodes a stream through its `/Filter` pipeline and `/DecodeParms` predictors.
 	 *
@@ -191,14 +202,32 @@ export interface PDFInflaterInterface {
 }
 
 /**
+ * Defines a baseline and progressive JPEG decoder bound to one `DCTDecode` byte stream.
+ *
+ * @example
+ * ```ts
+ * const decoder: PDFJPEGDecoderInterface = new PDFJPEGDecoder(jpegBytes)
+ * const image = decoder.decode()
+ * ```
+ */
+export interface PDFJPEGDecoderInterface {
+	/**
+	 * Decodes the JPEG stream into RGB24 samples.
+	 *
+	 * @returns The decoded image
+	 */
+	decode(): PDFDecodedImage
+}
+
+/**
  * Mirrors PDF stream `/DecodeParms` settings used by predictors and LZW filters.
  *
  * @example
  * ```ts
- * const parms: PDFDecodeParms = { predictor: 12, colors: 3, bitsPerComponent: 8, columns: 128 }
+ * const policy: PDFDecodePolicy = { predictor: 12, colors: 3, bitsPerComponent: 8, columns: 128 }
  * ```
  */
-export interface PDFDecodeParms {
+export interface PDFDecodePolicy {
 	/** Mirrors `/Predictor` (1 = none, 2 = TIFF, 10-15 = PNG). */
 	readonly predictor?: number
 	/** Mirrors `/Colors` (channels per sample). */
@@ -241,12 +270,12 @@ export interface PDFName {
  *
  * @example
  * ```ts
- * const ref: PDFRef = { category: 'ref', id: 3, generation: 0 }
+ * const reference: PDFReference = { category: 'reference', id: 3, generation: 0 }
  * ```
  */
-export interface PDFRef {
+export interface PDFReference {
 	/** Discriminates indirect references from other object variants. */
-	readonly category: 'ref'
+	readonly category: 'reference'
 	/** Holds the non-negative indirect object number. */
 	readonly id: number
 	/** Holds the non-negative generation number. */
@@ -258,10 +287,10 @@ export interface PDFRef {
  *
  * @example
  * ```ts
- * const dictionary: PDFDict = new Map([['Count', 1]])
+ * const dictionary: PDFDictionary = new Map([['Count', 1]])
  * ```
  */
-export type PDFDict = ReadonlyMap<string, PDFObject>
+export type PDFDictionary = ReadonlyMap<string, PDFObject>
 
 /**
  * Represents a PDF stream holding its dictionary and encoded payload bytes.
@@ -275,7 +304,7 @@ export interface PDFStream {
 	/** Discriminates PDF streams from other object variants. */
 	readonly category: 'stream'
 	/** Holds the stream dictionary. */
-	readonly dictionary: PDFDict
+	readonly dictionary: PDFDictionary
 	/** Holds the raw encoded stream payload bytes. */
 	readonly raw: Uint8Array<ArrayBuffer>
 }
@@ -294,20 +323,20 @@ export type PDFObject =
 	| number
 	| Uint8Array<ArrayBuffer>
 	| PDFName
-	| PDFRef
-	| PDFDict
+	| PDFReference
+	| PDFDictionary
 	| PDFStream
 	| readonly PDFObject[]
 
 /**
- * Reports byte-read efficiency metrics recorded for an opened PDF document.
+ * Reports the byte-read profile recorded for an opened PDF document.
  *
  * @example
  * ```ts
  * const fraction = document.reads.fraction
  * ```
  */
-export interface PDFReadMetrics {
+export interface PDFReadProfile {
 	/** Holds the total number of `source.read` calls issued. */
 	readonly calls: number
 	/** Holds the total number of bytes fetched from `source`. */
@@ -319,6 +348,21 @@ export interface PDFReadMetrics {
 }
 
 /**
+ * Defines a byte source that records the profile of every read it forwards.
+ *
+ * @example
+ * ```ts
+ * const metered: PDFMeteredSourceInterface = new PDFMeteredSource(createPDFMemorySource(bytes))
+ * await metered.read(0, 8)
+ * metered.profile.calls // 1
+ * ```
+ */
+export interface PDFMeteredSourceInterface extends PDFSourceInterface {
+	/** Holds a snapshot of the cumulative read profile. */
+	readonly profile: PDFReadProfile
+}
+
+/**
  * Configures a PDF document's safety caps and the signal that cancels opening it.
  *
  * @example
@@ -327,8 +371,8 @@ export interface PDFReadMetrics {
  * ```
  */
 export interface PDFDocumentOptions {
-	/** Overrides any subset of {@link PDF_DEFAULT_LIMITS}. */
-	readonly limits?: PDFLimitsInput
+	/** Overrides any subset of {@link PDF_DEFAULT_LIMIT_POLICY}. */
+	readonly limits?: PDFLimitInput
 	/** Cancels opening when aborted. */
 	readonly signal?: AbortSignal
 }
@@ -338,14 +382,14 @@ export interface PDFDocumentOptions {
  *
  * @example
  * ```ts
- * const options: PDFPageOptions = { index: 0, reference: { category: 'ref', id: 3, generation: 0 }, mediaBox: [0, 0, 612, 792], cropBox: [0, 0, 612, 792], rotate: 0, dictionary: new Map(), limits: PDF_DEFAULT_LIMITS }
+ * const options: PDFPageOptions = { index: 0, reference: { category: 'reference', id: 3, generation: 0 }, mediaBox: [0, 0, 612, 792], cropBox: [0, 0, 612, 792], rotate: 0, dictionary: new Map(), limits: PDF_DEFAULT_LIMIT_POLICY }
  * ```
  */
 export interface PDFPageOptions {
 	/** Holds the zero-based page index. */
 	readonly index: number
 	/** Holds the indirect page reference. */
-	readonly reference: PDFRef
+	readonly reference: PDFReference
 	/** Holds the resolved `/MediaBox` (mirrors PDF `/MediaBox`). */
 	readonly mediaBox: PDFBox
 	/** Holds the resolved `/CropBox` clipped to `/MediaBox` (mirrors PDF `/CropBox`). */
@@ -353,11 +397,11 @@ export interface PDFPageOptions {
 	/** Holds the normalized rotation in degrees. */
 	readonly rotate: number
 	/** Holds the page dictionary. */
-	readonly dictionary: PDFDict
+	readonly dictionary: PDFDictionary
 	/** Holds the inherited `/Resources` fallback used when the page omits `/Resources`. */
 	readonly resources?: PDFObject
 	/** Holds the document safety caps applied to the page's content streams. */
-	readonly limits: PDFLimits
+	readonly limits: PDFLimitPolicy
 }
 
 /**
@@ -375,7 +419,7 @@ export interface PDFPageInterface {
 	/** Holds the one-based page number. */
 	readonly number: number
 	/** Holds the indirect reference to the page dictionary. */
-	readonly reference: PDFRef
+	readonly reference: PDFReference
 	/** Holds the resolved `/MediaBox` in points (mirrors PDF `/MediaBox`). */
 	readonly mediaBox: PDFBox
 	/** Holds the effective `/CropBox` clipped to `/MediaBox` in points (mirrors PDF `/CropBox`). */
@@ -387,7 +431,7 @@ export interface PDFPageInterface {
 	/** Holds the normalized page rotation (`0`, `90`, `180`, or `270`). */
 	readonly rotate: number
 	/** Holds the raw page dictionary. */
-	readonly dictionary: PDFDict
+	readonly dictionary: PDFDictionary
 	/** Holds the owning PDF document used to resolve indirect resources and streams. */
 	readonly document: PDFDocumentInterface
 	/**
@@ -396,7 +440,7 @@ export interface PDFPageInterface {
 	 * @param signal - Optional abort signal cancelling the read
 	 * @returns The resolved `/Resources` dictionary, or `undefined` when absent
 	 */
-	resources(signal?: AbortSignal): Promise<PDFDict | undefined>
+	resources(signal?: AbortSignal): Promise<PDFDictionary | undefined>
 	/**
 	 * Resolves and decodes all `/Contents` streams for this page in order.
 	 *
@@ -427,11 +471,11 @@ export interface PDFDocumentInterface {
 	/** Holds the declared page count from the `/Pages` root. */
 	readonly count: number
 	/** Holds the primary trailer dictionary. */
-	readonly trailer: PDFDict
+	readonly trailer: PDFDictionary
 	/** Holds the resolved `/Root` catalog dictionary. */
-	readonly catalog: PDFDict
-	/** Holds cumulative random-access read metrics for this document. */
-	readonly reads: PDFReadMetrics
+	readonly catalog: PDFDictionary
+	/** Holds the cumulative random-access read profile of this document. */
+	readonly reads: PDFReadProfile
 	/**
 	 * Lazily traverses `/Pages` to resolve the page at zero-based `index`.
 	 *
@@ -443,11 +487,11 @@ export interface PDFDocumentInterface {
 	/**
 	 * Resolves an indirect reference, reading from source or `/ObjStm` on demand.
 	 *
-	 * @param ref - Indirect object reference to resolve
+	 * @param reference - Indirect object reference to resolve
 	 * @param signal - Optional abort signal cancelling the read
 	 * @returns The resolved object, or `null` for free or missing entries
 	 */
-	resolve(ref: PDFRef, signal?: AbortSignal): Promise<PDFObject>
+	resolve(reference: PDFReference, signal?: AbortSignal): Promise<PDFObject>
 	/**
 	 * Decodes a PDF stream through its `/Filter` pipeline and `/DecodeParms` predictors.
 	 *
@@ -487,18 +531,18 @@ export type PDFXRefEntry =
  *
  * @example
  * ```ts
- * const state: PDFDocumentState = { version: '1.7', trailer: new Map(), catalog: new Map(), pages: { category: 'ref', id: 2, generation: 0 }, count: 1 }
+ * const state: PDFDocumentState = { version: '1.7', trailer: new Map(), catalog: new Map(), pages: { category: 'reference', id: 2, generation: 0 }, count: 1 }
  * ```
  */
 export interface PDFDocumentState {
 	/** Holds the header version string. */
 	readonly version: string
 	/** Holds the primary trailer dictionary. */
-	readonly trailer: PDFDict
+	readonly trailer: PDFDictionary
 	/** Holds the resolved `/Root` catalog dictionary. */
-	readonly catalog: PDFDict
+	readonly catalog: PDFDictionary
 	/** Holds the reference to the `/Pages` root node. */
-	readonly pages: PDFRef
+	readonly pages: PDFReference
 	/** Holds the declared page count. */
 	readonly count: number
 }
@@ -529,14 +573,14 @@ export interface PDFIndirectObjectResult {
  *
  * @example
  * ```ts
- * const start: PDFDashStart = { index: 0, remaining: 3 }
+ * const start: PDFDashStart = { index: 0, left: 3 }
  * ```
  */
 export interface PDFDashStart {
 	/** Holds the index of the pattern slot the phase falls in. */
 	readonly index: number
 	/** Holds the length left in that slot after the phase. */
-	readonly remaining: number
+	readonly left: number
 }
 
 /**
@@ -551,7 +595,7 @@ export interface PDFXRefSection {
 	/** Holds the section's entries keyed by object number. */
 	readonly entries: ReadonlyMap<number, PDFXRefEntry>
 	/** Holds the trailer dictionary that follows or carries the section. */
-	readonly trailer: PDFDict
+	readonly trailer: PDFDictionary
 }
 
 /**
@@ -563,9 +607,9 @@ export interface PDFXRefSection {
  * ```
  */
 export interface PDFPageInherited {
-	/** Holds the nearest inherited `/MediaBox`. */
+	/** Holds the nearest inherited `/MediaBox` (mirrors PDF `/MediaBox`). */
 	readonly mediaBox?: PDFBox
-	/** Holds the nearest inherited `/CropBox`. */
+	/** Holds the nearest inherited `/CropBox` (mirrors PDF `/CropBox`). */
 	readonly cropBox?: PDFBox
 	/** Holds the nearest inherited `/Rotate`. */
 	readonly rotate?: number
@@ -634,10 +678,10 @@ export interface PDFGrid {
  *
  * @example
  * ```ts
- * const options: PDFRenderOptions = { preset: 'dense', rows: 64 }
+ * const input: PDFPageRendererInput = { preset: 'dense', rows: 64 }
  * ```
  */
-export interface PDFRenderOptions extends PDFGridOptions {
+export interface PDFPageRendererInput extends PDFGridOptions {
 	/** Sets the number of pixel rows rendered per strip window. Default: `64`. */
 	readonly rows?: number
 }
@@ -688,7 +732,7 @@ export interface PDFPageRendererInterface {
 	 */
 	render(signal?: AbortSignal): Promise<PDFRasterResult>
 	/**
-	 * Extracts the one dominant image of a scanned page, keeping eligible JPEG bytes unencoded.
+	 * Extracts the one dominant image of a scanned page without re-encoding eligible JPEG bytes.
 	 *
 	 * @param signal - Optional abort signal cancelling reads and decoding
 	 * @returns The scanned image, or `undefined` when the page holds text, vector art, or several images
@@ -746,24 +790,24 @@ export interface PDFRasterResult {
  * Holds the extracted image of a single-image scanned PDF page.
  *
  * @remarks
- * The `'jpeg'` member carries the page's `DCTDecode` bytes unencoded beside their decoded pixels; the
- * `'decoded'` member carries pixels rendered at the image's native resolution.
+ * The `'jpeg'` member carries the original DCTDecode JPEG bytes beside their decoded pixels; the
+ * `'raw'` member carries pixels rendered at the image's native resolution.
  *
  * @example
  * ```ts
- * if (scanned?.encoding === 'jpeg') console.log(scanned.jpeg.length)
+ * if (scanned?.format === 'jpeg') console.log(scanned.jpeg.length)
  * ```
  */
 export type PDFScannedImage =
 	| {
-			readonly encoding: 'jpeg'
+			readonly format: 'jpeg'
 			readonly width: number
 			readonly height: number
 			readonly pixels: Uint8Array<ArrayBuffer>
 			readonly jpeg: Uint8Array<ArrayBuffer>
 	  }
 	| {
-			readonly encoding: 'decoded'
+			readonly format: 'raw'
 			readonly width: number
 			readonly height: number
 			readonly pixels: Uint8Array<ArrayBuffer>
@@ -840,12 +884,12 @@ export type PDFContour = readonly PDFPoint[]
  *
  * @example
  * ```ts
- * const dash: PDFDashedContour = { poly: [[0, 0], [3, 0]], closed: false }
+ * const dash: PDFDashedContour = { points: [[0, 0], [3, 0]], closed: false }
  * ```
  */
 export interface PDFDashedContour {
 	/** Holds the polyline points the dash follows. */
-	readonly poly: PDFContour
+	readonly points: PDFContour
 	/** Holds whether the polyline joins its last point back to its first. */
 	readonly closed: boolean
 }
@@ -932,10 +976,10 @@ export type PDFColorSpace =
  *
  * @example
  * ```ts
- * const decode: PDFStreamDecoder = (stream) => stream.raw
+ * const decode: PDFStreamDecodeFunction = (stream) => stream.raw
  * ```
  */
-export type PDFStreamDecoder = (stream: PDFStream) => Uint8Array<ArrayBuffer>
+export type PDFStreamDecodeFunction = (stream: PDFStream) => Uint8Array<ArrayBuffer>
 
 /**
  * Describes a decoded soft-mask sample grid that scales onto an image's alpha channel.
@@ -953,7 +997,7 @@ export interface PDFImageMask {
 	/** Holds one 8-bit alpha sample per mask pixel, row-major. */
 	readonly samples: Uint8Array
 	/** If `true`, any non-zero sample is fully opaque; if `false` or absent, the sample is the alpha. */
-	readonly binaryMask?: boolean
+	readonly binary?: boolean
 }
 
 /**
@@ -964,20 +1008,20 @@ export interface PDFImageMask {
  * const bundle: PDFResourceBundle = {
  * 	fonts: new Map(),
  * 	xobjects: new Map(),
- * 	extGStates: new Map(),
- * 	colorSpaces: new Map(),
+ * 	states: new Map(),
+ * 	spaces: new Map(),
  * }
  * ```
  */
 export interface PDFResourceBundle {
-	/** Maps resource names to resolved fonts. */
+	/** Maps resource names to resolved fonts (mirrors PDF `/Font`). */
 	readonly fonts: ReadonlyMap<string, PDFResolvedFont>
-	/** Maps resource names to XObject streams. */
+	/** Maps resource names to XObject streams (mirrors PDF `/XObject`). */
 	readonly xobjects: ReadonlyMap<string, PDFStream>
-	/** Maps resource names to `/ExtGState` dictionaries. */
-	readonly extGStates: ReadonlyMap<string, PDFDict>
-	/** Maps resource names to parsed color spaces. */
-	readonly colorSpaces: ReadonlyMap<string, PDFColorSpace>
+	/** Maps resource names to graphics-state dictionaries (mirrors PDF `/ExtGState`). */
+	readonly states: ReadonlyMap<string, PDFDictionary>
+	/** Maps resource names to parsed color spaces (mirrors PDF `/ColorSpace`). */
+	readonly spaces: ReadonlyMap<string, PDFColorSpace>
 }
 
 /**
@@ -1022,10 +1066,10 @@ export type PDFContentToken =
 	| { readonly category: 'number'; readonly value: number }
 	| { readonly category: 'bytes'; readonly value: Uint8Array<ArrayBuffer> }
 	| { readonly category: 'array'; readonly value: readonly PDFContentToken[] }
-	| { readonly category: 'dictionary'; readonly value: PDFDict }
+	| { readonly category: 'dictionary'; readonly value: PDFDictionary }
 	| {
 			readonly category: 'image'
-			readonly dictionary: PDFDict
+			readonly dictionary: PDFDictionary
 			readonly raw: Uint8Array<ArrayBuffer>
 	  }
 
@@ -1059,7 +1103,7 @@ export type PDFFillRule = 'nonzero' | 'evenodd'
  *
  * @example
  * ```ts
- * const clip: PDFClipRegion = { contours: [], rule: 'nonzero', bounds: [0, 0, 100, 100], rect: [0, 0, 100, 100] }
+ * const clip: PDFClipRegion = { contours: [], rule: 'nonzero', bounds: [0, 0, 100, 100], rectangle: [0, 0, 100, 100] }
  * ```
  */
 export interface PDFClipRegion {
@@ -1070,7 +1114,7 @@ export interface PDFClipRegion {
 	/** Holds the pixel bounds `[x0, y0, x1, y1]` of the clip contours. */
 	readonly bounds: PDFBox
 	/** Holds exact axis-aligned bounds when the clip is a simple rectangle. */
-	readonly rect?: PDFBox
+	readonly rectangle?: PDFBox
 }
 
 /**
@@ -1131,36 +1175,31 @@ export interface PDFFontProgramInterface {
 }
 
 /**
- * Holds parsed TrueType/OpenType SFNT font tables needed for glyph outline and width extraction.
+ * Holds the parsed TrueType/OpenType SFNT tables glyph outline extraction reads.
  *
  * @example
  * ```ts
- * const data: Partial<PDFTrueTypeFontData> = { unitsPerEm: 1000 }
+ * const font: Partial<PDFTrueTypeFont> = { unitsPerEm: 1000 }
  * ```
  */
-export interface PDFTrueTypeFontData {
+export interface PDFTrueTypeFont {
 	/** Holds the raw SFNT font bytes. */
 	readonly sfnt: Uint8Array<ArrayBuffer>
-	/** Holds `head.unitsPerEm`. */
+	/** Holds the design units per em (mirrors the SFNT `head.unitsPerEm` field). */
 	readonly unitsPerEm: number
-	/** Holds `head.indexToLocFormat` (`0` = short, `1` = long). */
+	/** Holds the `loca` offset width, `0` short and `1` long (mirrors the SFNT `head.indexToLocFormat` field). */
 	readonly indexToLocFormat: number
-	/** Holds the byte offset of the `glyf` table, or `0` when absent. */
-	readonly glyfOffset: number
-	/** Holds the byte offset of the `loca` table, or `0` when absent. */
-	readonly locaOffset: number
-	/** Holds the number of glyphs from `maxp` (or `loca` fallback). */
-	readonly numGlyphs: number
-	/** Holds the byte offset of the `hmtx` table, or `0` when absent. */
-	readonly hmtxOffset: number
-	/** Holds `hhea.numberOfHMetrics`. */
-	readonly numberOfHMetrics: number
-	/** Holds parsed `cmap` Unicode-to-GID mapping. */
-	readonly unicodeToGid: ReadonlyMap<number, number>
-	/** Holds parsed MacRoman or symbol `cmap` code-to-GID mapping. */
-	readonly codeToGid: ReadonlyMap<number, number>
-	/** Holds embedded OpenType `CFF ` table when present instead of `glyf`. */
-	readonly cff?: PDFCFFFontData
+	/** Holds the byte offsets of the `glyf` and `loca` tables, `0` for an absent table. */
+	readonly offsets: { readonly glyf: number; readonly loca: number }
+	/** Holds the number of glyphs (mirrors the SFNT `maxp.numGlyphs` field). */
+	readonly count: number
+	/** Holds the `cmap` glyph mappings: Unicode-to-GID and MacRoman or symbol code-to-GID. */
+	readonly gids: {
+		readonly unicode: ReadonlyMap<number, number>
+		readonly code: ReadonlyMap<number, number>
+	}
+	/** Holds the embedded OpenType `CFF ` table, present instead of `glyf`. */
+	readonly cff?: PDFCFFFont
 }
 
 /**
@@ -1168,37 +1207,29 @@ export interface PDFTrueTypeFontData {
  *
  * @example
  * ```ts
- * const sample: Partial<PDFCFFFontData> = { defaultWidthX: 0 }
+ * const font: Partial<PDFCFFFont> = { fontMatrix: [0.001, 0, 0, 0.001, 0, 0] }
  * ```
  */
-export interface PDFCFFFontData {
+export interface PDFCFFFont {
 	/** Holds the raw CFF table bytes. */
 	readonly cff: Uint8Array<ArrayBuffer>
-	/** Holds the glyph count. */
-	readonly glyphCount: number
-	/** Holds per-GID charstring byte slices. */
+	/** Holds per-GID charstring byte slices (mirrors the CFF `CharStrings` INDEX). */
 	readonly charStrings: ReadonlyArray<Uint8Array<ArrayBuffer>>
-	/** Holds global subroutine byte slices. */
-	readonly globalSubrs: ReadonlyArray<Uint8Array<ArrayBuffer>>
-	/** Holds default local subroutine byte slices. */
-	readonly localSubrs: ReadonlyArray<Uint8Array<ArrayBuffer>>
-	/** Holds default width X for Type 2 width deltas. */
-	readonly defaultWidthX: number
-	/** Holds nominal width X for Type 2 width deltas. */
-	readonly nominalWidthX: number
-	/** Holds optional FontMatrix scaling `[a, b, c, d, e, f]` (default `[0.001, 0, 0, 0.001, 0, 0]`). */
+	/** Holds the global and default local subroutine byte slices. */
+	readonly subroutines: {
+		readonly global: ReadonlyArray<Uint8Array<ArrayBuffer>>
+		readonly local: ReadonlyArray<Uint8Array<ArrayBuffer>>
+	}
+	/** Holds the glyph scaling `[a, b, c, d, e, f]`, default `[0.001, 0, 0, 0.001, 0, 0]` (mirrors the CFF `FontMatrix` operator). */
 	readonly fontMatrix: PDFMatrix
-	/** Holds glyph name to GID map for non-CID CFF fonts. */
-	readonly nameToGid: ReadonlyMap<string, number>
-	/** Holds code to GID map from CFF internal encoding. */
-	readonly codeToGid: ReadonlyMap<number, number>
-	/** Holds per-FD Private subrs/widths for CID-keyed CFF fonts. */
-	readonly fdPrivates: ReadonlyArray<{
-		readonly localSubrs: ReadonlyArray<Uint8Array<ArrayBuffer>>
-		readonly defaultWidthX: number
-		readonly nominalWidthX: number
-	}>
-	/** Holds GID to FD index mapping for CID-keyed CFF fonts. */
+	/** Holds the glyph mappings: charset glyph name to GID and internal-encoding code to GID. */
+	readonly gids: {
+		readonly name: ReadonlyMap<string, number>
+		readonly code: ReadonlyMap<number, number>
+	}
+	/** Holds each Font DICT's local subroutines for a CID-keyed font (mirrors the CFF `FDArray` Private DICTs). */
+	readonly privates: ReadonlyArray<{ readonly subroutines: ReadonlyArray<Uint8Array<ArrayBuffer>> }>
+	/** Holds the GID-to-Font-DICT index mapping of a CID-keyed font (mirrors the CFF `FDSelect` table). */
 	readonly fdSelect?: ReadonlyMap<number, number>
 }
 
@@ -1207,51 +1238,53 @@ export interface PDFCFFFontData {
  *
  * @example
  * ```ts
- * const sample: Partial<PDFType1FontData> = { lenIV: 4 }
+ * const font: Partial<PDFType1Font> = { lenIV: 4 }
  * ```
  */
-export interface PDFType1FontData {
-	/** Holds `lenIV` random prefix byte count (default `4`). */
+export interface PDFType1Font {
+	/** Holds the random prefix byte count of each charstring, default `4` (mirrors the Type 1 `/lenIV` entry). */
 	readonly lenIV: number
-	/** Holds FontMatrix scaling `[a, b, c, d, e, f]`. */
+	/** Holds the glyph scaling `[a, b, c, d, e, f]` (mirrors the Type 1 `/FontMatrix` entry). */
 	readonly fontMatrix: PDFMatrix
-	/** Holds decrypted Type 1 subroutine byte slices. */
-	readonly subrs: ReadonlyArray<Uint8Array<ArrayBuffer> | undefined>
-	/** Holds decrypted Type 1 charstring byte slices keyed by glyph name. */
+	/** Holds decrypted subroutine byte slices (mirrors the Type 1 `/Subrs` array). */
+	readonly subroutines: ReadonlyArray<Uint8Array<ArrayBuffer> | undefined>
+	/** Holds decrypted charstring byte slices keyed by glyph name (mirrors the Type 1 `/CharStrings` dictionary). */
 	readonly charStrings: ReadonlyMap<string, Uint8Array<ArrayBuffer>>
-	/** Holds built-in Type 1 encoding mapping byte codes to glyph names. */
+	/** Holds the built-in encoding mapping byte codes to glyph names. */
 	readonly encoding: ReadonlyMap<number, string>
 }
 
 /**
- * Bundles resolved font metrics, encoding, `/ToUnicode` mapping, and the embedded font program.
+ * Bundles resolved font widths, encoding, `/ToUnicode` mapping, and the embedded font program.
+ *
+ * @remarks
+ * `widths.missing` is the width of a code `widths.codes` omits (mirrors PDF `/DW` or
+ * `/MissingWidth`), `widths.codes` holds explicit code or CID widths (mirrors PDF `/Widths` or `/W`),
+ * and `widths.standard` is the Standard-14 fallback table a simple font without an embedded program
+ * reads. Every width is in 1/1000 em.
  *
  * @example
  * ```ts
- * const font: Partial<PDFResolvedFont> = { composite: true, defaultWidth: 1000 }
+ * const font: Partial<PDFResolvedFont> = { composite: true, widths: { missing: 1000, codes: new Map() } }
  * ```
  */
 export interface PDFResolvedFont {
 	/** Indicates 2-byte CID codes (`/Type0` composite fonts). */
 	readonly composite: boolean
-	/** Holds the base font name with its subset tag (mirrors PDF `/BaseFont`). */
-	readonly baseFont: string
-	/** Holds the default glyph width in 1/1000 em (mirrors PDF `/DW` or `/MissingWidth`). */
-	readonly defaultWidth: number
-	/** Holds explicit code or CID widths in 1/1000 em (mirrors PDF `/Widths` or `/W`). */
-	readonly widths: ReadonlyMap<number, number>
+	/** Holds the missing, explicit, and Standard-14 fallback widths. */
+	readonly widths: {
+		readonly missing: number
+		readonly codes: ReadonlyMap<number, number>
+		readonly standard?: ReadonlyMap<number, number>
+	}
 	/** Holds the `/ToUnicode` CMap mapping codes to text (mirrors PDF `/ToUnicode`). */
 	readonly toUnicode?: ReadonlyMap<number, string>
-	/** Holds single-byte code-to-glyph-name encoding with `/Differences` applied. */
-	readonly codeToName: ReadonlyMap<number, string>
-	/** Holds the single-byte code-to-Unicode table. */
-	readonly codeToUnicode: ReadonlyMap<number, number>
+	/** Holds the single-byte code-to-glyph-name and code-to-Unicode tables with `/Differences` applied. */
+	readonly encoding: PDFFontEncoding
 	/** Holds `/CIDToGIDMap` stream bytes, big-endian uint16 per CID (mirrors PDF `/CIDToGIDMap`). */
-	readonly cidToGid?: Uint8Array<ArrayBuffer>
+	readonly cidToGID?: Uint8Array<ArrayBuffer>
 	/** Holds the parsed embedded font program, absent for a non-embedded font. */
 	readonly program?: PDFFontProgramInterface
-	/** Holds the Standard-14 fallback width table used when no embedded program exists. */
-	readonly standardWidths?: ReadonlyMap<number, number>
 }
 
 /**
@@ -1357,14 +1390,14 @@ export interface PDFTextState {
  *
  * @example
  * ```ts
- * const encoding: PDFFontEncoding = { codeToName: new Map([[65, 'A']]), codeToUnicode: new Map([[65, 65]]) }
+ * const encoding: PDFFontEncoding = { names: new Map([[65, 'A']]), unicodes: new Map([[65, 65]]) }
  * ```
  */
 export interface PDFFontEncoding {
 	/** Maps single-byte codes to glyph names. */
-	readonly codeToName: ReadonlyMap<number, string>
+	readonly names: ReadonlyMap<number, string>
 	/** Maps single-byte codes to Unicode code points. */
-	readonly codeToUnicode: ReadonlyMap<number, number>
+	readonly unicodes: ReadonlyMap<number, number>
 }
 
 /**
@@ -1475,10 +1508,10 @@ export interface PDFPageProfile {
  *
  * @example
  * ```ts
- * const thresholds: PDFPageThresholds = { glyphs: 16, coverage: 0.5, paths: 8 }
+ * const threshold: PDFPageThreshold = { glyphs: 16, coverage: 0.5, paths: 8 }
  * ```
  */
-export interface PDFPageThresholds {
+export interface PDFPageThreshold {
 	/** Sets the fewest visible glyphs that make a page carry text. */
 	readonly glyphs: number
 	/** Sets the smallest image coverage fraction that makes a page carry a scan. */
@@ -1633,7 +1666,7 @@ export type PDFJobSource =
  *
  * @remarks
  * Every operation but `count` names a zero-based page `index`. `render` and `png` take the
- * {@link PDFRenderOptions} of {@link createPDFPageRenderer}, `text` takes the
+ * {@link PDFPageRendererInput} of {@link createPDFPageRenderer}, `text` takes the
  * {@link PDFTextLayoutOptions} of {@link createPDFPageAnalyzer}, and every operation takes the
  * document `limits`. `TSource` widens the source a host face accepts. Default: {@link PDFJobSource}.
  *
@@ -1643,26 +1676,26 @@ export type PDFJobSource =
  * ```
  */
 export type PDFJob<TSource = PDFJobSource> =
-	| { readonly operation: 'count'; readonly source: TSource; readonly limits?: PDFLimitsInput }
+	| { readonly operation: 'count'; readonly source: TSource; readonly limits?: PDFLimitInput }
 	| {
 			readonly operation: 'render' | 'png'
 			readonly source: TSource
 			readonly index: number
-			readonly render?: PDFRenderOptions
-			readonly limits?: PDFLimitsInput
+			readonly render?: PDFPageRendererInput
+			readonly limits?: PDFLimitInput
 	  }
 	| {
 			readonly operation: 'scan' | 'profile'
 			readonly source: TSource
 			readonly index: number
-			readonly limits?: PDFLimitsInput
+			readonly limits?: PDFLimitInput
 	  }
 	| {
 			readonly operation: 'text'
 			readonly source: TSource
 			readonly index: number
 			readonly layout?: PDFTextLayoutOptions
-			readonly limits?: PDFLimitsInput
+			readonly limits?: PDFLimitInput
 	  }
 
 /**
@@ -1699,7 +1732,7 @@ export type PDFJobResult =
 			readonly index: number
 			readonly image: PDFScannedImage | undefined
 	  }
-	| { readonly operation: 'text'; readonly text: PDFTextPage }
+	| { readonly operation: 'text'; readonly index: number; readonly text: PDFTextPage }
 	| { readonly operation: 'profile'; readonly index: number; readonly profile: PDFPageProfile }
 
 /**
@@ -1735,22 +1768,18 @@ export type PDFJobOutcome = PDFJobResult | PDFJobRefusal
  *
  * @example
  * ```ts
- * const comp: PDFJPEGComponent = { id: 1, hSample: 1, vSample: 1, quantizer: 0, dcTable: 0, acTable: 0 }
+ * const component: PDFJPEGComponent = { id: 1, sample: { horizontal: 1, vertical: 1 }, quantizer: 0, tables: { dc: 0, ac: 0 } }
  * ```
  */
 export interface PDFJPEGComponent {
 	/** Holds the JPEG component identifier (`1..255`). */
 	readonly id: number
-	/** Holds horizontal sampling factor (`1..4`). */
-	readonly hSample: number
-	/** Holds vertical sampling factor (`1..4`). */
-	readonly vSample: number
+	/** Holds the horizontal and vertical sampling factors (`1..4` each). */
+	readonly sample: { readonly horizontal: number; readonly vertical: number }
 	/** Holds quantization table selector (`0..3`). */
 	readonly quantizer: number
-	/** Holds DC Huffman table selector (`0..3`). */
-	readonly dcTable: number
-	/** Holds AC Huffman table selector (`0..3`). */
-	readonly acTable: number
+	/** Holds the DC and AC Huffman table selectors (`0..3` each). */
+	readonly tables: { readonly dc: number; readonly ac: number }
 }
 
 /**
@@ -1758,7 +1787,7 @@ export interface PDFJPEGComponent {
  *
  * @example
  * ```ts
- * const empty: PDFJPEGHuffmanTable = { fast: new Int32Array(256), codes: [], values: new Uint8Array(0), maxCode: new Int32Array(17), valOffset: new Int32Array(17) }
+ * const empty: PDFJPEGHuffmanTable = { fast: new Int32Array(256), codes: [], values: new Uint8Array(0), limits: new Int32Array(17), offsets: new Int32Array(17) }
  * ```
  */
 export interface PDFJPEGHuffmanTable {
@@ -1768,8 +1797,8 @@ export interface PDFJPEGHuffmanTable {
 	readonly codes: readonly number[]
 	/** Holds symbol values corresponding to `codes`. */
 	readonly values: Uint8Array<ArrayBuffer>
-	/** Holds maximum code per bit length `1..16`, or `-1` when none. */
-	readonly maxCode: Int32Array
-	/** Holds starting index in `values` minus minimum code for each bit length `1..16`. */
-	readonly valOffset: Int32Array
+	/** Holds the largest code per bit length `1..16`, or `-1` when none. */
+	readonly limits: Int32Array
+	/** Holds the starting index in `values` minus the smallest code for each bit length `1..16`. */
+	readonly offsets: Int32Array
 }

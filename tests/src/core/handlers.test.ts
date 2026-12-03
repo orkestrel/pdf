@@ -65,7 +65,7 @@ describe('executePDFJob', () => {
 		if (outcome.operation !== 'scan') throw new Error('expected a scan outcome')
 		if ('code' in outcome) throw new Error(`unexpected refusal: ${outcome.message}`)
 		const image = outcome.image
-		if (image?.encoding !== 'jpeg') throw new Error('expected a JPEG scan')
+		if (image?.format !== 'jpeg') throw new Error('expected a JPEG scan')
 		expect(image).toMatchObject({ width: 8, height: 8 })
 		expect(image.jpeg.slice(0, 2)).toEqual(Uint8Array.of(0xff, 0xd8))
 		expect(image.jpeg.buffer.byteLength).toBe(image.jpeg.byteLength)
@@ -87,7 +87,7 @@ describe('executePDFJob', () => {
 		)
 		if (decodedOutcome.operation !== 'scan') throw new Error('expected a decoded scan outcome')
 		if ('code' in decodedOutcome) throw new Error(`unexpected refusal: ${decodedOutcome.message}`)
-		if (decodedOutcome.image?.encoding !== 'decoded') throw new Error('expected a decoded scan')
+		if (decodedOutcome.image?.format !== 'raw') throw new Error('expected a raw scan')
 		expect(decodedOutcome.image).toMatchObject({ width: 8, height: 8 })
 		expect(decodedOutcome.image.pixels.buffer.byteLength).toBe(
 			decodedOutcome.image.pixels.byteLength,
@@ -102,6 +102,7 @@ describe('executePDFJob', () => {
 		)
 		if (outcome.operation !== 'text') throw new Error('expected a text outcome')
 		if ('code' in outcome) throw new Error(`unexpected refusal: ${outcome.message}`)
+		expect(outcome.index).toBe(0)
 		expect(renderPDFText(outcome.text)).toBe('HELLO-PDF')
 		expect(outcome.text).toMatchObject({ index: 0, width: 612, height: 792, unmapped: 0 })
 		expect(isPDFJobResult(outcome)).toBe(true)

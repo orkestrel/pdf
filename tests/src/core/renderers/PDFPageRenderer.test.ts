@@ -1,7 +1,7 @@
 import {
 	createPDFDocument,
 	createPDFPageRenderer,
-	PDF_MAX_GRAPHICS_DEPTH,
+	PDF_GRAPHICS_DEPTH_LIMIT,
 	PDFPageRenderer,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
@@ -231,10 +231,10 @@ describe('PDFPageRenderer', () => {
 		)
 		const document = await createPDFDocument(pdf)
 		const scan1 = await createPDFPageRenderer(await document.page(0)).scan()
-		expect(scan1?.encoding).toBe('jpeg')
-		expect(scan1?.encoding === 'jpeg' ? scan1.jpeg : undefined).toStrictEqual(jpeg)
+		expect(scan1?.format).toBe('jpeg')
+		expect(scan1?.format === 'jpeg' ? scan1.jpeg : undefined).toStrictEqual(jpeg)
 		const scan2 = await createPDFPageRenderer(await document.page(1)).scan()
-		expect(scan2?.encoding).toBe('decoded')
+		expect(scan2?.format).toBe('raw')
 		expect(scan2?.pixels.slice(0, 3)).toStrictEqual(Uint8Array.of(255, 255, 255))
 		const center = (8 * w2 + 8) * 3
 		expect(scan2?.pixels.slice(center, center + 3)).toStrictEqual(Uint8Array.of(200, 50, 25))
@@ -304,7 +304,7 @@ describe('PDFPageRenderer', () => {
 		expect(dark).toBeGreaterThan(20)
 	})
 
-	it('refuses render, strips, and scan with ABORT once the signal aborts', async () => {
+	it('refuses render, strips, and scan with ABORT after the signal aborts', async () => {
 		const page = await (await createPDFDocument(buildSimpleBlankPDF())).page(0)
 		const controller = new AbortController()
 		controller.abort(new Error('Stop render'))
@@ -317,11 +317,11 @@ describe('PDFPageRenderer', () => {
 	it('scans a whole-page JPEG as a jpeg passthrough that keeps the original bytes', async () => {
 		const page = await (await createPDFDocument(SCAN_PDF)).page(0)
 		const scanned = await createPDFPageRenderer(page).scan(new AbortController().signal)
-		expect(scanned?.encoding).toBe('jpeg')
+		expect(scanned?.format).toBe('jpeg')
 		expect(scanned?.width).toBe(8)
 		expect(scanned?.height).toBe(8)
 		expect(scanned?.pixels.length).toBe(8 * 8 * 3)
-		expect(scanned?.encoding === 'jpeg' ? scanned.jpeg : undefined).toStrictEqual(SCAN_JPEG)
+		expect(scanned?.format === 'jpeg' ? scanned.jpeg : undefined).toStrictEqual(SCAN_JPEG)
 	})
 
 	it.for([
@@ -339,7 +339,7 @@ describe('PDFPageRenderer', () => {
 	it('renders a rotated page image as decoded pixels instead of passing the JPEG through', async () => {
 		const page = await (await createPDFDocument(SCAN_PDF)).page(7)
 		const scanned = await createPDFPageRenderer(page).scan()
-		expect(scanned?.encoding).toBe('decoded')
+		expect(scanned?.format).toBe('raw')
 		expect([scanned?.width, scanned?.height]).toStrictEqual([8, 8])
 		expect(scanned?.pixels.length).toBe(8 * 8 * 3)
 	})
@@ -348,7 +348,7 @@ describe('PDFPageRenderer', () => {
 		const page = await (await createPDFDocument(SCAN_PDF)).page(0)
 		const renderer = createPDFPageRenderer(page)
 		await expect(renderer.scan(AbortSignal.abort())).rejects.toMatchObject({ code: 'ABORT' })
-		expect((await renderer.scan())?.encoding).toBe('jpeg')
+		expect((await renderer.scan())?.format).toBe('jpeg')
 	})
 
 	it('renders an embedded Type 1 FontFile glyph that calls a subroutine', async () => {
@@ -385,7 +385,7 @@ describe('PDFPageRenderer', () => {
 
 	it('refuses a page that nests q operators past the graphics depth cap with LIMIT', async () => {
 		const [atCap, pastCap] = await Promise.all(
-			[PDF_MAX_GRAPHICS_DEPTH, PDF_MAX_GRAPHICS_DEPTH + 1].map(async (saves) => {
+			[PDF_GRAPHICS_DEPTH_LIMIT, PDF_GRAPHICS_DEPTH_LIMIT + 1].map(async (saves) => {
 				const document = await createPDFDocument(
 					buildClassicPDF(
 						[
@@ -444,7 +444,7 @@ describe('PDFPageRenderer', () => {
 		])
 	})
 
-	it('refuses a page without a positive extent and stops interpreting once the signal aborts after the read', async () => {
+	it('refuses a page without a positive extent and stops interpreting after the signal aborts', async () => {
 		const page = await (await createPDFDocument(buildSimpleBlankPDF())).page(0)
 		expect(
 			captureThrown(

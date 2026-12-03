@@ -87,7 +87,7 @@ export type PDFNodeJob = PDFJob<PDFNodeJobSource>
  *
  * @remarks
  * `script` names a module that calls {@link servePDFNodeWorker}. `grace` defaults to
- * {@link PDF_NODE_WORKER_GRACE}.
+ * {@link PDF_WORKER_GRACE}.
  *
  * @example
  * ```ts

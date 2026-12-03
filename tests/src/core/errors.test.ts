@@ -17,9 +17,13 @@ describe('PDFError and isPDFError', () => {
 		expect(isPDFError(err)).toBe(true)
 	})
 
-	it('recognizes all declared PDFError codes and rejects unbranded or spoofed values', () => {
+	it('recognizes all declared PDFError codes, subclasses, and rejects unbranded or spoofed values', () => {
+		class DerivedPDFError extends PDFError {
+			readonly detail = 'derived'
+		}
 		for (const code of PDF_ERROR_CODES) {
 			expect(isPDFError(new PDFError('fail', { code }))).toBe(true)
+			expect(isPDFError(new DerivedPDFError('derived fail', { code }))).toBe(true)
 		}
 		const spoof = Object.assign(new Error('spoof'), { code: 'FORMAT' })
 		expect(isPDFError(spoof)).toBe(false)

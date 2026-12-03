@@ -1,6 +1,6 @@
 import type {
 	PDFAnalysisState,
-	PDFDict,
+	PDFDictionary,
 	PDFDocumentInterface,
 	PDFPageAnalysis,
 	PDFPageAnalyzerInterface,
@@ -12,7 +12,7 @@ import type {
 	PDFTextLayoutOptions,
 	PDFTextPage,
 } from '../types.js'
-import { PDF_MAX_FORM_DEPTH, PDF_TEXT_INITIAL } from '../constants.js'
+import { PDF_FORM_DEPTH_LIMIT, PDF_TEXT_INITIAL } from '../constants.js'
 import { PDFFontProgram } from '../fonts/PDFFontProgram.js'
 import {
 	advancePDFAnalysis,
@@ -23,11 +23,12 @@ import {
 	computePDFPageAnalysis,
 	computePDFPageTransform,
 	groupPDFContentTokens,
+	readPDFContentTokens,
+	readPDFObject,
+	readPDFResources,
 	resolvePDFTextLayout,
 } from '../helpers.js'
-import { parsePDFContentTokens } from '../parsers.js'
-import { readPDFObject, readPDFResources } from '../shapers.js'
-import { isPDFDict } from '../validators.js'
+import { isPDFDictionary } from '../validators.js'
 
 /**
  * Extracts a page's text in geometric reading order and profiles what the page draws.
@@ -49,7 +50,7 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 	readonly #page: PDFPageInterface
 	readonly #document: PDFDocumentInterface
 	readonly #layout: Required<PDFTextLayoutOptions>
-	readonly #bundles = new WeakMap<PDFDict, Promise<PDFResourceBundle>>()
+	readonly #bundles = new WeakMap<PDFDictionary, Promise<PDFResourceBundle>>()
 	#pass: Promise<PDFPageAnalysis> | undefined = undefined
 
 	/**
@@ -124,16 +125,16 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 	// Interprets one content stream and the form XObjects it invokes into marks.
 	async #interpretStream(
 		bytes: Uint8Array,
-		resources: PDFDict | undefined,
+		resources: PDFDictionary | undefined,
 		start: PDFAnalysisState,
 		depth: number,
 		signal: AbortSignal | undefined,
 	): Promise<readonly PDFPageMark[]> {
-		if (depth > PDF_MAX_FORM_DEPTH) return []
+		if (depth > PDF_FORM_DEPTH_LIMIT) return []
 		checkPDFSignal(signal, 'Analyzing PDF page content')
 		const bundle = await this.#resolveResources(resources, signal)
 		const states: PDFAnalysisState[] = []
-		for (const step of groupPDFContentTokens(parsePDFContentTokens(bytes))) {
+		for (const step of groupPDFContentTokens(readPDFContentTokens(bytes))) {
 			states.push(advancePDFAnalysis(states.at(-1) ?? start, step, bundle))
 		}
 		// Each mark is followed by the marks of the form it invokes, which keeps content stream order.
@@ -154,7 +155,7 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 			ordered.push(
 				await this.#interpretStream(
 					this.#document.decode(mark.stream),
-					isPDFDict(own) ? own : resources,
+					isPDFDictionary(own) ? own : resources,
 					{ ctm: applyPDFFormMatrix(mark.ctm, matrix), stack: [], text: mark.text, marks: [] },
 					depth + 1,
 					signal,
@@ -166,7 +167,7 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 
 	// Reads a resource dictionary once per pass, so repeated forms reuse its fonts and images.
 	#resolveResources(
-		resources: PDFDict | undefined,
+		resources: PDFDictionary | undefined,
 		signal: AbortSignal | undefined,
 	): Promise<PDFResourceBundle> {
 		const cached = resources === undefined ? undefined : this.#bundles.get(resources)

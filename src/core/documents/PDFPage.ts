@@ -1,17 +1,17 @@
 import type {
 	PDFBox,
-	PDFDict,
+	PDFDictionary,
 	PDFDocumentInterface,
-	PDFLimits,
+	PDFLimitPolicy,
 	PDFObject,
 	PDFPageInterface,
 	PDFPageOptions,
-	PDFRef,
+	PDFReference,
 	PDFStream,
 } from '../types.js'
 import { PDFError } from '../errors.js'
 import { checkPDFSignal } from '../helpers.js'
-import { isPDFDict, isPDFRef, isPDFStream } from '../validators.js'
+import { isPDFDictionary, isPDFReference, isPDFStream } from '../validators.js'
 
 /**
  * Represents one resolved PDF page with validated bounds and lazy resource/content loading.
@@ -24,14 +24,14 @@ import { isPDFDict, isPDFRef, isPDFStream } from '../validators.js'
  */
 export class PDFPage implements PDFPageInterface {
 	readonly #index: number
-	readonly #reference: PDFRef
+	readonly #reference: PDFReference
 	readonly #mediaBox: PDFBox
 	readonly #cropBox: PDFBox
 	readonly #rotate: number
-	readonly #dictionary: PDFDict
+	readonly #dictionary: PDFDictionary
 	readonly #inheritedResources: PDFObject | undefined
 	readonly #document: PDFDocumentInterface
-	readonly #limits: PDFLimits
+	readonly #limits: PDFLimitPolicy
 
 	/**
 	 * Creates a page handle over its owning document and resolved page-tree metadata.
@@ -62,7 +62,7 @@ export class PDFPage implements PDFPageInterface {
 	}
 
 	/** Holds the indirect reference to the page dictionary. */
-	get reference(): PDFRef {
+	get reference(): PDFReference {
 		return this.#reference
 	}
 
@@ -96,7 +96,7 @@ export class PDFPage implements PDFPageInterface {
 	}
 
 	/** Holds the raw page dictionary. */
-	get dictionary(): PDFDict {
+	get dictionary(): PDFDictionary {
 		return this.#dictionary
 	}
 
@@ -111,13 +111,13 @@ export class PDFPage implements PDFPageInterface {
 	 * @param signal - Optional abort signal cancelling the read
 	 * @returns Resolved `/Resources` dictionary, or `undefined` when absent
 	 */
-	async resources(signal?: AbortSignal): Promise<PDFDict | undefined> {
+	async resources(signal?: AbortSignal): Promise<PDFDictionary | undefined> {
 		checkPDFSignal(signal, 'Reading page resources')
 		const raw = this.#dictionary.get('Resources') ?? this.#inheritedResources
 		if (raw === undefined || raw === null) return undefined
-		const resolved = isPDFRef(raw) ? await this.#document.resolve(raw, signal) : raw
+		const resolved = isPDFReference(raw) ? await this.#document.resolve(raw, signal) : raw
 		if (resolved === null) return undefined
-		if (!isPDFDict(resolved)) {
+		if (!isPDFDictionary(resolved)) {
 			throw new PDFError(`Page ${this.number} /Resources entry is not a dictionary.`, {
 				code: 'FORMAT',
 				context: { page: this.number },
@@ -136,14 +136,16 @@ export class PDFPage implements PDFPageInterface {
 		checkPDFSignal(signal, 'Reading page contents')
 		const entry = this.#dictionary.get('Contents')
 		if (entry === undefined || entry === null) return new Uint8Array(0)
-		const resolvedEntry = isPDFRef(entry) ? await this.#document.resolve(entry, signal) : entry
+		const resolvedEntry = isPDFReference(entry)
+			? await this.#document.resolve(entry, signal)
+			: entry
 		if (resolvedEntry === null) return new Uint8Array(0)
 		const items: readonly PDFObject[] = Array.isArray(resolvedEntry)
 			? resolvedEntry
 			: [resolvedEntry]
-		if (items.length > this.#limits.objects) {
+		if (items.length > this.#limits.contents) {
 			throw new PDFError(
-				`Page ${this.number} references ${items.length} /Contents objects, exceeding limit ${this.#limits.objects}.`,
+				`Page ${this.number} references ${items.length} /Contents objects, exceeding limit ${this.#limits.contents}.`,
 				{ code: 'LIMIT', context: { page: this.number, count: items.length } },
 			)
 		}
@@ -188,7 +190,7 @@ export class PDFPage implements PDFPageInterface {
 		item: PDFObject,
 		signal: AbortSignal | undefined,
 	): Promise<PDFStream | undefined> {
-		const resolved = isPDFRef(item) ? await this.#document.resolve(item, signal) : item
+		const resolved = isPDFReference(item) ? await this.#document.resolve(item, signal) : item
 		if (resolved === null) return undefined
 		if (!isPDFStream(resolved)) {
 			throw new PDFError(`Page ${this.number} /Contents entry is not a stream.`, {

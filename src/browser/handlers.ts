@@ -6,7 +6,7 @@ import {
 	collectPDFJobBuffers,
 	createPDFJobSource,
 	executePDFJob,
-	toPDFJobRefusal,
+	parsePDFJobRefusal,
 } from '@src/core'
 import { serveWebWorker } from '@orkestrel/worker/browser'
 import { createPDFBlobSource } from './factories.js'
@@ -34,18 +34,20 @@ export async function executePDFWebJob(
 	job: PDFWebJob,
 	signal?: AbortSignal,
 ): Promise<PDFJobOutcome> {
+	const { operation } = job
 	try {
 		checkPDFSignal(signal, 'The browser PDF job')
+		const jobSource = job.source
 		const source =
-			job.source.via === 'blob'
+			jobSource.via === 'blob'
 				? createPDFBlobSource(
-						job.source.blob,
-						job.source.piece === undefined ? undefined : { piece: job.source.piece },
+						jobSource.blob,
+						jobSource.piece === undefined ? undefined : { piece: jobSource.piece },
 					)
-				: await createPDFJobSource(job.source, signal)
-		return await executePDFJob(job, source, signal)
+				: await createPDFJobSource(jobSource, signal === undefined ? undefined : { signal })
+		return await executePDFJob({ ...job, source: jobSource }, source, signal)
 	} catch (error) {
-		const refusal = toPDFJobRefusal(job.operation, error)
+		const refusal = parsePDFJobRefusal(operation, error)
 		if (refusal === undefined) throw error
 		return refusal
 	}
@@ -63,7 +65,7 @@ export async function executePDFWebJob(
  *
  * @example
  * ```ts
- * // pdf.worker.ts
+ * // pdf.worker.js
  * import { servePDFWebWorker } from '@orkestrel/pdf/browser'
  *
  * servePDFWebWorker()

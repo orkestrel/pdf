@@ -1,3 +1,4 @@
+import type { PDFJPEGDecoderInterface } from '@src/core'
 import { PDFJPEGDecoder } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildMinimalGrayJPEG, captureThrown } from '../../../setup.js'
@@ -5,7 +6,7 @@ import { buildMinimalGrayJPEG, captureThrown } from '../../../setup.js'
 describe('PDFJPEGDecoder', () => {
 	it('decodes baseline grayscale JPEG bytes into an opaque RGB24 buffer', () => {
 		const jpeg = buildMinimalGrayJPEG()
-		const decoder = new PDFJPEGDecoder(jpeg)
+		const decoder: PDFJPEGDecoderInterface = new PDFJPEGDecoder(jpeg)
 		const decoded = decoder.decode()
 		expect(decoded.width).toBe(8)
 		expect(decoded.height).toBe(8)

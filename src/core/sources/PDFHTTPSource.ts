@@ -9,10 +9,10 @@ import {
 	checkPDFSourcePiece,
 	checkPDFSourceSize,
 	computePDFPieces,
+	describePDFRangeResponse,
+	describePDFReceivedValue,
 	quotePDFFaultText,
 	readPDFResponseBytes,
-	renderPDFRangeResponse,
-	renderPDFReceivedValue,
 	requestPDFRange,
 } from '../helpers.js'
 import { parsePDFRangeResponse } from '../parsers.js'
@@ -52,13 +52,13 @@ export class PDFHTTPSource implements PDFSourceInterface {
 		const { headers, fetch = globalThis.fetch } = options
 		if (headers !== undefined && !isPDFHeaderRecord(headers)) {
 			throw new PDFError(
-				`An HTTP source needs headers to be a plain record of string values; it received ${renderPDFReceivedValue(headers)}.`,
+				`An HTTP source needs headers to be a plain record of string values; it received ${describePDFReceivedValue(headers)}.`,
 				{ code: 'SOURCE', context: { key: 'headers' } },
 			)
 		}
 		if (!isFunction(fetch)) {
 			throw new PDFError(
-				`An HTTP source needs fetch to be a function; it received ${renderPDFReceivedValue(fetch)}.`,
+				`An HTTP source needs fetch to be a function; it received ${describePDFReceivedValue(fetch)}.`,
 				{ code: 'SOURCE', context: { key: 'fetch' } },
 			)
 		}
@@ -120,7 +120,7 @@ export class PDFHTTPSource implements PDFSourceInterface {
 		) {
 			await response.body?.cancel()
 			throw new PDFError(
-				`The server answered range ${offset}-${last} of ${quotePDFFaultText(this.#url)} with ${renderPDFRangeResponse(response)}; expected 206 with bytes ${offset}-${last}/${this.#size}.`,
+				`The server answered range ${offset}-${last} of ${quotePDFFaultText(this.#url)} with ${describePDFRangeResponse(response)}; expected 206 with bytes ${offset}-${last}/${this.#size}.`,
 				{ code: 'SOURCE', context: { offset, length, status: response.status } },
 			)
 		}

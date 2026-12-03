@@ -2,10 +2,9 @@ import type {
 	PDFDocumentOptions,
 	PDFHTTPSourceInput,
 	PDFJobSource,
-	PDFPageAnalyzerInterface,
 	PDFPageAnalyzerOptions,
 	PDFPageInterface,
-	PDFRenderOptions,
+	PDFPageRendererInput,
 	PDFSourceInput,
 	PDFSourceInterface,
 } from './types.js'
@@ -16,9 +15,9 @@ import { PDFError } from './errors.js'
 import {
 	buildPDFRangeHeaders,
 	checkPDFSignal,
+	describePDFRangeResponse,
+	describePDFReceivedValue,
 	quotePDFFaultText,
-	renderPDFRangeResponse,
-	renderPDFReceivedValue,
 	requestPDFRange,
 	resolvePDFRenderDimensions,
 } from './helpers.js'
@@ -81,7 +80,7 @@ export async function createPDFHTTPSource(
 		throw new PDFError(
 			response.status === 200
 				? `The server at ${quotePDFFaultText(address)} ignores range requests; a PDF HTTP source requires byte ranges.`
-				: `The server at ${quotePDFFaultText(address)} answered a one-byte range probe with ${renderPDFRangeResponse(response)}; expected 206 with Content-Range.`,
+				: `The server at ${quotePDFFaultText(address)} answered a one-byte range probe with ${describePDFRangeResponse(response)}; expected 206 with Content-Range.`,
 			{ code: 'SOURCE', context: { url: address, status: response.status } },
 		)
 	}
@@ -140,12 +139,12 @@ export async function createPDFDocument(
  */
 export function createPDFPageRenderer(
 	page: PDFPageInterface,
-	options?: PDFRenderOptions,
+	options?: PDFPageRendererInput,
 ): PDFPageRenderer {
 	const rows = options?.rows ?? PDF_DEFAULT_STRIP_ROWS
 	if (!isPDFPositiveInteger(rows)) {
 		throw new PDFError(
-			`A page renderer needs rows to be a positive integer; it received ${renderPDFReceivedValue(rows)}.`,
+			`A page renderer needs rows to be a positive integer; it received ${describePDFReceivedValue(rows)}.`,
 			{ code: 'FORMAT', context: { rows } },
 		)
 	}
@@ -170,7 +169,7 @@ export function createPDFPageRenderer(
 export function createPDFPageAnalyzer(
 	page: PDFPageInterface,
 	options?: PDFPageAnalyzerOptions,
-): PDFPageAnalyzerInterface {
+): PDFPageAnalyzer {
 	return new PDFPageAnalyzer(page, options)
 }
 
@@ -178,7 +177,7 @@ export function createPDFPageAnalyzer(
  * Creates the byte source a {@link PDFJobSource} names: a memory source over its bytes, or a probed HTTP range source.
  *
  * @param source - Job source to open
- * @param signal - Optional abort signal cancelling the HTTP range probe
+ * @param options - Optional `signal` cancelling the HTTP range probe
  * @returns A random-access byte source over the job's PDF
  * @throws {@link PDFError} With `SOURCE` when a URL server lacks byte ranges, or `ABORT` when aborted
  *
@@ -190,12 +189,14 @@ export function createPDFPageAnalyzer(
  */
 export async function createPDFJobSource(
 	source: PDFJobSource,
-	signal?: AbortSignal,
+	options?: { readonly signal?: AbortSignal },
 ): Promise<PDFSourceInterface> {
+	const signal = options?.signal
 	if (source.via === 'bytes') return createPDFMemorySource(source.bytes)
-	return createPDFHTTPSource(source.url, {
-		...(source.headers === undefined ? {} : { headers: source.headers }),
-		...(source.piece === undefined ? {} : { piece: source.piece }),
+	const { url, headers, piece } = source
+	return createPDFHTTPSource(url, {
+		...(headers === undefined ? {} : { headers }),
+		...(piece === undefined ? {} : { piece }),
 		...(signal === undefined ? {} : { signal }),
 	})
 }

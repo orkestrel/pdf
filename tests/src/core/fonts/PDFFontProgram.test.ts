@@ -11,11 +11,8 @@ import {
 describe('PDFFontProgram', () => {
 	const font: PDFResolvedFont = {
 		composite: false,
-		baseFont: 'Custom',
-		defaultWidth: 500,
-		widths: new Map(),
-		codeToName: new Map([[65, 'A']]),
-		codeToUnicode: new Map([[65, 65]]),
+		widths: { missing: 500, codes: new Map() },
+		encoding: { names: new Map([[65, 'A']]), unicodes: new Map([[65, 65]]) },
 	}
 
 	it('extracts a TrueType glyph outline selected through the Unicode cmap', () => {
@@ -34,7 +31,9 @@ describe('PDFFontProgram', () => {
 
 	it('answers an empty outline for a glyph the program lacks', () => {
 		const program = new PDFFontProgram(buildMinimalTrueTypeSFNT())
-		expect(program.outline({ ...font, codeToUnicode: new Map() }, 9999)).toStrictEqual([])
+		expect(
+			program.outline({ ...font, encoding: { ...font.encoding, unicodes: new Map() } }, 9999),
+		).toStrictEqual([])
 	})
 
 	it('refuses bytes no supported format accepts with UNSUPPORTED', () => {

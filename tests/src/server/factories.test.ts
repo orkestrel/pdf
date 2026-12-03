@@ -59,7 +59,7 @@ describe('createPDFNodeWorker', { timeout: 60_000 }, () => {
 		expect(scan).toMatchObject({
 			operation: 'scan',
 			index: 0,
-			image: { encoding: 'jpeg', width: 8 },
+			image: { format: 'jpeg', width: 8 },
 		})
 		if (text.operation !== 'text' || 'code' in text) throw new Error('expected text')
 		expect(renderPDFText(text.text)).toBe('HELLO-PDF')

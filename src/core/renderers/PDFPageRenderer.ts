@@ -4,11 +4,12 @@ import type {
 	PDFContentToken,
 	PDFContour,
 	PDFDecodedImage,
-	PDFDict,
+	PDFDictionary,
 	PDFDocumentInterface,
 	PDFDrawCommand,
 	PDFFillRule,
 	PDFGraphicsState,
+	PDFImageMask,
 	PDFObject,
 	PDFOutline,
 	PDFPageInterface,
@@ -25,14 +26,15 @@ import type {
 } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
 import {
-	PDF_MAX_FORM_DEPTH,
-	PDF_MAX_GRAPHICS_DEPTH,
+	PDF_FORM_DEPTH_LIMIT,
+	PDF_GRAPHICS_DEPTH_LIMIT,
+	PDF_SCAN_BLOCKING_OPERATORS,
 	PDF_SCAN_INITIAL,
-	PDF_SCAN_SAFE_OPERATORS,
 	PDF_TEXT_INITIAL,
 	PDF_WINANSI_UNICODE,
 } from '../constants.js'
 import { PDFError } from '../errors.js'
+import { PDFJPEGDecoder } from '../filters/PDFJPEGDecoder.js'
 import { PDFFontProgram } from '../fonts/PDFFontProgram.js'
 import {
 	advancePDFScan,
@@ -42,28 +44,31 @@ import {
 	buildPDFDecodedImage,
 	checkPDFPageExtent,
 	checkPDFSignal,
+	colorToPDFRGB,
 	compositePDFImageIntoStrip,
 	computePDFPageTransform,
-	convertPDFColorToRGB,
+	describePDFReceivedValue,
 	encodePDFPNG,
 	extractPDFStandardContours,
+	findPDFLastNumber,
 	flattenPDFCubic,
 	flattenPDFOutline,
 	groupPDFContentTokens,
 	measurePDFContours,
 	measurePDFUnitSquare,
 	multiplyPDFMatrix,
-	popPDFNumbers,
 	rasterizePDFContoursIntoStrip,
-	readPDFLastNumber,
-	renderPDFReceivedValue,
+	readPDFColorSpace,
+	readPDFContentTokens,
+	readPDFNumberSlice,
+	readPDFObject,
+	readPDFResources,
+	resolvePDFColorSpace,
 	strokePDFContours,
 	transformPDFPoint,
 } from '../helpers.js'
-import { PDFJPEGDecoder } from '../images/PDFJPEGDecoder.js'
-import { parsePDFBox, parsePDFColorSpace, parsePDFContentTokens } from '../parsers.js'
-import { readPDFColorSpace, readPDFObject, readPDFResources } from '../shapers.js'
-import { isPDFDict, isPDFName, isPDFPositiveInteger, isPDFStream } from '../validators.js'
+import { parsePDFBox } from '../parsers.js'
+import { isPDFDictionary, isPDFName, isPDFPositiveInteger, isPDFStream } from '../validators.js'
 
 /**
  * Interprets a page's content streams and rasterizes its vector, text, and image commands in strips.
@@ -91,7 +96,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	readonly #commands: PDFDrawCommand[] = []
 	readonly #gsStack: PDFGraphicsState[] = []
 	readonly #outlineCache = new Map<string, PDFOutline>()
-	readonly #bundles = new WeakMap<PDFDict, PDFResourceBundle>()
+	readonly #bundles = new WeakMap<PDFDictionary, PDFResourceBundle>()
 	#prepared: Promise<void> | undefined = undefined
 	#gs: PDFGraphicsState
 	#text: PDFTextState = PDF_TEXT_INITIAL
@@ -119,7 +124,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			!isPDFPositiveInteger(rows)
 		) {
 			throw new PDFError(
-				`A page renderer needs positive integer width, height, and rows; it received ${renderPDFReceivedValue(width)}, ${renderPDFReceivedValue(height)}, and ${renderPDFReceivedValue(rows)}.`,
+				`A page renderer needs positive integer width, height, and rows; it received ${describePDFReceivedValue(width)}, ${describePDFReceivedValue(height)}, and ${describePDFReceivedValue(rows)}.`,
 				{ code: 'FORMAT', context: { width, height, rows } },
 			)
 		}
@@ -245,13 +250,13 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	}
 
 	/**
-	 * Extracts the one dominant image of a scanned page, keeping eligible `DCTDecode` bytes unencoded.
+	 * Extracts the one dominant image of a scanned page without re-encoding eligible JPEG bytes.
 	 *
 	 * @remarks
 	 * Answers `undefined` when the page draws text or vector paths, draws more or fewer than one image,
 	 * or covers less than half the page with it. A JPEG drawn unrotated at its native size over the
-	 * whole crop box returns as `'jpeg'` with its original bytes; any other image renders at its native
-	 * resolution and returns as `'decoded'`.
+	 * whole crop box returns as `'jpeg'` and carries the original DCTDecode JPEG bytes; any other image
+	 * renders at its native resolution and returns as `'raw'`.
 	 *
 	 * @param signal - Optional abort signal cancelling reads and decoding
 	 * @returns The scanned image, or `undefined` for a page that is not a single scanned image
@@ -263,9 +268,9 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const resources = await page.resources(signal)
 		const content = await page.contents(signal)
 		if (content.length === 0) return undefined
-		const tokens = parsePDFContentTokens(content)
+		const tokens = readPDFContentTokens(content)
 		const paints = tokens.some(
-			(token) => token.category === 'operator' && PDF_SCAN_SAFE_OPERATORS.includes(token.value),
+			(token) => token.category === 'operator' && PDF_SCAN_BLOCKING_OPERATORS.includes(token.value),
 		)
 		if (paints) return undefined
 		const scanned = tokens.reduce(advancePDFScan, PDF_SCAN_INITIAL)
@@ -277,7 +282,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				? await readPDFObject(this.#document, resources?.get('XObject'), signal)
 				: null
 		const named =
-			isPDFDict(xobjects) && scanned.name !== undefined
+			isPDFDictionary(xobjects) && scanned.name !== undefined
 				? await readPDFObject(this.#document, xobjects.get(scanned.name), signal)
 				: null
 		const xobjEntry = scanned.inline ?? (isPDFStream(named) ? named : undefined)
@@ -319,7 +324,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		if (isDirectJpeg && cropMatchesImage) {
 			const decoded = new PDFJPEGDecoder(xobjEntry.raw).decode()
 			return {
-				encoding: 'jpeg',
+				format: 'jpeg',
 				width: decoded.width,
 				height: decoded.height,
 				pixels: decoded.rgb,
@@ -338,7 +343,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			rows: this.#rows,
 		}).render(signal)
 		return {
-			encoding: 'decoded',
+			format: 'raw',
 			width: rendered.width,
 			height: rendered.height,
 			pixels: rendered.pixels,
@@ -361,7 +366,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 
 	// Reads a resource dictionary once per render, so repeated `Do` calls reuse its fonts and images.
 	async #resolveResourcesBundle(
-		resources: PDFDict | undefined,
+		resources: PDFDictionary | undefined,
 		signal?: AbortSignal,
 	): Promise<PDFResourceBundle> {
 		const cached = resources === undefined ? undefined : this.#bundles.get(resources)
@@ -378,7 +383,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 
 	async #decodeImageStream(
 		stream: PDFStream,
-		colorSpaces: ReadonlyMap<string, PDFColorSpace>,
+		spaces: ReadonlyMap<string, PDFColorSpace>,
 		signal?: AbortSignal,
 	): Promise<PDFDecodedImage | undefined> {
 		const w = stream.dictionary.get('Width')
@@ -391,8 +396,8 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const bpc = isFiniteNumber(bpcRaw) ? Math.floor(bpcRaw) : isMask ? 1 : 8
 		const csEntry = stream.dictionary.get('ColorSpace')
 		const cs =
-			isPDFName(csEntry) && colorSpaces.has(csEntry.value)
-				? (colorSpaces.get(csEntry.value) ?? { category: 'rgb' })
+			isPDFName(csEntry) && spaces.has(csEntry.value)
+				? (spaces.get(csEntry.value) ?? { category: 'rgb' })
 				: await readPDFColorSpace(this.#document, csEntry, signal)
 		const decodeArr = await readPDFObject(this.#document, stream.dictionary.get('Decode'), signal)
 		const decode = Array.isArray(decodeArr)
@@ -446,15 +451,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		stream: PDFStream,
 		maskEntry: PDFObject,
 		signal?: AbortSignal,
-	): Promise<
-		| {
-				readonly width: number
-				readonly height: number
-				readonly samples: Uint8Array
-				readonly binaryMask?: boolean
-		  }
-		| undefined
-	> {
+	): Promise<PDFImageMask | undefined> {
 		const smaskObj = await readPDFObject(this.#document, stream.dictionary.get('SMask'), signal)
 		if (isPDFStream(smaskObj)) {
 			const sw = smaskObj.dictionary.get('Width')
@@ -481,7 +478,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 						unpacked[y * w + x] = ((rawMask[y * rowBytes + (x >>> 3)] ?? 0) >>> (7 - (x & 7))) & 1
 					}
 				}
-				return { width: w, height: h, samples: unpacked, binaryMask: true }
+				return { width: w, height: h, samples: unpacked, binary: true }
 			}
 		}
 		return undefined
@@ -503,14 +500,14 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 
 	async #interpretStream(
 		bytes: Uint8Array,
-		resources: PDFDict | undefined,
+		resources: PDFDictionary | undefined,
 		depth: number,
 		signal?: AbortSignal,
 	): Promise<void> {
-		if (depth > PDF_MAX_FORM_DEPTH) return
+		if (depth > PDF_FORM_DEPTH_LIMIT) return
 		checkPDFSignal(signal, 'Interpreting PDF page content')
 		const bundle = await this.#resolveResourcesBundle(resources, signal)
-		for (const step of groupPDFContentTokens(parsePDFContentTokens(bytes))) {
+		for (const step of groupPDFContentTokens(readPDFContentTokens(bytes))) {
 			this.#text = advancePDFText(this.#text, step, bundle.fonts)
 			if (this.#text.glyphs.length > 0) {
 				this.#drawGlyphs(bundle.fonts)
@@ -523,7 +520,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					dictionary: tok.dictionary,
 					raw: tok.raw,
 				}
-				const decoded = await this.#decodeImageStream(imgStream, bundle.colorSpaces, signal)
+				const decoded = await this.#decodeImageStream(imgStream, bundle.spaces, signal)
 				if (decoded !== undefined) this.#emitImage(decoded)
 				continue
 			}
@@ -534,7 +531,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				const restored = this.#gsStack.pop()
 				if (restored !== undefined) this.#gs = restored
 			} else if (op === 'cm' && operands.length >= 6) {
-				const m = popPDFNumbers(operands, 6)
+				const m = readPDFNumberSlice(operands, 6)
 				if (m !== undefined) {
 					this.#gs = {
 						...this.#gs,
@@ -551,20 +548,20 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			} else if (op === 'gs' && operands.length >= 1) {
 				const nameTok = operands[operands.length - 1]
 				if (nameTok?.category === 'name') {
-					const gsDict = bundle.extGStates.get(nameTok.value)
+					const gsDict = bundle.states.get(nameTok.value)
 					if (gsDict !== undefined) this.#applyExtGState(gsDict)
 				}
 			} else if (op === 'w' && operands.length >= 1) {
-				const wVal = readPDFLastNumber(operands)
+				const wVal = findPDFLastNumber(operands)
 				if (wVal !== undefined) this.#setStroke({ width: Math.max(0, wVal) })
 			} else if (op === 'J' && operands.length >= 1) {
-				const cap = readPDFLastNumber(operands)
+				const cap = findPDFLastNumber(operands)
 				if (cap !== undefined) this.#setStroke({ cap: Math.floor(cap) })
 			} else if (op === 'j' && operands.length >= 1) {
-				const join = readPDFLastNumber(operands)
+				const join = findPDFLastNumber(operands)
 				if (join !== undefined) this.#setStroke({ join: Math.floor(join) })
 			} else if (op === 'M' && operands.length >= 1) {
-				const miter = readPDFLastNumber(operands)
+				const miter = findPDFLastNumber(operands)
 				if (miter !== undefined) this.#setStroke({ miter: Math.max(1, miter) })
 			} else if (op === 'd' && operands.length >= 2) {
 				const arrTok = operands[operands.length - 2]
@@ -582,22 +579,22 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				const nameTok = operands[operands.length - 1]
 				if (nameTok?.category === 'name') {
 					const space =
-						bundle.colorSpaces.get(nameTok.value) ??
-						parsePDFColorSpace({ category: 'name', value: nameTok.value })
+						bundle.spaces.get(nameTok.value) ??
+						resolvePDFColorSpace({ category: 'name', value: nameTok.value })
 					if (op === 'cs') this.#setFill({ space })
 					else this.#setStroke({ space })
 				}
 			} else if ((op === 'rg' || op === 'RG') && operands.length >= 3) {
-				this.#setDeviceColor(op === 'rg', { category: 'rgb' }, popPDFNumbers(operands, 3))
+				this.#setDeviceColor(op === 'rg', { category: 'rgb' }, readPDFNumberSlice(operands, 3))
 			} else if ((op === 'g' || op === 'G') && operands.length >= 1) {
-				const gVal = readPDFLastNumber(operands)
+				const gVal = findPDFLastNumber(operands)
 				this.#setDeviceColor(
 					op === 'g',
 					{ category: 'gray' },
 					gVal === undefined ? undefined : [gVal],
 				)
 			} else if ((op === 'k' || op === 'K') && operands.length >= 4) {
-				this.#setDeviceColor(op === 'k', { category: 'cmyk' }, popPDFNumbers(operands, 4))
+				this.#setDeviceColor(op === 'k', { category: 'cmyk' }, readPDFNumberSlice(operands, 4))
 			} else if (op === 'sc' || op === 'scn' || op === 'SC' || op === 'SCN') {
 				const nums = operands
 					.filter(
@@ -606,12 +603,12 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					)
 					.map((item) => item.value)
 				if (nums.length > 0 && (op === 'sc' || op === 'scn')) {
-					this.#setFill({ color: convertPDFColorToRGB(this.#gs.fill.space, nums) })
+					this.#setFill({ color: colorToPDFRGB(this.#gs.fill.space, nums) })
 				} else if (nums.length > 0) {
-					this.#setStroke({ color: convertPDFColorToRGB(this.#gs.stroke.space, nums) })
+					this.#setStroke({ color: colorToPDFRGB(this.#gs.stroke.space, nums) })
 				}
 			} else if (op === 'm' && operands.length >= 2) {
-				const nums = popPDFNumbers(operands, 2)
+				const nums = readPDFNumberSlice(operands, 2)
 				if (nums !== undefined) {
 					if (this.#curContour.length > 0) this.#pathContours.push(this.#curContour)
 					this.#curX = nums[0] ?? 0
@@ -622,7 +619,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					this.#curClosed = false
 				}
 			} else if (op === 'l' && operands.length >= 2) {
-				const nums = popPDFNumbers(operands, 2)
+				const nums = readPDFNumberSlice(operands, 2)
 				if (nums !== undefined) {
 					this.#curX = nums[0] ?? 0
 					this.#curY = nums[1] ?? 0
@@ -642,7 +639,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					this.#curClosed = true
 				}
 			} else if (op === 're' && operands.length >= 4) {
-				const nums = popPDFNumbers(operands, 4)
+				const nums = readPDFNumberSlice(operands, 4)
 				if (nums !== undefined) {
 					if (this.#curContour.length > 0) {
 						this.#pathContours.push(this.#curContour)
@@ -686,7 +683,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					if (xobj !== undefined) {
 						const subtype = xobj.dictionary.get('Subtype')
 						if (isPDFName(subtype) && subtype.value === 'Image') {
-							const decoded = await this.#decodeImageStream(xobj, bundle.colorSpaces, signal)
+							const decoded = await this.#decodeImageStream(xobj, bundle.spaces, signal)
 							if (decoded !== undefined) this.#emitImage(decoded)
 						} else if (isPDFName(subtype) && subtype.value === 'Form') {
 							this.#saveGraphics()
@@ -714,7 +711,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 								xobj.dictionary.get('Resources'),
 								signal,
 							)
-							const formRes = isPDFDict(formResObj) ? formResObj : resources
+							const formRes = isPDFDictionary(formResObj) ? formResObj : resources
 							const text = this.#text
 							await this.#interpretStream(this.#document.decode(xobj), formRes, depth + 1, signal)
 							this.#text = text
@@ -729,16 +726,16 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 
 	// Saves the current graphics state, refusing nesting past the depth cap.
 	#saveGraphics(): void {
-		if (this.#gsStack.length >= PDF_MAX_GRAPHICS_DEPTH) {
+		if (this.#gsStack.length >= PDF_GRAPHICS_DEPTH_LIMIT) {
 			throw new PDFError(
-				`Graphics state nesting passed the limit of ${PDF_MAX_GRAPHICS_DEPTH} saved states.`,
-				{ code: 'LIMIT', context: { limit: PDF_MAX_GRAPHICS_DEPTH } },
+				`Graphics state nesting passed the limit of ${PDF_GRAPHICS_DEPTH_LIMIT} saved states.`,
+				{ code: 'LIMIT', context: { limit: PDF_GRAPHICS_DEPTH_LIMIT } },
 			)
 		}
 		this.#gsStack.push(this.#gs)
 	}
 
-	#applyExtGState(dict: PDFDict): void {
+	#applyExtGState(dict: PDFDictionary): void {
 		const ca = dict.get('ca')
 		const capA = dict.get('CA')
 		const lw = dict.get('LW')
@@ -758,7 +755,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	// Selects a device color space and sets the non-stroking (`fill` true) or stroking color from operands.
 	#setDeviceColor(fill: boolean, space: PDFColorSpace, nums: readonly number[] | undefined): void {
 		if (nums === undefined) return
-		const color = convertPDFColorToRGB(space, nums)
+		const color = colorToPDFRGB(space, nums)
 		if (fill) this.#setFill({ space, color })
 		else this.#setStroke({ space, color })
 	}
@@ -774,7 +771,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	}
 
 	#appendCubicPath(op: 'c' | 'v' | 'y', operands: readonly PDFContentToken[]): void {
-		const nums = popPDFNumbers(operands, op === 'c' ? 6 : 4)
+		const nums = readPDFNumberSlice(operands, op === 'c' ? 6 : 4)
 		if (nums === undefined) return
 		const x1 = op === 'v' ? this.#curX : (nums[0] ?? 0)
 		const y1 = op === 'v' ? this.#curY : (nums[1] ?? 0)
@@ -855,7 +852,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					? flattenPDFOutline(outline, textMat, 0.12)
 					: font.program === undefined
 						? extractPDFStandardContours(
-								font.codeToUnicode.get(code) ?? PDF_WINANSI_UNICODE[code] ?? code,
+								font.encoding.unicodes.get(code) ?? PDF_WINANSI_UNICODE[code] ?? code,
 								textMat,
 								glyph.width,
 							)

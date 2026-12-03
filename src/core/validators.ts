@@ -1,6 +1,6 @@
 import type {
 	PDFBox,
-	PDFDict,
+	PDFDictionary,
 	PDFJob,
 	PDFJobOutcome,
 	PDFJobRefusal,
@@ -9,7 +9,7 @@ import type {
 	PDFName,
 	PDFObject,
 	PDFPageProfile,
-	PDFRef,
+	PDFReference,
 	PDFScannedImage,
 	PDFSourceInterface,
 	PDFStream,
@@ -22,7 +22,9 @@ import {
 	isBoolean,
 	isFiniteNumber,
 	isFunction,
+	isMap,
 	isNonEmptyString,
+	isNonNegativeInteger,
 	isNull,
 	isObject,
 	isRecord,
@@ -30,23 +32,7 @@ import {
 	isString,
 	isUint8Array,
 } from '@orkestrel/contract'
-import { PDF_JOB_OPERATIONS, PDF_JOB_REFUSAL_CODES } from './constants.js'
-
-/**
- * Checks whether an unknown value is a non-negative safe integer.
- *
- * @param value - Value to inspect
- * @returns True if the value is a non-negative safe integer; false otherwise
- *
- * @example
- * ```ts
- * isPDFNonNegativeInteger(0) // true
- * isPDFNonNegativeInteger(-1) // false
- * ```
- */
-export function isPDFNonNegativeInteger(value: unknown): value is number {
-	return isSafeInteger(value) && value >= 0
-}
+import { PDF_JOB_OPERATIONS, PDF_JOB_REFUSAL_CODES, PDF_OBJECT_DEPTH_LIMIT } from './constants.js'
 
 /**
  * Checks whether an unknown value is a positive safe integer.
@@ -112,7 +98,8 @@ export function isPDFSource(value: unknown): value is PDFSourceInterface {
 	return holds(() => {
 		if (!isObject(value)) return false
 		if (!('size' in value) || !('read' in value)) return false
-		return isPDFNonNegativeInteger(value.size) && isFunction(value.read)
+		const { size, read } = value
+		return isNonNegativeInteger(size) && isSafeInteger(size) && isFunction(read)
 	})
 }
 
@@ -140,45 +127,46 @@ export function isPDFName(value: unknown): value is PDFName {
 }
 
 /**
- * Checks whether an unknown value is a {@link PDFRef}.
+ * Checks whether an unknown value is a {@link PDFReference}.
  *
  * @param value - Value to inspect
  * @returns True if the value is a PDF indirect reference; false otherwise
  *
  * @example
  * ```ts
- * isPDFRef({ category: 'ref', id: 1, generation: 0 }) // true
- * isPDFRef({ id: 1, generation: 0 }) // false
+ * isPDFReference({ category: 'reference', id: 1, generation: 0 }) // true
+ * isPDFReference({ id: 1, generation: 0 }) // false
  * ```
  */
-export function isPDFRef(value: unknown): value is PDFRef {
-	return holds(
-		() =>
-			isObject(value) &&
-			'category' in value &&
-			value.category === 'ref' &&
-			'id' in value &&
-			isPDFNonNegativeInteger(value.id) &&
-			'generation' in value &&
-			isPDFNonNegativeInteger(value.generation),
-	)
+export function isPDFReference(value: unknown): value is PDFReference {
+	return holds(() => {
+		if (!isObject(value) || !('category' in value) || value.category !== 'reference') return false
+		if (!('id' in value) || !('generation' in value)) return false
+		const { id, generation } = value
+		return (
+			isNonNegativeInteger(id) &&
+			isSafeInteger(id) &&
+			isNonNegativeInteger(generation) &&
+			isSafeInteger(generation)
+		)
+	})
 }
 
 /**
- * Checks whether an unknown value is a {@link PDFDict}.
+ * Checks whether an unknown value is a {@link PDFDictionary}.
  *
  * @param value - Value to inspect
  * @returns True if the value is a `Map` representing a PDF dictionary; false otherwise
  *
  * @example
  * ```ts
- * isPDFDict(new Map([['Count', 1]])) // true
- * isPDFDict({}) // false
+ * isPDFDictionary(new Map([['Count', 1]])) // true
+ * isPDFDictionary({}) // false
  * ```
  */
-export function isPDFDict(value: unknown): value is PDFDict {
+export function isPDFDictionary(value: unknown): value is PDFDictionary {
 	return holds(() => {
-		if (!(value instanceof Map)) return false
+		if (!isMap(value)) return false
 		for (const [key] of value.entries()) {
 			if (!isString(key)) return false
 		}
@@ -205,26 +193,10 @@ export function isPDFStream(value: unknown): value is PDFStream {
 			'category' in value &&
 			value.category === 'stream' &&
 			'dictionary' in value &&
-			isPDFDict(value.dictionary) &&
+			isPDFDictionary(value.dictionary) &&
 			'raw' in value &&
 			isUint8Array(value.raw),
 	)
-}
-
-/**
- * Checks whether an unknown value is a readonly PDF array.
- *
- * @param value - Value to inspect
- * @returns True if the value is an array; false otherwise
- *
- * @example
- * ```ts
- * isPDFArray([0, 0, 612, 792]) // true
- * isPDFArray(null) // false
- * ```
- */
-export function isPDFArray(value: unknown): value is readonly PDFObject[] {
-	return Array.isArray(value)
 }
 
 /**
@@ -242,7 +214,7 @@ export function isPDFArray(value: unknown): value is readonly PDFObject[] {
 export function isPDFBox(value: unknown): value is PDFBox {
 	return holds(
 		() =>
-			Array.isArray(value) &&
+			isArray(value) &&
 			value.length === 4 &&
 			isFiniteNumber(value[0]) &&
 			isFiniteNumber(value[1]) &&
@@ -255,7 +227,7 @@ export function isPDFBox(value: unknown): value is PDFBox {
  * Checks whether an unknown value is a valid {@link PDFObject} within a recursion cap.
  *
  * @param value - Value to inspect
- * @param depth - Current nesting depth. Default: `0`
+ * @param depth - Current nesting depth; a value nested past {@link PDF_OBJECT_DEPTH_LIMIT} fails. Default: `0`
  * @returns True if the value is a valid PDF object; false otherwise
  *
  * @example
@@ -265,25 +237,26 @@ export function isPDFBox(value: unknown): value is PDFBox {
  * ```
  */
 export function isPDFObject(value: unknown, depth = 0): value is PDFObject {
-	if (depth > 64) return false
+	if (!isSafeInteger(depth) || depth < 0 || depth > PDF_OBJECT_DEPTH_LIMIT) return false
 	return holds(() => {
 		if (isNull(value) || isBoolean(value) || isFiniteNumber(value) || isUint8Array(value)) {
 			return true
 		}
-		if (isPDFName(value) || isPDFRef(value)) return true
+		if (isPDFName(value) || isPDFReference(value)) return true
 		if (isPDFStream(value)) {
-			for (const entry of value.dictionary.values()) {
+			const dictionary = value.dictionary
+			for (const entry of dictionary.values()) {
 				if (!isPDFObject(entry, depth + 1)) return false
 			}
 			return true
 		}
-		if (isPDFDict(value)) {
+		if (isPDFDictionary(value)) {
 			for (const entry of value.values()) {
 				if (!isPDFObject(entry, depth + 1)) return false
 			}
 			return true
 		}
-		if (Array.isArray(value)) {
+		if (isArray(value)) {
 			return value.every((entry) => isPDFObject(entry, depth + 1))
 		}
 		return false
@@ -310,21 +283,22 @@ export function isPDFByteArray(value: unknown): value is Uint8Array<ArrayBuffer>
  * Checks whether an unknown value is a {@link PDFScannedImage}.
  *
  * @param value - Value to inspect
- * @returns True if the value is a `'jpeg'` or `'decoded'` scanned image with positive integer sides; false otherwise
+ * @returns True if the value is a `'jpeg'` or `'raw'` scanned image with positive integer sides; false otherwise
  *
  * @example
  * ```ts
- * isPDFScannedImage({ encoding: 'decoded', width: 1, height: 1, pixels: new Uint8Array(3) }) // true
- * isPDFScannedImage({ encoding: 'jpeg', width: 1, height: 1, pixels: new Uint8Array(3) }) // false
+ * isPDFScannedImage({ format: 'raw', width: 1, height: 1, pixels: new Uint8Array(3) }) // true
+ * isPDFScannedImage({ format: 'jpeg', width: 1, height: 1, pixels: new Uint8Array(3) }) // false
  * ```
  */
 export function isPDFScannedImage(value: unknown): value is PDFScannedImage {
 	return holds(() => {
 		if (!isRecord(value)) return false
-		if (!isPDFPositiveInteger(value.width) || !isPDFPositiveInteger(value.height)) return false
-		if (!isPDFByteArray(value.pixels)) return false
-		if (value.encoding === 'decoded') return true
-		return value.encoding === 'jpeg' && isPDFByteArray(value.jpeg)
+		const { width, height, pixels, format, jpeg } = value
+		if (!isPDFPositiveInteger(width) || !isPDFPositiveInteger(height)) return false
+		if (!isPDFByteArray(pixels)) return false
+		if (format === 'raw') return true
+		return format === 'jpeg' && isPDFByteArray(jpeg)
 	})
 }
 
@@ -344,11 +318,14 @@ export function isPDFTextPage(value: unknown): value is PDFTextPage {
 	return holds(
 		() =>
 			isRecord(value) &&
-			isPDFNonNegativeInteger(value.index) &&
+			isNonNegativeInteger(value.index) &&
+			isSafeInteger(value.index) &&
 			isPDFPositiveNumber(value.width) &&
 			isPDFPositiveNumber(value.height) &&
-			isPDFNonNegativeInteger(value.glyphs) &&
-			isPDFNonNegativeInteger(value.unmapped) &&
+			isNonNegativeInteger(value.glyphs) &&
+			isSafeInteger(value.glyphs) &&
+			isNonNegativeInteger(value.unmapped) &&
+			isSafeInteger(value.unmapped) &&
 			isArray(value.blocks) &&
 			value.blocks.every(
 				(block) =>
@@ -376,11 +353,16 @@ export function isPDFPageProfile(value: unknown): value is PDFPageProfile {
 	return holds(
 		() =>
 			isRecord(value) &&
-			isPDFNonNegativeInteger(value.glyphs) &&
-			isPDFNonNegativeInteger(value.unmapped) &&
-			isPDFNonNegativeInteger(value.hidden) &&
-			isPDFNonNegativeInteger(value.images) &&
-			isPDFNonNegativeInteger(value.paths) &&
+			isNonNegativeInteger(value.glyphs) &&
+			isSafeInteger(value.glyphs) &&
+			isNonNegativeInteger(value.unmapped) &&
+			isSafeInteger(value.unmapped) &&
+			isNonNegativeInteger(value.hidden) &&
+			isSafeInteger(value.hidden) &&
+			isNonNegativeInteger(value.images) &&
+			isSafeInteger(value.images) &&
+			isNonNegativeInteger(value.paths) &&
+			isSafeInteger(value.paths) &&
 			isFiniteNumber(value.coverage) &&
 			value.coverage >= 0 &&
 			value.coverage <= 1,
@@ -440,7 +422,7 @@ export function isPDFJob<TSource = PDFJobSource>(
 		if (value.limits !== undefined && !isRecord(value.limits)) return false
 		const operation = value.operation
 		if (operation === 'count') return true
-		if (!isPDFNonNegativeInteger(value.index)) return false
+		if (!isNonNegativeInteger(value.index) || !isSafeInteger(value.index)) return false
 		if (operation === 'render' || operation === 'png') {
 			return value.render === undefined || isRecord(value.render)
 		}
@@ -495,20 +477,28 @@ export function isPDFJobResult(value: unknown): value is PDFJobResult {
 		if (!isRecord(value) || 'code' in value) return false
 		const operation = value.operation
 		if (operation === 'count') {
-			return isPDFNonNegativeInteger(value.count) && isString(value.version)
+			const { count, version } = value
+			return isNonNegativeInteger(count) && isSafeInteger(count) && isString(version)
 		}
+		const index = value.index
+		if (!isNonNegativeInteger(index) || !isSafeInteger(index)) return false
 		if (operation === 'text') return isPDFTextPage(value.text)
-		if (!isPDFNonNegativeInteger(value.index)) return false
-		if (operation === 'scan') return value.image === undefined || isPDFScannedImage(value.image)
+		if (operation === 'scan') {
+			const image = value.image
+			return image === undefined || isPDFScannedImage(image)
+		}
 		if (operation === 'profile') return isPDFPageProfile(value.profile)
-		if (!isPDFPositiveInteger(value.width) || !isPDFPositiveInteger(value.height)) return false
+		const { width, height } = value
+		if (!isPDFPositiveInteger(width) || !isPDFPositiveInteger(height)) return false
 		if (operation === 'png') return isPDFByteArray(value.png)
+		const { channels, peak, pixels } = value
 		return (
 			operation === 'render' &&
-			isPDFPositiveInteger(value.channels) &&
-			isPDFNonNegativeInteger(value.peak) &&
-			isPDFByteArray(value.pixels) &&
-			value.pixels.length === value.width * value.height * value.channels
+			isPDFPositiveInteger(channels) &&
+			isNonNegativeInteger(peak) &&
+			isSafeInteger(peak) &&
+			isPDFByteArray(pixels) &&
+			pixels.length === width * height * channels
 		)
 	})
 }

@@ -2,10 +2,14 @@ import {
 	createPDFDocument,
 	createPDFHTTPSource,
 	createPDFJobSource,
+	createPDFPageAnalyzer,
 	createPDFPageRenderer,
 	isPDFError,
 	PDFHTTPSource,
 	PDFMemorySource,
+	PDFMeteredSource,
+	PDFPageAnalyzer,
+	renderPDFText,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildSimpleBlankPDF, captureThrown, createRangeFetchStub } from '../../setup.js'
@@ -57,6 +61,19 @@ describe('createPDFPageRenderer', () => {
 	})
 })
 
+describe('createPDFPageAnalyzer', () => {
+	it('creates a page analyzer instance that reads nothing until asked', async () => {
+		const metered = new PDFMeteredSource(new PDFMemorySource(buildSimpleBlankPDF()))
+		const page = await (await createPDFDocument(metered)).page(0)
+		const before = metered.profile.calls
+		const analyzer = createPDFPageAnalyzer(page, { layout: { gutter: 2 } })
+		expect(analyzer).toBeInstanceOf(PDFPageAnalyzer)
+		expect(metered.profile.calls).toBe(before)
+		expect(renderPDFText(await analyzer.text())).toBe('HELLO-PDF')
+		expect(metered.profile.calls).toBeGreaterThan(before)
+	})
+})
+
 describe('createPDFJobSource', () => {
 	const bytes = buildSimpleBlankPDF()
 
@@ -89,7 +106,7 @@ describe('createPDFJobSource', () => {
 		const server = await startRangeFixtureServer(bytes)
 		try {
 			await expect(
-				createPDFJobSource({ via: 'url', url: server.url }, AbortSignal.abort()),
+				createPDFJobSource({ via: 'url', url: server.url }, { signal: AbortSignal.abort() }),
 			).rejects.toMatchObject({ code: 'ABORT' })
 			expect(server.requests).toEqual([])
 		} finally {

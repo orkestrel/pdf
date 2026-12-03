@@ -1,6 +1,6 @@
 # @orkestrel/pdf
 
-> A bounded-memory PDF reader, rasterizer, and text extractor: random-access byte sources, a streaming parser, strip-by-strip RGB24 rendering with a PNG encoder, reading-order text, and pooled worker jobs, in pure TypeScript for Node and the browser.
+> A bounded-memory PDF reader, rasterizer, and text extractor: random-access byte sources, a lazy random-access parser, strip-by-strip RGB24 rendering with a PNG encoder, reading-order text, and pooled worker jobs, in pure TypeScript for Node and the browser.
 
 Open a PDF through a random-access byte source with the `createPDFDocument` function, resolve a
 page with `document.page`, and rasterize it with `createPDFPageRenderer`. The renderer yields
@@ -88,17 +88,19 @@ await source.destroy()
 Render pages on a pool of worker threads. The thread script registers the job handler:
 
 ```ts
-// pdf.worker.ts
+// pdf.worker.js
 import { servePDFNodeWorker } from '@orkestrel/pdf/server'
 
 servePDFNodeWorker()
 ```
 
+Enqueue jobs against that worker module from the host process:
+
 ```ts
 import { createPDFNodeWorker } from '@orkestrel/pdf/server'
 
 const worker = createPDFNodeWorker({
-	script: new URL('./pdf.worker.ts', import.meta.url),
+	script: new URL('./pdf.worker.js', import.meta.url),
 	concurrency: 4,
 })
 const outcome = await worker.enqueue({

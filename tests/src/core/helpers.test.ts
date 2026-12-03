@@ -25,16 +25,16 @@ import {
 	buildPDFInflateTable,
 	buildPDFJPEGHuffmanTable,
 	compositePDFImageIntoStrip,
-	computePDFCFFSubrBias,
+	computePDFCFFSubroutineBias,
 	computePDFChromaRowPair,
 	computePDFJPEGIDCTBlock,
 	computePDFPageTransform,
-	convertPDFColorToRGB,
+	colorToPDFRGB,
 	dashPDFContours,
 	decryptPDFType1Cipher,
 	extendPDFJPEGValue,
 	findPDFCMapRunEnd,
-	fitPDFGridSides,
+	computePDFGridSides,
 	groupPDFContentTokens,
 	growPDFInflateOutput,
 	intersectPDFBox,
@@ -42,17 +42,17 @@ import {
 	measurePDFContours,
 	multiplyPDFMatrix,
 	normalizePDFRotate,
-	popPDFNumbers,
+	readPDFNumberSlice,
 	rasterizePDFContoursIntoStrip,
 	readPDFInflateBits,
 	readPDFInflateSymbol,
-	readPDFLastNumber,
-	readPDFTrueTypeCoords,
+	findPDFLastNumber,
+	readPDFTrueTypeCoordinates,
 	scanPDFCMapTokens,
 	strokePDFContours,
-	validatePDFBox,
+	checkPDFBox,
 	PDF_SCAN_INITIAL,
-	PDF_SCAN_SAFE_OPERATORS,
+	PDF_SCAN_BLOCKING_OPERATORS,
 	peekPDFInflateBits,
 	readPDFBigEndianBits,
 	resolvePDFCIDGlyphId,
@@ -70,19 +70,19 @@ import {
 	computePDFGrid,
 	computePDFPieces,
 	encodePDFPNG,
-	PDF_DEFAULT_LIMITS,
+	PDF_DEFAULT_LIMIT_POLICY,
 	PDF_PIECE_LIMIT,
 	PDFError,
 	quotePDFFaultText,
 	readPDFBigEndianUint,
 	readPDFResponseBytes,
-	renderPDFRangeResponse,
-	renderPDFReceivedValue,
+	describePDFRangeResponse,
+	describePDFReceivedValue,
 	requestPDFRange,
 	resolvePDFLimit,
 	resolvePDFLimits,
 	resolvePDFRenderDimensions,
-	skipPDFTrivia,
+	advancePDFTrivia,
 	snapPDFGridSide,
 	isPDFPositiveInteger,
 } from '@src/core'
@@ -106,27 +106,64 @@ import {
 	findPDFGaps,
 	inferPDFPageCategory,
 	isPDFError,
-	listPDFDifferences,
+	collectPDFDifferences,
 	measurePDFUnitSquare,
 	normalizePDFText,
-	parsePDFContentTokens,
-	PDF_MAX_GRAPHICS_DEPTH,
-	PDF_PAGE_THRESHOLDS,
+	readPDFContentTokens,
+	PDF_GRAPHICS_DEPTH_LIMIT,
+	PDF_DEFAULT_PAGE_THRESHOLD,
 	PDF_TEXT_INITIAL,
-	PDF_TEXT_LAYOUT,
+	PDF_DEFAULT_TEXT_LAYOUT,
 	renderPDFText,
 	resolvePDFTextLayout,
 	showPDFText,
 } from '@src/core'
+import { collectPDFJobBuffers, compactPDFBytes } from '@src/core'
 import {
-	collectPDFJobBuffers,
-	compactPDFBytes,
-	PDF_ERROR_CODES,
-	PDF_JOB_REFUSAL_CODES,
-	toPDFJobRefusal,
+	createPDFDocument,
+	decodePDFHexBytes,
+	decodePDFToUnicodeHex,
+	extractPDFCFFFont,
+	extractPDFCIDWidths,
+	extractPDFTrueTypeFont,
+	extractPDFType1Font,
+	isPDFDictionary,
+	offsetPDFToUnicodeHex,
+	PDF_CMAP_ENTRY_LIMIT,
+	PDFFontProgram,
+	readPDFCFFDictionary,
+	readPDFCFFIndex,
+	readPDFCFFReal,
+	readPDFColorSpace,
+	readPDFContentArray,
+	readPDFDecodePolicy,
+	readPDFEntries,
+	readPDFFont,
+	readPDFFontProgram,
+	readPDFHexString,
+	readPDFIndirectObject,
+	readPDFInlineImage,
+	readPDFName,
+	readPDFObject,
+	readPDFObjectStreamSlices,
+	readPDFResources,
+	readPDFToken,
+	readPDFToUnicodeCMap,
+	readPDFValue,
+	readPDFXRefStreamEntries,
+	readPDFXRefTable,
+	resolvePDFCFFString,
+	resolvePDFColorSpace,
+	resolvePDFFontEncoding,
 } from '@src/core'
+import { isArray } from '@orkestrel/contract'
 import { describe, expect, it } from 'vitest'
 import {
+	asPDFMap,
+	buildClassicPDF,
+	buildMinimalCFFFont,
+	buildMinimalTrueTypeSFNT,
+	buildPDFStreamObject,
 	captureThrown,
 	createRangeFetchStub,
 	decodeRGB24PNGForTest,
@@ -139,29 +176,29 @@ const WALK_FONTS: ReadonlyMap<string, PDFResolvedFont> = new Map([
 		'F1',
 		{
 			composite: false,
-			baseFont: 'Helvetica',
-			defaultWidth: 500,
-			widths: new Map([
-				[65, 600],
-				[32, 250],
-			]),
-			codeToName: new Map(),
-			codeToUnicode: new Map([
-				[65, 65],
-				[32, 32],
-			]),
+			widths: {
+				missing: 500,
+				codes: new Map([
+					[65, 600],
+					[32, 250],
+				]),
+			},
+			encoding: {
+				names: new Map(),
+				unicodes: new Map([
+					[65, 65],
+					[32, 32],
+				]),
+			},
 		},
 	],
 	[
 		'F2',
 		{
 			composite: true,
-			baseFont: 'Wide',
-			defaultWidth: 1000,
-			widths: new Map([[258, 400]]),
+			widths: { missing: 1000, codes: new Map([[258, 400]]) },
 			toUnicode: new Map([[258, 'fi']]),
-			codeToName: new Map(),
-			codeToUnicode: new Map(),
+			encoding: { names: new Map(), unicodes: new Map() },
 		},
 	],
 ])
@@ -169,9 +206,86 @@ const WALK_FONTS: ReadonlyMap<string, PDFResolvedFont> = new Map([
 const EMPTY_BUNDLE: PDFResourceBundle = {
 	fonts: WALK_FONTS,
 	xobjects: new Map(),
-	extGStates: new Map(),
-	colorSpaces: new Map(),
+	states: new Map(),
+	spaces: new Map(),
 }
+
+// A PFA Type 1 program: glyph `A` calls a subroutine, and the eexec section is hex encoded.
+const TYPE1_HEAD =
+	'%!PS-AdobeFont-1.0: Minimal\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\ndup 65 /A put\ncurrentfile eexec\n'
+const TYPE1_EEXEC =
+	'd9d66f6370c127631d461395c0f5a29fb936938b631100c8c7e3d246e91fa6931d012bc2ca2115e64198b841d7824ee75dcee48408b4f9610f20a7e9d98864e232193d3e2265d2b189295afe7cf3989bedc916ad4751a403df282e780b9b0833fd671de59115ba569edaca7a58df61f676b80bae5f2f'
+
+// One page whose resources name a simple, an embedded TrueType, and a composite font, two
+// XObjects, two graphics states, and three color spaces, for the resource readers.
+const FONT_PDF = buildClassicPDF(
+	[
+		{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+		{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+		{
+			id: 3,
+			body: encodeASCIIBytes(
+				'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources 16 0 R /Contents 12 0 R >>',
+			),
+		},
+		{
+			id: 4,
+			body: encodeASCIIBytes(
+				'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /Widths [700 650] /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /uni20AC /g9 300 /A] >> >>',
+			),
+		},
+		{
+			id: 5,
+			body: encodeASCIIBytes(
+				'<< /Type /Font /Subtype /TrueType /BaseFont /Custom /FontDescriptor 13 0 R >>',
+			),
+		},
+		{
+			id: 6,
+			body: encodeASCIIBytes(
+				'<< /Type /Font /Subtype /Type0 /BaseFont /Wide /DescendantFonts [7 0 R] /ToUnicode 8 0 R >>',
+			),
+		},
+		{
+			id: 7,
+			body: encodeASCIIBytes(
+				'<< /Type /Font /Subtype /CIDFontType2 /DW 900 /W [1 [450]] /CIDToGIDMap 15 0 R >>',
+			),
+		},
+		buildPDFStreamObject(
+			8,
+			'',
+			encodeASCIIBytes('begincmap\n1 beginbfchar\n<0001> <0048>\nendbfchar\nendcmap'),
+		),
+		buildPDFStreamObject(
+			9,
+			'/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8',
+			Uint8Array.of(0),
+		),
+		buildPDFStreamObject(
+			10,
+			'/Type /XObject /Subtype /Form /BBox [0 0 200 200]',
+			encodeASCIIBytes('0 0 10 10 re f'),
+		),
+		buildPDFStreamObject(11, '/N 1', Uint8Array.of(0)),
+		buildPDFStreamObject(12, '', encodeASCIIBytes('BT /F1 12 Tf 10 10 Td (AB) Tj ET')),
+		{
+			id: 13,
+			body: encodeASCIIBytes(
+				'<< /Type /FontDescriptor /FontName /Custom /MissingWidth 333 /FontFile2 14 0 R >>',
+			),
+		},
+		buildPDFStreamObject(14, '', buildMinimalTrueTypeSFNT()),
+		buildPDFStreamObject(15, '', Uint8Array.of(0, 0, 0, 5)),
+		{
+			id: 16,
+			body: encodeASCIIBytes(
+				'<< /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R /Bad 9 0 R >> /XObject << /Im1 9 0 R /Fm1 10 0 R /Odd 4 0 R >> /ExtGState << /G1 << /ca 0.5 >> /G2 9 0 R >> /ColorSpace << /CS1 [/Indexed /DeviceRGB 1 <000000FFFFFF>] /CS2 [/ICCBased 11 0 R] /CS3 /DeviceCMYK >> >>',
+			),
+		},
+	],
+	1,
+)
 
 const START: PDFAnalysisState = {
 	ctm: [1, 0, 0, -1, 0, 200],
@@ -243,11 +357,11 @@ describe('encodePDFPNG', () => {
 
 describe('resolvePDFLimits', () => {
 	it('answers the defaults when omitted and merges nested overrides', () => {
-		expect(resolvePDFLimits()).toBe(PDF_DEFAULT_LIMITS)
+		expect(resolvePDFLimits()).toBe(PDF_DEFAULT_LIMIT_POLICY)
 		const merged = resolvePDFLimits({ stream: { bytes: 1024 }, extent: 10_000 })
-		expect(merged.stream).toStrictEqual({ ...PDF_DEFAULT_LIMITS.stream, bytes: 1024 })
+		expect(merged.stream).toStrictEqual({ ...PDF_DEFAULT_LIMIT_POLICY.stream, bytes: 1024 })
 		expect(merged.extent).toBe(10_000)
-		expect(merged.depth).toStrictEqual(PDF_DEFAULT_LIMITS.depth)
+		expect(merged.depth).toStrictEqual(PDF_DEFAULT_LIMIT_POLICY.depth)
 	})
 
 	it('refuses a non-record, an undeclared key, and a malformed cap by key path', () => {
@@ -281,15 +395,15 @@ describe('resolvePDFLimits', () => {
 	})
 })
 
-describe('renderPDFReceivedValue', () => {
+describe('describePDFReceivedValue', () => {
 	it('quotes strings and describes composite values', () => {
-		expect(renderPDFReceivedValue('64')).toBe('"64"')
-		expect(renderPDFReceivedValue(Number.NaN)).toBe('NaN')
-		expect(renderPDFReceivedValue(undefined)).toBe('undefined')
-		expect(renderPDFReceivedValue([1])).toBe('an array')
-		expect(renderPDFReceivedValue({})).toBe('an object')
-		expect(renderPDFReceivedValue(null)).toBe('null')
-		expect(renderPDFReceivedValue(() => 1)).toBe('a function')
+		expect(describePDFReceivedValue('64')).toBe('"64"')
+		expect(describePDFReceivedValue(Number.NaN)).toBe('NaN')
+		expect(describePDFReceivedValue(undefined)).toBe('undefined')
+		expect(describePDFReceivedValue([1])).toBe('an array')
+		expect(describePDFReceivedValue({})).toBe('an object')
+		expect(describePDFReceivedValue(null)).toBe('null')
+		expect(describePDFReceivedValue(() => 1)).toBe('a function')
 	})
 })
 
@@ -297,8 +411,9 @@ describe('quotePDFFaultText', () => {
 	it('quotes short text as JSON and clips text past 160 characters with an ellipsis', () => {
 		expect(quotePDFFaultText('a"b')).toBe('"a\\"b"')
 		const clipped = quotePDFFaultText('x'.repeat(200))
-		expect(clipped).toBe(`"${'x'.repeat(157)}..."`)
+		expect(clipped).toBe(`"${'x'.repeat(159)}…"`)
 		expect(quotePDFFaultText('y'.repeat(160))).toBe(`"${'y'.repeat(160)}"`)
+		expect(quotePDFFaultText(`${'z'.repeat(158)}\u{1F600}tail`)).toBe(`"${'z'.repeat(158)}…"`)
 	})
 })
 
@@ -314,7 +429,7 @@ describe('buildPDFSourceError and checkPDFSignal', () => {
 		expect(wrapped).toMatchObject({ code: 'SOURCE', message: 'failed', cause })
 	})
 
-	it('returns for an absent or live signal and throws ABORT with the subject and reason once aborted', () => {
+	it('returns for an absent or live signal and throws ABORT with the subject and reason after aborting', () => {
 		expect(() => checkPDFSignal(undefined, 'The read')).not.toThrow()
 		expect(() => checkPDFSignal(new AbortController().signal, 'The read')).not.toThrow()
 		const reason = new Error('stop')
@@ -375,11 +490,11 @@ describe('PDF range request helpers', () => {
 	})
 
 	it('describes a response by its status and quoted Content-Range', () => {
-		expect(renderPDFRangeResponse(new Response(null, { status: 200 }))).toBe(
+		expect(describePDFRangeResponse(new Response(null, { status: 200 }))).toBe(
 			'status 200 and Content-Range "null"',
 		)
 		expect(
-			renderPDFRangeResponse(
+			describePDFRangeResponse(
 				new Response(null, { status: 206, headers: { 'content-range': 'bytes 0-0/9' } }),
 			),
 		).toBe('status 206 and Content-Range "bytes 0-0/9"')
@@ -573,10 +688,10 @@ describe('PDF PNG chunk and strip encoding', () => {
 
 describe('PDF byte scanning helpers', () => {
 	it('skips whitespace and comments up to the next token and stays put on a token', () => {
-		expect(skipPDFTrivia(encodeASCIIBytes('  %note\r\n \t/X'), 0)).toBe(11)
-		expect(skipPDFTrivia(encodeASCIIBytes('/X'), 0)).toBe(0)
-		expect(skipPDFTrivia(encodeASCIIBytes('   '), 0)).toBe(3)
-		expect(skipPDFTrivia(encodeASCIIBytes('%only a comment'), 0)).toBe(15)
+		expect(advancePDFTrivia(encodeASCIIBytes('  %note\r\n \t/X'), 0)).toBe(11)
+		expect(advancePDFTrivia(encodeASCIIBytes('/X'), 0)).toBe(0)
+		expect(advancePDFTrivia(encodeASCIIBytes('   '), 0)).toBe(3)
+		expect(advancePDFTrivia(encodeASCIIBytes('%only a comment'), 0)).toBe(15)
 	})
 
 	it('reads a big-endian unsigned integer and pads bytes past the end with zero', () => {
@@ -587,15 +702,15 @@ describe('PDF byte scanning helpers', () => {
 	})
 })
 
-describe('fitPDFGridSides', () => {
+describe('computePDFGridSides', () => {
 	it('trims one side at a time toward the aspect until the grid fits the budget', () => {
-		expect(fitPDFGridSides(20, 25, 400, 0.8)).toStrictEqual([18, 22])
-		expect(fitPDFGridSides(4, 4, 16, 1)).toStrictEqual([4, 4])
-		expect(fitPDFGridSides(3, 3, 0, 1)).toStrictEqual([1, 1])
+		expect(computePDFGridSides(20, 25, 400, 0.8)).toStrictEqual([18, 22])
+		expect(computePDFGridSides(4, 4, 16, 1)).toStrictEqual([4, 4])
+		expect(computePDFGridSides(3, 3, 0, 1)).toStrictEqual([1, 1])
 	})
 
 	it('stops after 1024 trims', () => {
-		const [columns, rows] = fitPDFGridSides(5000, 5000, 1, 1)
+		const [columns, rows] = computePDFGridSides(5000, 5000, 1, 1)
 		expect(columns + rows).toBe(10_000 - 1024)
 	})
 })
@@ -677,9 +792,9 @@ describe('advancePDFScan', () => {
 	})
 
 	it('lists the text-showing and path-painting operators', () => {
-		expect(PDF_SCAN_SAFE_OPERATORS).toContain('Tj')
-		expect(PDF_SCAN_SAFE_OPERATORS).toContain('b*')
-		expect(PDF_SCAN_SAFE_OPERATORS).not.toContain('Do')
+		expect(PDF_SCAN_BLOCKING_OPERATORS).toContain('Tj')
+		expect(PDF_SCAN_BLOCKING_OPERATORS).toContain('b*')
+		expect(PDF_SCAN_BLOCKING_OPERATORS).not.toContain('Do')
 	})
 })
 
@@ -719,24 +834,21 @@ describe('deflate helpers', () => {
 
 describe('font and image helpers', () => {
 	it('picks the CFF subroutine bias at each size boundary', () => {
-		expect(computePDFCFFSubrBias(0)).toBe(107)
-		expect(computePDFCFFSubrBias(1239)).toBe(107)
-		expect(computePDFCFFSubrBias(1240)).toBe(1131)
-		expect(computePDFCFFSubrBias(33_899)).toBe(1131)
-		expect(computePDFCFFSubrBias(33_900)).toBe(32_768)
+		expect(computePDFCFFSubroutineBias(0)).toBe(107)
+		expect(computePDFCFFSubroutineBias(1239)).toBe(107)
+		expect(computePDFCFFSubroutineBias(1240)).toBe(1131)
+		expect(computePDFCFFSubroutineBias(33_899)).toBe(1131)
+		expect(computePDFCFFSubroutineBias(33_900)).toBe(32_768)
 	})
 
 	it('maps a CID through /CIDToGIDMap or keeps it when the font has none', () => {
 		const font: PDFResolvedFont = {
 			composite: true,
-			baseFont: 'F',
-			defaultWidth: 1000,
-			widths: new Map(),
-			codeToName: new Map(),
-			codeToUnicode: new Map(),
+			widths: { missing: 1000, codes: new Map() },
+			encoding: { names: new Map(), unicodes: new Map() },
 		}
 		expect(resolvePDFCIDGlyphId(font, 5)).toBe(5)
-		const mapped = { ...font, cidToGid: Uint8Array.of(0, 0, 1, 2) }
+		const mapped = { ...font, cidToGID: Uint8Array.of(0, 0, 1, 2) }
 		expect(resolvePDFCIDGlyphId(mapped, 1)).toBe(0x0102)
 		expect(resolvePDFCIDGlyphId(mapped, 9)).toBe(0)
 	})
@@ -764,27 +876,27 @@ describe('font and image helpers', () => {
 		expect(table.fast[64]).toBe((9 << 4) | 2)
 		expect(table.fast[128]).toBe(-1)
 		expect(table.codes).toStrictEqual([0, 1])
-		expect(table.maxCode[2]).toBe(1)
-		expect(table.maxCode[1]).toBe(-1)
+		expect(table.limits[2]).toBe(1)
+		expect(table.limits[1]).toBe(-1)
 		expect(Array.from(table.values)).toStrictEqual([5, 9])
 	})
 })
 
 describe('resolvePDFDashStart', () => {
 	it('finds the pattern slot and the length left in it for a phase', () => {
-		expect(resolvePDFDashStart([3, 2], 0)).toStrictEqual({ index: 0, remaining: 3 })
-		expect(resolvePDFDashStart([3, 2], 4)).toStrictEqual({ index: 1, remaining: 1 })
-		expect(resolvePDFDashStart([3, 2], 5)).toStrictEqual({ index: 0, remaining: 3 })
-		expect(resolvePDFDashStart([3, 2], -1)).toStrictEqual({ index: 1, remaining: 1 })
-		expect(resolvePDFDashStart([0, 2], 0)).toStrictEqual({ index: 1, remaining: 2 })
+		expect(resolvePDFDashStart([3, 2], 0)).toStrictEqual({ index: 0, left: 3 })
+		expect(resolvePDFDashStart([3, 2], 4)).toStrictEqual({ index: 1, left: 1 })
+		expect(resolvePDFDashStart([3, 2], 5)).toStrictEqual({ index: 0, left: 3 })
+		expect(resolvePDFDashStart([3, 2], -1)).toStrictEqual({ index: 1, left: 1 })
+		expect(resolvePDFDashStart([0, 2], 0)).toStrictEqual({ index: 1, left: 2 })
 	})
 
 	it('falls back to the first slot for a pattern with no length or a non-finite phase', () => {
-		expect(resolvePDFDashStart([0, 0], 3)).toStrictEqual({ index: 0, remaining: 1e-4 })
-		expect(resolvePDFDashStart([], 3)).toStrictEqual({ index: 0, remaining: 1 })
+		expect(resolvePDFDashStart([0, 0], 3)).toStrictEqual({ index: 0, left: 1e-4 })
+		expect(resolvePDFDashStart([], 3)).toStrictEqual({ index: 0, left: 1 })
 		expect(resolvePDFDashStart([3, 2], Number.POSITIVE_INFINITY)).toStrictEqual({
 			index: 0,
-			remaining: 3,
+			left: 3,
 		})
 	})
 
@@ -796,7 +908,7 @@ describe('resolvePDFDashStart', () => {
 		const walked = Math.floor(phase / 3) * 2
 		const into = phase - Math.floor(phase / 3) * 3
 		expect(start.index).toBe(into < 2 ? walked : walked + 1)
-		expect(start.remaining).toBeCloseTo(into < 2 ? 2 - into : 3 - into, 6)
+		expect(start.left).toBeCloseTo(into < 2 ? 2 - into : 3 - into, 6)
 	})
 })
 
@@ -808,14 +920,14 @@ describe('dashPDFContours', () => {
 		]
 		expect(dashPDFContours([line], [4, 2], 0, false)).toStrictEqual([
 			{
-				poly: [
+				points: [
 					[0, 0],
 					[4, 0],
 				],
 				closed: false,
 			},
 			{
-				poly: [
+				points: [
 					[6, 0],
 					[10, 0],
 				],
@@ -829,11 +941,11 @@ describe('dashPDFContours', () => {
 		]
 		const dashes = dashPDFContours([bent], [2, 1], 0, false)
 		expect(dashes).toHaveLength(2)
-		expect(dashes[0]?.poly).toStrictEqual([
+		expect(dashes[0]?.points).toStrictEqual([
 			[0, 0],
 			[2, 0],
 		])
-		expect(dashes[1]?.poly).toStrictEqual([
+		expect(dashes[1]?.points).toStrictEqual([
 			[3, 0],
 			[3, 2],
 		])
@@ -845,7 +957,7 @@ describe('dashPDFContours', () => {
 			[10, 0],
 		]
 		const dashes = dashPDFContours([line], [4, 2], 4, false)
-		expect(dashes[0]?.poly[0]).toStrictEqual([2, 0])
+		expect(dashes[0]?.points[0]).toStrictEqual([2, 0])
 	})
 
 	it('returns the polylines unchanged for a pattern with no length', () => {
@@ -853,7 +965,7 @@ describe('dashPDFContours', () => {
 			[0, 0],
 			[10, 0],
 		]
-		expect(dashPDFContours([line], [0, 0], 0, true)).toStrictEqual([{ poly: line, closed: true }])
+		expect(dashPDFContours([line], [0, 0], 0, true)).toStrictEqual([{ points: line, closed: true }])
 	})
 
 	it('dashes a 50 000 element pattern over a long polyline in linear passes', () => {
@@ -940,11 +1052,11 @@ describe('applyPDFTIFFPredictor', () => {
 describe('page box helpers', () => {
 	it('validates a box with positive extent inside the limit and returns it', () => {
 		const box: PDFBox = [0, 0, 612, 792]
-		expect(validatePDFBox(box, 14_400)).toBe(box)
-		expect(captureThrown(() => validatePDFBox([0, 0, 0, 10], 100))).toMatchObject({
+		expect(checkPDFBox(box, 14_400)).toBe(box)
+		expect(captureThrown(() => checkPDFBox([0, 0, 0, 10], 100))).toMatchObject({
 			code: 'FORMAT',
 		})
-		expect(captureThrown(() => validatePDFBox([0, 0, 500, 10], 100))).toMatchObject({
+		expect(captureThrown(() => checkPDFBox([0, 0, 500, 10], 100))).toMatchObject({
 			code: 'LIMIT',
 		})
 	})
@@ -972,12 +1084,12 @@ describe('content operand helpers', () => {
 	const label: PDFContentToken = { category: 'name', value: 'N' }
 
 	it('reads the trailing numeric operands or undefined', () => {
-		expect(popPDFNumbers([label, one, two], 2)).toStrictEqual([1, 2])
-		expect(popPDFNumbers([one, label], 2)).toBeUndefined()
-		expect(popPDFNumbers([one], 2)).toBeUndefined()
-		expect(readPDFLastNumber([label, two])).toBe(2)
-		expect(readPDFLastNumber([two, label])).toBeUndefined()
-		expect(readPDFLastNumber([])).toBeUndefined()
+		expect(readPDFNumberSlice([label, one, two], 2)).toStrictEqual([1, 2])
+		expect(readPDFNumberSlice([one, label], 2)).toBeUndefined()
+		expect(readPDFNumberSlice([one], 2)).toBeUndefined()
+		expect(findPDFLastNumber([label, two])).toBe(2)
+		expect(findPDFLastNumber([two, label])).toBeUndefined()
+		expect(findPDFLastNumber([])).toBeUndefined()
 	})
 
 	it('groups tokens into operator and image steps with their operands', () => {
@@ -1108,11 +1220,11 @@ describe('font and image leaf helpers', () => {
 	it('reads delta-encoded TrueType coordinates and returns the next offset', () => {
 		const sfnt = Uint8Array.of(5, 0xff, 0xfe)
 		const dv = new DataView(sfnt.buffer)
-		const [coords, next] = readPDFTrueTypeCoords(sfnt, dv, [18, 0], 0, 2, 16, 1)
+		const [coords, next] = readPDFTrueTypeCoordinates(sfnt, dv, [18, 0], 0, 2, 16, 1)
 		expect(Array.from(coords)).toStrictEqual([5, 3])
 		expect(next).toBe(3)
 		const negative = Uint8Array.of(2)
-		const [down] = readPDFTrueTypeCoords(
+		const [down] = readPDFTrueTypeCoordinates(
 			negative,
 			new DataView(negative.buffer),
 			[2],
@@ -1122,7 +1234,7 @@ describe('font and image leaf helpers', () => {
 			0.5,
 		)
 		expect(Array.from(down)).toStrictEqual([-1])
-		const [repeat, stay] = readPDFTrueTypeCoords(
+		const [repeat, stay] = readPDFTrueTypeCoordinates(
 			negative,
 			new DataView(negative.buffer),
 			[16, 16],
@@ -1163,13 +1275,13 @@ describe('font and image leaf helpers', () => {
 	})
 })
 
-describe('convertPDFColorToRGB', () => {
+describe('colorToPDFRGB', () => {
 	it('converts gray, CMYK, and RGB components to clamped 8-bit channels', () => {
-		expect(convertPDFColorToRGB({ category: 'gray' }, [0.5])).toStrictEqual([128, 128, 128])
-		expect(convertPDFColorToRGB({ category: 'cmyk' }, [1, 0, 0, 0])).toStrictEqual([0, 255, 255])
-		expect(convertPDFColorToRGB({ category: 'cmyk' }, [0, 0, 0, 1])).toStrictEqual([0, 0, 0])
-		expect(convertPDFColorToRGB({ category: 'rgb' }, [2, -1, 0.5])).toStrictEqual([255, 0, 128])
-		expect(convertPDFColorToRGB({ category: 'rgb' }, [])).toStrictEqual([0, 0, 0])
+		expect(colorToPDFRGB({ category: 'gray' }, [0.5])).toStrictEqual([128, 128, 128])
+		expect(colorToPDFRGB({ category: 'cmyk' }, [1, 0, 0, 0])).toStrictEqual([0, 255, 255])
+		expect(colorToPDFRGB({ category: 'cmyk' }, [0, 0, 0, 1])).toStrictEqual([0, 0, 0])
+		expect(colorToPDFRGB({ category: 'rgb' }, [2, -1, 0.5])).toStrictEqual([255, 0, 128])
+		expect(colorToPDFRGB({ category: 'rgb' }, [])).toStrictEqual([0, 0, 0])
 	})
 
 	it('looks an indexed color up in its base space and clamps the index to hival', () => {
@@ -1179,11 +1291,11 @@ describe('convertPDFColorToRGB', () => {
 			hival: 1,
 			lookup: Uint8Array.of(255, 0, 0, 0, 0, 255),
 		} as const
-		expect(convertPDFColorToRGB(space, [0])).toStrictEqual([255, 0, 0])
-		expect(convertPDFColorToRGB(space, [1])).toStrictEqual([0, 0, 255])
-		expect(convertPDFColorToRGB(space, [9])).toStrictEqual([0, 0, 255])
+		expect(colorToPDFRGB(space, [0])).toStrictEqual([255, 0, 0])
+		expect(colorToPDFRGB(space, [1])).toStrictEqual([0, 0, 255])
+		expect(colorToPDFRGB(space, [9])).toStrictEqual([0, 0, 255])
 		const gray = { ...space, base: { category: 'gray' }, lookup: Uint8Array.of(0, 255) } as const
-		expect(convertPDFColorToRGB(gray, [1])).toStrictEqual([255, 255, 255])
+		expect(colorToPDFRGB(gray, [1])).toStrictEqual([255, 255, 255])
 	})
 })
 
@@ -1200,7 +1312,7 @@ describe('buildPDFClipRegion', () => {
 			],
 			'nonzero',
 		)
-		expect(rect?.rect).toStrictEqual([0, 0, 10, 5])
+		expect(rect?.rectangle).toStrictEqual([0, 0, 10, 5])
 		expect(rect?.bounds).toStrictEqual([0, 0, 10, 5])
 		const flipped = buildPDFClipRegion(
 			[
@@ -1213,7 +1325,7 @@ describe('buildPDFClipRegion', () => {
 			],
 			'evenodd',
 		)
-		expect(flipped).toMatchObject({ rule: 'evenodd', rect: [0, 0, 10, 5] })
+		expect(flipped).toMatchObject({ rule: 'evenodd', rectangle: [0, 0, 10, 5] })
 	})
 
 	it('omits the rectangle for a diamond or a multi-contour clip and refuses empty contours', () => {
@@ -1229,7 +1341,7 @@ describe('buildPDFClipRegion', () => {
 			'nonzero',
 		)
 		expect(diamond?.bounds).toStrictEqual([0, 0, 10, 10])
-		expect(diamond?.rect).toBeUndefined()
+		expect(diamond?.rectangle).toBeUndefined()
 		expect(buildPDFClipRegion([], 'nonzero')).toBeUndefined()
 	})
 })
@@ -1311,7 +1423,7 @@ describe('buildPDFDecodedImage', () => {
 				width: 1,
 				height: 1,
 				samples: Uint8Array.of(3),
-				binaryMask: true,
+				binary: true,
 			},
 		)
 		expect(binary.alpha).toStrictEqual(Uint8Array.of(255))
@@ -1692,7 +1804,7 @@ describe('scanPDFCMapTokens and findPDFCMapRunEnd', () => {
 	})
 })
 
-describe('listPDFDifferences', () => {
+describe('collectPDFDifferences', () => {
 	it('numbers each name from the last number, skips other entries, and drops codes outside 0..255', () => {
 		const euro: PDFObject = { category: 'name', value: 'Euro' }
 		const b: PDFObject = { category: 'name', value: 'B' }
@@ -1702,22 +1814,22 @@ describe('listPDFDifferences', () => {
 		const y: PDFObject = { category: 'name', value: 'y' }
 		const z: PDFObject = { category: 'name', value: 'z' }
 		const w: PDFObject = { category: 'name', value: 'w' }
-		expect(listPDFDifferences([65, euro, b, null, c])).toStrictEqual([
+		expect(collectPDFDifferences([65, euro, b, null, c])).toStrictEqual([
 			[65, 'Euro'],
 			[66, 'B'],
 			[67, 'C'],
 		])
-		expect(listPDFDifferences([first, 10, x, 254, y, z, w])).toStrictEqual([
+		expect(collectPDFDifferences([first, 10, x, 254, y, z, w])).toStrictEqual([
 			[0, 'first'],
 			[10, 'x'],
 			[254, 'y'],
 			[255, 'z'],
 		])
-		expect(listPDFDifferences([-1, euro, b, 1.9, c])).toStrictEqual([
+		expect(collectPDFDifferences([-1, euro, b, 1.9, c])).toStrictEqual([
 			[0, 'B'],
 			[1, 'C'],
 		])
-		expect(listPDFDifferences([])).toStrictEqual([])
+		expect(collectPDFDifferences([])).toStrictEqual([])
 	})
 })
 
@@ -1737,9 +1849,7 @@ describe('decodePDFGlyph', () => {
 describe('advancePDFText', () => {
 	it('places glyphs with character, word, and horizontal scaling and clears them on the next step', () => {
 		const steps = groupPDFContentTokens(
-			parsePDFContentTokens(
-				encodeASCIIBytes('BT /F1 10 Tf 2 Tc 3 Tw 50 Tz 100 200 Td (A A) Tj ET'),
-			),
+			readPDFContentTokens(encodeASCIIBytes('BT /F1 10 Tf 2 Tc 3 Tw 50 Tz 100 200 Td (A A) Tj ET')),
 		)
 		const shown = steps
 			.slice(0, -1)
@@ -1761,12 +1871,12 @@ describe('advancePDFText', () => {
 
 	it('moves right by a TJ adjustment and still kerns when the font is missing', () => {
 		const kerned = groupPDFContentTokens(
-			parsePDFContentTokens(encodeASCIIBytes('BT /F1 10 Tf [(A) -500 (A)] TJ')),
+			readPDFContentTokens(encodeASCIIBytes('BT /F1 10 Tf [(A) -500 (A)] TJ')),
 		).reduce((state, step) => advancePDFText(state, step, WALK_FONTS), PDF_TEXT_INITIAL)
 		expect(kerned.glyphs.map((glyph) => glyph.matrix[4])).toStrictEqual([0, 11])
 		expect(kerned.matrix[4]).toBe(17)
 		const missing = groupPDFContentTokens(
-			parsePDFContentTokens(encodeASCIIBytes('BT /Nope 10 Tf [(AB) -1000] TJ')),
+			readPDFContentTokens(encodeASCIIBytes('BT /Nope 10 Tf [(AB) -1000] TJ')),
 		).reduce((state, step) => advancePDFText(state, step, WALK_FONTS), PDF_TEXT_INITIAL)
 		expect(missing.glyphs).toStrictEqual([])
 		expect(missing.matrix[4]).toBe(10)
@@ -1774,7 +1884,7 @@ describe('advancePDFText', () => {
 
 	it('steps lines through TD, T*, the quote operators, and Tm', () => {
 		const state = groupPDFContentTokens(
-			parsePDFContentTokens(encodeASCIIBytes('/F1 10 Tf 5 5 Td 0 -14 TD T* (A) \' 1 2 (A) "')),
+			readPDFContentTokens(encodeASCIIBytes('/F1 10 Tf 5 5 Td 0 -14 TD T* (A) \' 1 2 (A) "')),
 		).reduce((current, step) => advancePDFText(current, step, WALK_FONTS), PDF_TEXT_INITIAL)
 		expect(state.style.leading).toBe(14)
 		expect(state.style.word).toBe(1)
@@ -1783,16 +1893,16 @@ describe('advancePDFText', () => {
 		expect(state.glyphs.map((glyph) => glyph.matrix.slice(4))).toStrictEqual([[5, -51]])
 		expect(state.matrix[4]).toBe(13)
 		const quoted = groupPDFContentTokens(
-			parsePDFContentTokens(encodeASCIIBytes("/F1 10 Tf 0 12 TD (A) '")),
+			readPDFContentTokens(encodeASCIIBytes("/F1 10 Tf 0 12 TD (A) '")),
 		).reduce((current, step) => advancePDFText(current, step, WALK_FONTS), PDF_TEXT_INITIAL)
 		expect(quoted.glyphs.map((glyph) => glyph.matrix[5])).toStrictEqual([24])
 		const placed = groupPDFContentTokens(
-			parsePDFContentTokens(encodeASCIIBytes('2 0 0 2 30 40 Tm 4 Ts 12 TL')),
+			readPDFContentTokens(encodeASCIIBytes('2 0 0 2 30 40 Tm 4 Ts 12 TL')),
 		).reduce((current, step) => advancePDFText(current, step, WALK_FONTS), PDF_TEXT_INITIAL)
 		expect(placed.matrix).toStrictEqual([2, 0, 0, 2, 30, 40])
 		expect(placed.line).toStrictEqual([2, 0, 0, 2, 30, 40])
 		expect([placed.style.rise, placed.style.leading]).toStrictEqual([4, 12])
-		const reset = groupPDFContentTokens(parsePDFContentTokens(encodeASCIIBytes('BT'))).reduce(
+		const reset = groupPDFContentTokens(readPDFContentTokens(encodeASCIIBytes('BT'))).reduce(
 			(current, step) => advancePDFText(current, step, WALK_FONTS),
 			placed,
 		)
@@ -1801,7 +1911,7 @@ describe('advancePDFText', () => {
 
 	it('saves and restores the style with q and Q and keeps it on an unmatched Q', () => {
 		const state = groupPDFContentTokens(
-			parsePDFContentTokens(encodeASCIIBytes('/F1 10 Tf 3 Tr q /F2 20 Tf 7 Tr Q Q')),
+			readPDFContentTokens(encodeASCIIBytes('/F1 10 Tf 3 Tr q /F2 20 Tf 7 Tr Q Q')),
 		).reduce((current, step) => advancePDFText(current, step, WALK_FONTS), PDF_TEXT_INITIAL)
 		expect([state.style.font, state.style.size, state.style.mode]).toStrictEqual(['F1', 10, 3])
 		expect(state.stack).toHaveLength(0)
@@ -1809,11 +1919,11 @@ describe('advancePDFText', () => {
 
 	it('reads two-byte codes for a composite font and refuses q nesting past the depth cap with LIMIT', () => {
 		const wide = groupPDFContentTokens(
-			parsePDFContentTokens(encodeASCIIBytes('/F2 10 Tf <010203> Tj')),
+			readPDFContentTokens(encodeASCIIBytes('/F2 10 Tf <010203> Tj')),
 		).reduce((current, step) => advancePDFText(current, step, WALK_FONTS), PDF_TEXT_INITIAL)
 		expect(wide.glyphs).toStrictEqual([{ code: 258, matrix: [10, 0, 0, 10, 0, 0], width: 0.4 }])
 		const nested = groupPDFContentTokens(
-			parsePDFContentTokens(encodeASCIIBytes('q '.repeat(PDF_MAX_GRAPHICS_DEPTH + 1))),
+			readPDFContentTokens(encodeASCIIBytes('q '.repeat(PDF_GRAPHICS_DEPTH_LIMIT + 1))),
 		)
 		const thrown = captureThrown(() =>
 			nested.reduce((current, step) => advancePDFText(current, step, WALK_FONTS), PDF_TEXT_INITIAL),
@@ -1838,7 +1948,7 @@ describe('advancePDFText', () => {
 describe('advancePDFAnalysis', () => {
 	it('tracks the matrix through q, cm, and Q and records painted paths only', () => {
 		const steps: readonly PDFContentStep[] = groupPDFContentTokens(
-			parsePDFContentTokens(encodeASCIIBytes('q 2 0 0 2 10 10 cm 0 0 1 1 re f n')),
+			readPDFContentTokens(encodeASCIIBytes('q 2 0 0 2 10 10 cm 0 0 1 1 re f n')),
 		)
 		const states = steps.reduce<readonly PDFAnalysisState[]>(
 			(log, step) => [...log, advancePDFAnalysis(log.at(-1) ?? START, step, EMPTY_BUNDLE)],
@@ -1909,7 +2019,7 @@ describe('advancePDFAnalysis', () => {
 		const [invisible, clipping, filled] = [3, 7, 0].map(
 			(mode) =>
 				groupPDFContentTokens(
-					parsePDFContentTokens(encodeASCIIBytes(`BT /F1 10 Tf ${mode} Tr 20 30 Td (AB) Tj`)),
+					readPDFContentTokens(encodeASCIIBytes(`BT /F1 10 Tf ${mode} Tr 20 30 Td (AB) Tj`)),
 				).reduce((state, step) => advancePDFAnalysis(state, step, EMPTY_BUNDLE), START).marks,
 		)
 		expect(invisible).toStrictEqual([
@@ -2148,9 +2258,9 @@ describe('findPDFGaps', () => {
 
 describe('resolvePDFTextLayout', () => {
 	it('fills the defaults and keeps given thresholds, zero included', () => {
-		expect(resolvePDFTextLayout()).toStrictEqual(PDF_TEXT_LAYOUT)
+		expect(resolvePDFTextLayout()).toStrictEqual(PDF_DEFAULT_TEXT_LAYOUT)
 		expect(resolvePDFTextLayout({ gutter: 2, word: 0 })).toStrictEqual({
-			...PDF_TEXT_LAYOUT,
+			...PDF_DEFAULT_TEXT_LAYOUT,
 			gutter: 2,
 			word: 0,
 		})
@@ -2170,7 +2280,7 @@ describe('resolvePDFTextLayout', () => {
 
 describe('cutPDFTextRuns', () => {
 	it('keeps a full-width heading above the columns and reads each column to its end', () => {
-		const regions = cutPDFTextRuns(COLUMN_RUNS, PDF_TEXT_LAYOUT)
+		const regions = cutPDFTextRuns(COLUMN_RUNS, PDF_DEFAULT_TEXT_LAYOUT)
 		expect(regions.map((region) => region.map((run) => run.text))).toStrictEqual([
 			['Quarterly Report Summary'],
 			['Left alpha one', 'Left alpha two'],
@@ -2182,12 +2292,15 @@ describe('cutPDFTextRuns', () => {
 
 	it('answers no region for no runs and one region for one run', () => {
 		const only = COLUMN_RUNS.slice(0, 1)
-		expect(cutPDFTextRuns([], PDF_TEXT_LAYOUT)).toStrictEqual([])
-		expect(cutPDFTextRuns(only, PDF_TEXT_LAYOUT)).toStrictEqual([only])
+		expect(cutPDFTextRuns([], PDF_DEFAULT_TEXT_LAYOUT)).toStrictEqual([])
+		expect(cutPDFTextRuns(only, PDF_DEFAULT_TEXT_LAYOUT)).toStrictEqual([only])
 	})
 
 	it('keeps columns together when the gutter threshold is wider than the gutter', () => {
-		const regions = cutPDFTextRuns(COLUMN_RUNS.slice(1, 5), { ...PDF_TEXT_LAYOUT, gutter: 100 })
+		const regions = cutPDFTextRuns(COLUMN_RUNS.slice(1, 5), {
+			...PDF_DEFAULT_TEXT_LAYOUT,
+			gutter: 100,
+		})
 		expect(regions).toHaveLength(1)
 	})
 })
@@ -2203,7 +2316,7 @@ describe('collectPDFTextLines', () => {
 				{ box: [41, -3, 45, 5], text: '2', size: 6, hidden: false },
 				{ box: [0, 40, 10, 50], text: ' ', size: 10, hidden: false },
 			],
-			PDF_TEXT_LAYOUT,
+			PDF_DEFAULT_TEXT_LAYOUT,
 		)
 		expect(lines).toStrictEqual(['a bd2', 'c'])
 	})
@@ -2355,7 +2468,7 @@ describe('inferPDFPageCategory', () => {
 		const thresholds = { glyphs: 1, coverage: 0.9, paths: 1 }
 		expect(inferPDFPageCategory({ ...PROFILE, glyphs: 1 }, thresholds)).toBe('digital')
 		expect(inferPDFPageCategory({ ...PROFILE, coverage: 0.8 }, thresholds)).toBe('blank')
-		expect(PDF_PAGE_THRESHOLDS).toStrictEqual({ glyphs: 16, coverage: 0.5, paths: 8 })
+		expect(PDF_DEFAULT_PAGE_THRESHOLD).toStrictEqual({ glyphs: 16, coverage: 0.5, paths: 8 })
 	})
 })
 
@@ -2416,7 +2529,7 @@ describe('collectPDFJobBuffers', () => {
 		const buffers = collectPDFJobBuffers({
 			operation: 'scan',
 			index: 0,
-			image: { encoding: 'jpeg', width: 1, height: 1, pixels, jpeg },
+			image: { format: 'jpeg', width: 1, height: 1, pixels, jpeg },
 		})
 		expect(buffers).toEqual([pixels.buffer, jpeg.buffer])
 		expect(buffers[0]).toBe(pixels.buffer)
@@ -2426,7 +2539,7 @@ describe('collectPDFJobBuffers', () => {
 			collectPDFJobBuffers({
 				operation: 'scan',
 				index: 0,
-				image: { encoding: 'decoded', width: 1, height: 1, pixels },
+				image: { format: 'raw', width: 1, height: 1, pixels },
 			}),
 		).toEqual([pixels.buffer])
 	})
@@ -2436,7 +2549,7 @@ describe('collectPDFJobBuffers', () => {
 		const buffers = collectPDFJobBuffers({
 			operation: 'scan',
 			index: 0,
-			image: { encoding: 'jpeg', width: 1, height: 1, pixels, jpeg: pixels },
+			image: { format: 'jpeg', width: 1, height: 1, pixels, jpeg: pixels },
 		})
 		expect(buffers.length).toBe(1)
 		expect(buffers[0]).toBe(pixels.buffer)
@@ -2469,6 +2582,7 @@ describe('collectPDFJobBuffers', () => {
 		expect(
 			collectPDFJobBuffers({
 				operation: 'text',
+				index: 0,
 				text: { index: 0, width: 1, height: 1, blocks: [], glyphs: 0, unmapped: 0 },
 			}),
 		).toEqual([])
@@ -2483,31 +2597,880 @@ describe('collectPDFJobBuffers', () => {
 	})
 })
 
-describe('toPDFJobRefusal', () => {
-	it.for(PDF_JOB_REFUSAL_CODES)('projects a %s error onto a refusal', (code) => {
-		expect(toPDFJobRefusal('text', new PDFError(`Refused with ${code}.`, { code }))).toEqual({
-			operation: 'text',
-			code,
-			message: `Refused with ${code}.`,
+describe('readPDFToken', () => {
+	it('reads delimiters and regular tokens after whitespace and comments', () => {
+		expect(readPDFToken(encodeASCIIBytes('  % note\n<< /A'), 0)).toStrictEqual(['<<', 11])
+		expect(readPDFToken(encodeASCIIBytes('obj 1'), 0)).toStrictEqual(['obj', 3])
+		expect(readPDFToken(encodeASCIIBytes('   '), 0)).toBeUndefined()
+	})
+
+	it('reads the closing dictionary delimiter, a single delimiter, and a token that ends at a delimiter', () => {
+		expect(readPDFToken(encodeASCIIBytes('>> x'), 0)).toStrictEqual(['>>', 2])
+		expect(readPDFToken(encodeASCIIBytes('[1]'), 0)).toStrictEqual(['[', 1])
+		expect(readPDFToken(encodeASCIIBytes('/Name'), 0)).toStrictEqual(['/', 1])
+		expect(readPDFToken(encodeASCIIBytes('abc]'), 0)).toStrictEqual(['abc', 3])
+		expect(readPDFToken(encodeASCIIBytes('abc'), 3)).toBeUndefined()
+	})
+})
+
+describe('readPDFHexString', () => {
+	it('pads an odd digit count and refuses a non-hex digit with FORMAT', () => {
+		expect(readPDFHexString(encodeASCIIBytes('<41 4>'), 0)).toStrictEqual([
+			Uint8Array.of(0x41, 0x40),
+			6,
+		])
+		expect(readPDFHexString(encodeASCIIBytes('<41'), 0)).toBeUndefined()
+		expect(captureThrown(() => readPDFHexString(encodeASCIIBytes('<4G>'), 0))).toMatchObject({
+			code: 'FORMAT',
 		})
 	})
 
-	it('answers undefined for ABORT and SOURCE errors, which the caller rethrows', () => {
-		expect(toPDFJobRefusal('count', new PDFError('Aborted.', { code: 'ABORT' }))).toBeUndefined()
-		expect(toPDFJobRefusal('count', new PDFError('Gone.', { code: 'SOURCE' }))).toBeUndefined()
-		expect(
-			PDF_ERROR_CODES.filter(
-				(code) => toPDFJobRefusal('count', new PDFError('x', { code })) === undefined,
-			),
-		).toEqual(['ABORT', 'SOURCE'])
+	it('skips embedded whitespace and accepts an empty string', () => {
+		expect(readPDFHexString(encodeASCIIBytes('<4 1\n42>'), 0)).toStrictEqual([
+			Uint8Array.of(0x41, 0x42),
+			8,
+		])
+		expect(readPDFHexString(encodeASCIIBytes('<>'), 0)).toStrictEqual([new Uint8Array(0), 2])
+	})
+})
+
+describe('readPDFValue', () => {
+	it('reads names, strings, arrays, booleans, null, and references inside a dictionary', () => {
+		const sample = encodeASCIIBytes(
+			'<< /Name /A#20B /Lit (hi\\050!\\051) /Hex <41424> /Arr [1 -2.5 true null 3 0 R] >>',
+		)
+		const parsed = readPDFValue(sample)
+		expect(parsed).toBeDefined()
+		const map = asPDFMap(parsed?.[0])
+		expect(map.get('Name')).toStrictEqual({ category: 'name', value: 'A B' })
+		expect(map.get('Lit')).toStrictEqual(new Uint8Array([104, 105, 40, 33, 41]))
+		expect(map.get('Hex')).toStrictEqual(new Uint8Array([0x41, 0x42, 0x40]))
+		expect(map.get('Arr')).toStrictEqual([
+			1,
+			-2.5,
+			true,
+			null,
+			{ category: 'reference', id: 3, generation: 0 },
+		])
 	})
 
-	it('answers undefined for a plain error, a look-alike, and a non-error', () => {
-		expect(toPDFJobRefusal('count', new Error('Encrypted.'))).toBeUndefined()
+	it('refuses nesting past the depth cap with LIMIT and answers undefined on truncation', () => {
+		expect(captureThrown(() => readPDFValue(encodeASCIIBytes('[[[1]]]'), 0, 1))).toMatchObject({
+			code: 'LIMIT',
+		})
+		expect(readPDFValue(encodeASCIIBytes('[1 2'))).toBeUndefined()
+	})
+
+	it('reads numbers, keeps an object number that is not followed by a reference, and answers undefined at the end', () => {
+		expect(readPDFValue(encodeASCIIBytes('42'))).toStrictEqual([42, 2])
+		expect(readPDFValue(encodeASCIIBytes('-7'))).toStrictEqual([-7, 2])
+		expect(readPDFValue(encodeASCIIBytes('.5'))).toStrictEqual([0.5, 2])
+		expect(readPDFValue(encodeASCIIBytes('12 0 obj'))).toStrictEqual([12, 2])
+		expect(readPDFValue(encodeASCIIBytes('false'))).toStrictEqual([false, 5])
+		expect(readPDFValue(encodeASCIIBytes('   '))).toBeUndefined()
+		expect(readPDFValue(encodeASCIIBytes('7'), 5)).toBeUndefined()
+	})
+
+	it('reads a nested dictionary and answers undefined for an unclosed dictionary', () => {
+		const parsed = readPDFValue(encodeASCIIBytes('<< /Inner << /K [1] >> >>'))
+		const inner = asPDFMap(asPDFMap(parsed?.[0]).get('Inner'))
+		expect(inner.get('K')).toStrictEqual([1])
+		expect(readPDFValue(encodeASCIIBytes('<< /A 1'))).toBeUndefined()
+		expect(readPDFValue(encodeASCIIBytes('<< /A'))).toBeUndefined()
+	})
+
+	it('refuses a non-name dictionary key and an unknown keyword with FORMAT', () => {
+		expect(captureThrown(() => readPDFValue(encodeASCIIBytes('<< 1 2 >>')))).toMatchObject({
+			code: 'FORMAT',
+			message: expect.stringContaining('Expected PDF name key'),
+		})
+		expect(captureThrown(() => readPDFValue(encodeASCIIBytes('endobj')))).toMatchObject({
+			code: 'FORMAT',
+			message: expect.stringContaining('Unexpected PDF token "endobj"'),
+		})
+	})
+
+	it('reads a 50 000 element array and a 5 000 entry dictionary without recursing per element', () => {
+		const array = readPDFValue(encodeASCIIBytes(`[${'1 '.repeat(50_000)}]`))?.[0]
+		expect(isArray(array) ? array.length : 0).toBe(50_000)
+		const entries = Array.from({ length: 5000 }, (_, key) => `/K${key} ${key}`).join(' ')
+		expect(asPDFMap(readPDFValue(encodeASCIIBytes(`<< ${entries} >>`))?.[0]).size).toBe(5000)
+	})
+})
+
+describe('readPDFIndirectObject', () => {
+	it('reads a value object and a stream object with the stream data offset', () => {
+		const plain = readPDFIndirectObject(encodeASCIIBytes('4 0 obj 42 endobj'))
+		expect(plain).toMatchObject({ id: 4, generation: 0, value: 42, next: 17 })
+		const text = '5 2 obj << /Length 3 >> stream\nabc\nendstream endobj'
+		const stream = readPDFIndirectObject(encodeASCIIBytes(text))
+		expect(stream?.id).toBe(5)
+		expect(stream?.generation).toBe(2)
+		expect(stream?.stream).toBe(text.indexOf('abc'))
+	})
+
+	it('answers undefined when the buffer ends early and throws FORMAT on a bad header or keyword', () => {
+		expect(readPDFIndirectObject(encodeASCIIBytes('4 0 obj 42'))).toBeUndefined()
+		expect(readPDFIndirectObject(encodeASCIIBytes('4 0'))).toBeUndefined()
 		expect(
-			toPDFJobRefusal('count', { name: 'PDFError', code: 'ENCRYPTED', message: 'Encrypted.' }),
+			captureThrown(() => readPDFIndirectObject(encodeASCIIBytes('x 0 obj 1 endobj'))),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureThrown(() => readPDFIndirectObject(encodeASCIIBytes('4 0 obj 42 endstream'))),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureThrown(() => readPDFIndirectObject(encodeASCIIBytes('5 0 obj << >> streamX'))),
+		).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('readPDFXRefTable', () => {
+	it('reads subsections of in-use and free entries and the trailer dictionary', () => {
+		const text =
+			'xref\n0 2\n0000000000 65535 f \n0000000015 00000 n \n7 1\n0000000099 00002 n \ntrailer\n<< /Size 8 >>'
+		const parsed = readPDFXRefTable(encodeASCIIBytes(text))
+		expect(parsed?.entries.get(0)).toStrictEqual({ category: 'free', next: 0, generation: 65535 })
+		expect(parsed?.entries.get(1)).toStrictEqual({ category: 'inuse', offset: 15, generation: 0 })
+		expect(parsed?.entries.get(7)).toStrictEqual({ category: 'inuse', offset: 99, generation: 2 })
+		expect(parsed?.trailer.get('Size')).toBe(8)
+	})
+
+	it('walks thousands of subsections without recursing per subsection', () => {
+		const body = Array.from({ length: 5000 }, (_, id) => `${id} 1\n0000000010 00000 n \n`).join('')
+		const parsed = readPDFXRefTable(encodeASCIIBytes(`xref\n${body}trailer\n<< /Size 5000 >>`))
+		expect(parsed?.entries.size).toBe(5000)
+	})
+
+	it('answers undefined when truncated and throws FORMAT on a bad header, entry flag, or trailer', () => {
+		expect(readPDFXRefTable(encodeASCIIBytes('xref\n0 2\n0000000000 65535 f \n'))).toBeUndefined()
+		expect(readPDFXRefTable(encodeASCIIBytes('xref\n0 1\n0000000000 65535 f \n'))).toBeUndefined()
+		expect(captureThrown(() => readPDFXRefTable(encodeASCIIBytes('table')))).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(
+			captureThrown(() => readPDFXRefTable(encodeASCIIBytes('xref\n0 1\n0000000000 65535 x \n'))),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureThrown(() => readPDFXRefTable(encodeASCIIBytes('xref\n0 0\ntrailer\n[1]'))),
+		).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('readPDFXRefStreamEntries', () => {
+	it('reads free, in-use, and compressed entries by the /W widths', () => {
+		const dictionary = new Map<string, PDFObject>([
+			['W', [1, 2, 1]],
+			['Size', 3],
+		])
+		const entries = readPDFXRefStreamEntries(
+			dictionary,
+			Uint8Array.of(1, 0, 15, 0, 0, 0, 0, 255, 2, 0, 5, 3),
+		)
+		expect(entries.get(0)).toStrictEqual({ category: 'inuse', offset: 15, generation: 0 })
+		expect(entries.get(1)).toStrictEqual({ category: 'free', next: 0, generation: 255 })
+		expect(entries.get(2)).toStrictEqual({ category: 'compressed', stream: 5, index: 3 })
+	})
+
+	it('honors /Index and refuses bad /W, /Index, and short data with FORMAT', () => {
+		const indexed = new Map<string, PDFObject>([
+			['W', [1, 1, 0]],
+			['Size', 20],
+			['Index', [10, 1]],
+		])
+		expect(readPDFXRefStreamEntries(indexed, Uint8Array.of(1, 9)).get(10)).toStrictEqual({
+			category: 'inuse',
+			offset: 9,
+			generation: 0,
+		})
+		const noWidths = new Map<string, PDFObject>([['Size', 1]])
+		expect(
+			captureThrown(() => readPDFXRefStreamEntries(noWidths, new Uint8Array(0))),
+		).toMatchObject({
+			code: 'FORMAT',
+		})
+		const odd = new Map<string, PDFObject>([
+			['W', [1, 1, 0]],
+			['Size', 3],
+			['Index', [1]],
+		])
+		expect(captureThrown(() => readPDFXRefStreamEntries(odd, new Uint8Array(0)))).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(captureThrown(() => readPDFXRefStreamEntries(indexed, Uint8Array.of(1)))).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+})
+
+describe('readPDFObjectStreamSlices', () => {
+	it('slices each embedded object by its header offset', () => {
+		const slices = readPDFObjectStreamSlices(encodeASCIIBytes('10 0 11 5 true false'), 2, 10)
+		expect(new TextDecoder().decode(slices.get(10))).toBe('true ')
+		expect(new TextDecoder().decode(slices.get(11))).toBe('false')
+	})
+
+	it('refuses bad bounds, short headers, and non-integer entries with FORMAT', () => {
+		const bytes = encodeASCIIBytes('10 0 11 5 true false')
+		expect(captureThrown(() => readPDFObjectStreamSlices(bytes, 2, 999))).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(captureThrown(() => readPDFObjectStreamSlices(bytes, 9, 10))).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(
+			captureThrown(() => readPDFObjectStreamSlices(encodeASCIIBytes('1 0'), 2, 3)),
+		).toMatchObject({ code: 'FORMAT', context: { index: 1, count: 2 } })
+		expect(
+			captureThrown(() => readPDFObjectStreamSlices(encodeASCIIBytes('a b'), 1, 3)),
+		).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('decodePDFHexBytes', () => {
+	it('pairs hex digits, skips every other byte, and drops a trailing odd digit', () => {
+		expect(decodePDFHexBytes(encodeASCIIBytes('41 42\n4'))).toStrictEqual(Uint8Array.of(65, 66))
+		expect(decodePDFHexBytes(encodeASCIIBytes('zz'))).toStrictEqual(new Uint8Array(0))
+	})
+})
+
+describe('decodePDFToUnicodeHex and readPDFToUnicodeCMap', () => {
+	it('decodes UTF-16BE hex units and a single short value', () => {
+		expect(decodePDFToUnicodeHex('00480069')).toBe('Hi')
+		expect(decodePDFToUnicodeHex('41')).toBe('A')
+		expect(decodePDFToUnicodeHex('')).toBe('')
+	})
+
+	it('maps bfchar pairs and both bfrange forms', () => {
+		const text = [
+			'beginbfchar',
+			'<01> <0041>',
+			'endbfchar',
+			'beginbfrange',
+			'<10> <12> <0061>',
+			'<20> <21> [<0058> <0059>]',
+			'endbfrange',
+		].join('\n')
+		const map = readPDFToUnicodeCMap(encodeASCIIBytes(text))
+		expect(map.get(1)).toBe('A')
+		expect([map.get(0x10), map.get(0x11), map.get(0x12)]).toStrictEqual(['a', 'b', 'c'])
+		expect([map.get(0x20), map.get(0x21)]).toStrictEqual(['X', 'Y'])
+		expect(readPDFToUnicodeCMap(new Uint8Array(0)).size).toBe(0)
+	})
+
+	it('decodes a run of units longer than any call argument limit without overflowing the stack', () => {
+		const units = 1_000_000
+		const decoded = decodePDFToUnicodeHex('0041'.repeat(units))
+		expect(decoded).toHaveLength(units)
+		expect(decoded.startsWith('AAAA')).toBe(true)
+		expect(decoded.endsWith('AAAA')).toBe(true)
+	})
+
+	it('maps a bfrange whose destination is a UTF-16BE surrogate pair', () => {
+		const map = readPDFToUnicodeCMap(
+			encodeASCIIBytes('beginbfrange\n<0001> <0003> <D83DDE00>\nendbfrange'),
+		)
+		expect([map.get(1), map.get(2), map.get(3)]).toStrictEqual([
+			'\u{1F600}',
+			'\u{1F601}',
+			'\u{1F602}',
+		])
+	})
+
+	it('stops a bfrange at the last code point instead of throwing a RangeError', () => {
+		const map = readPDFToUnicodeCMap(
+			encodeASCIIBytes('beginbfrange\n<01> <05> <DBFFDFFE>\nendbfrange'),
+		)
+		expect([...map.keys()]).toStrictEqual([1, 2])
+		expect(map.get(2)).toBe('\u{10FFFF}')
+	})
+
+	it('maps a bfrange whose destination is a multi-unit ligature by advancing its final unit', () => {
+		const map = readPDFToUnicodeCMap(
+			encodeASCIIBytes('beginbfrange\n<10> <12> <00660069>\nendbfrange'),
+		)
+		expect([map.get(0x10), map.get(0x11), map.get(0x12)]).toStrictEqual(['fi', 'fj', 'fk'])
+	})
+
+	it('maps a bfrange destination array that spans several lines and several entries per line', () => {
+		const text = [
+			'beginbfrange',
+			'<20> <23> [<0058>',
+			'<0059> <005A>',
+			'<00660069>]',
+			'<30> <31> <0061> <40> <41> [<0041> <0042>]',
+			'endbfrange',
+		].join('\n')
+		const map = readPDFToUnicodeCMap(encodeASCIIBytes(text))
+		expect([0x20, 0x21, 0x22, 0x23].map((code) => map.get(code))).toStrictEqual([
+			'X',
+			'Y',
+			'Z',
+			'fi',
+		])
+		expect([0x30, 0x31].map((code) => map.get(code))).toStrictEqual(['a', 'b'])
+		expect([0x40, 0x41].map((code) => map.get(code))).toStrictEqual(['A', 'B'])
+	})
+
+	it('maps several bfchar pairs written on one line and ignores other sections', () => {
+		const text = [
+			'begincodespacerange <00> <FF> endcodespacerange',
+			'beginbfchar <01> <0041> <02> <0042> endbfchar',
+			'<03> <0043>',
+		].join('\n')
+		const map = readPDFToUnicodeCMap(encodeASCIIBytes(text))
+		expect([...map]).toStrictEqual([
+			[1, 'A'],
+			[2, 'B'],
+		])
+	})
+
+	it('refuses a CMap that maps more codes than the cap with LIMIT', () => {
+		const ranges = Array.from(
+			{ length: Math.ceil(PDF_CMAP_ENTRY_LIMIT / 65_536) + 1 },
+			(_, index) => `<${(index + 1).toString(16)}0000> <${(index + 1).toString(16)}FFFF> <0000>`,
+		)
+		const bomb = encodeASCIIBytes(`beginbfrange\n${ranges.join('\n')}\nendbfrange`)
+		expect(captureThrown(() => readPDFToUnicodeCMap(bomb))).toMatchObject({ code: 'LIMIT' })
+	})
+
+	it('refuses a CMap with more tokens than any legitimate map needs with LIMIT', () => {
+		const flood = encodeASCIIBytes(`beginbfchar ${'<1> '.repeat(PDF_CMAP_ENTRY_LIMIT * 3 + 1)}`)
+		expect(captureThrown(() => readPDFToUnicodeCMap(flood))).toMatchObject({ code: 'LIMIT' })
+	})
+
+	it('scans an unterminated array and unterminated hex string in linear time', () => {
+		const map = readPDFToUnicodeCMap(
+			encodeASCIIBytes(`beginbfrange\n<1> <2> [<41> ${'<'.repeat(50_000)}`),
+		)
+		expect(map.get(1)).toBe('A')
+	})
+})
+
+describe('offsetPDFToUnicodeHex', () => {
+	it('advances a single-unit destination and refuses a result past the 16-bit range', () => {
+		expect(offsetPDFToUnicodeHex('0061', 2)).toBe('c')
+		expect(offsetPDFToUnicodeHex('41', 1)).toBe('B')
+		expect(offsetPDFToUnicodeHex('FFFE', 1)).toBe('￿')
+		expect(offsetPDFToUnicodeHex('FFFF', 1)).toBeUndefined()
+		expect(offsetPDFToUnicodeHex('', 0)).toBeUndefined()
+	})
+
+	it('advances a surrogate pair as one code point and refuses a result past U+10FFFF', () => {
+		expect(offsetPDFToUnicodeHex('D83DDE00', 0)).toBe('\u{1F600}')
+		expect(offsetPDFToUnicodeHex('D83DDE00', 1)).toBe('\u{1F601}')
+		expect(offsetPDFToUnicodeHex('DBFFDFFF', 0)).toBe('\u{10FFFF}')
+		expect(offsetPDFToUnicodeHex('DBFFDFFF', 1)).toBeUndefined()
+	})
+
+	it('advances only the final unit of a multi-unit ligature destination', () => {
+		expect(offsetPDFToUnicodeHex('00660069', 0)).toBe('fi')
+		expect(offsetPDFToUnicodeHex('00660069', 1)).toBe('fj')
+		expect(offsetPDFToUnicodeHex('006600FFFFFF', 1)).toBeUndefined()
+	})
+})
+
+describe('readPDFCFFIndex, readPDFCFFReal, readPDFCFFDictionary, and resolvePDFCFFString', () => {
+	it('reads an INDEX into item slices and refuses truncated or malformed structures', () => {
+		const parsed = readPDFCFFIndex(Uint8Array.of(0, 1, 1, 1, 3, 65, 66), 0)
+		expect(parsed?.[0]).toStrictEqual([Uint8Array.of(65, 66)])
+		expect(parsed?.[1]).toBe(7)
+		expect(readPDFCFFIndex(Uint8Array.of(0, 0), 0)).toStrictEqual([[], 2])
+		expect(readPDFCFFIndex(Uint8Array.of(0), 0)).toBeUndefined()
+		expect(readPDFCFFIndex(Uint8Array.of(0, 1, 9, 1, 3), 0)).toBeUndefined()
+		expect(readPDFCFFIndex(Uint8Array.of(0, 1, 1, 1, 9, 65), 0)).toBeUndefined()
+	})
+
+	it('reads a binary-coded real and falls back to zero for unreadable digits', () => {
+		expect(readPDFCFFReal(Uint8Array.of(0x1e, 0x0a, 0x20, 0x5f), 0)).toStrictEqual([0.205, 4])
+		expect(readPDFCFFReal(Uint8Array.of(0x1e, 0xff), 0)).toStrictEqual([0, 2])
+	})
+
+	it('reads operands for one-byte, two-byte, and wide operators', () => {
+		const dictionary = readPDFCFFDictionary(
+			Uint8Array.of(139, 17, 28, 0xff, 0xfe, 247, 10, 12, 7, 29, 0, 1, 0, 0, 30, 0x1a, 0x5f, 15),
+		)
+		expect(dictionary.get(17)).toStrictEqual([0])
+		expect(dictionary.get((12 << 8) | 7)).toStrictEqual([-2, 118])
+		expect(dictionary.get(15)).toStrictEqual([65_536, 1.5])
+		expect(readPDFCFFDictionary(new Uint8Array(0)).size).toBe(0)
+	})
+
+	it('names standard and custom strings and falls back to .notdef', () => {
+		expect(resolvePDFCFFString(1, [])).toBe('space')
+		expect(resolvePDFCFFString(391, ['Custom'])).toBe('Custom')
+		expect(resolvePDFCFFString(9999, [])).toBe('.notdef')
+	})
+})
+
+describe('readPDFContentArray, readPDFInlineImage, and readPDFContentTokens', () => {
+	it('reads an array of strings, names, numbers, and nested arrays and refuses an unclosed one', () => {
+		const parsed = readPDFContentArray(encodeASCIIBytes('[(A) -20 <42> /N [1]]'), 0)
+		expect(parsed?.[0]).toMatchObject({ category: 'array' })
+		expect(parsed?.[0]).toHaveProperty('value.length', 5)
+		expect(readPDFContentArray(encodeASCIIBytes('[(A) 1'), 0)).toBeUndefined()
+	})
+
+	it('reads an inline image with abbreviated keys expanded and refuses a block without ID', () => {
+		const bytes = encodeASCIIBytes('/W 1 /H 1 /CS /G /F [/Fl] ID \u0000 EI Q')
+		const parsed = readPDFInlineImage(bytes, 0)
+		const token = parsed?.[0]
+		expect(token?.category).toBe('image')
+		const dictionary = asPDFMap(
+			token !== undefined && 'dictionary' in token ? token.dictionary : undefined,
+		)
+		expect(dictionary.get('Width')).toBe(1)
+		expect(dictionary.get('ColorSpace')).toStrictEqual({ category: 'name', value: 'DeviceGray' })
+		expect(dictionary.get('Filter')).toStrictEqual([{ category: 'name', value: 'FlateDecode' }])
+		expect(readPDFInlineImage(encodeASCIIBytes('/W 1 /H 1'), 0)).toBeUndefined()
+	})
+
+	it('tokenizes operators, numbers, names, strings, dictionaries, and inline images in order', () => {
+		const stream =
+			'1 0 0 rg /F1 12 Tf (Hi) Tj <4142> Tj /OC << /A 1 >> BDC [1 2] TJ BI /W 1 ID x EI'
+		const categories = readPDFContentTokens(encodeASCIIBytes(stream)).map((t) => t.category)
+		expect(categories).toStrictEqual([
+			'number',
+			'number',
+			'number',
+			'operator',
+			'name',
+			'number',
+			'operator',
+			'bytes',
+			'operator',
+			'bytes',
+			'operator',
+			'name',
+			'dictionary',
+			'operator',
+			'array',
+			'operator',
+			'image',
+		])
+	})
+
+	it('stops at a truncated string and tokenizes a long operand run without recursing', () => {
+		expect(readPDFContentTokens(encodeASCIIBytes('1 (open')).map((t) => t.category)).toStrictEqual([
+			'number',
+		])
+		const run = `${'7 '.repeat(20_000)}re`
+		expect(readPDFContentTokens(encodeASCIIBytes(run))).toHaveLength(20_001)
+	})
+
+	it('reads a 50 000 number array and refuses arrays nested past 16 levels without recursing deeply', () => {
+		const flat = readPDFContentArray(encodeASCIIBytes(`[${'1 '.repeat(50_000)}]`), 0)
+		expect(flat?.[0]).toHaveProperty('value.length', 50_000)
+		const shallow = `${'['.repeat(16)}${']'.repeat(16)}`
+		expect(readPDFContentArray(encodeASCIIBytes(shallow), 0)).toBeDefined()
+		const deep = `${'['.repeat(200_000)}${']'.repeat(200_000)}`
+		expect(readPDFContentArray(encodeASCIIBytes(deep), 0)).toBeUndefined()
+		expect(readPDFContentTokens(encodeASCIIBytes(`${deep} 1 g`))).toHaveLength(0)
+	})
+})
+
+describe('readPDFDecodePolicy', () => {
+	it('keeps only the numeric predictor and LZW entries', () => {
+		const parameters = readPDFDecodePolicy(
+			new Map<string, PDFObject>([
+				['Predictor', 12],
+				['Colors', 3],
+				['BitsPerComponent', 8],
+				['Columns', 4],
+				['EarlyChange', 0],
+				['Other', 9],
+			]),
+		)
+		expect(parameters).toStrictEqual({
+			predictor: 12,
+			colors: 3,
+			bitsPerComponent: 8,
+			columns: 4,
+			earlyChange: 0,
+		})
+		expect(
+			readPDFDecodePolicy(
+				new Map<string, PDFObject>([['Predictor', { category: 'name', value: 'x' }]]),
+			),
+		).toStrictEqual({})
+	})
+
+	it('returns undefined for an absent or null entry and refuses a non-dictionary with FORMAT', () => {
+		expect(readPDFDecodePolicy(undefined)).toBeUndefined()
+		expect(readPDFDecodePolicy(null)).toBeUndefined()
+		expect(captureThrown(() => readPDFDecodePolicy(5))).toMatchObject({ code: 'FORMAT' })
+	})
+})
+
+describe('resolvePDFColorSpace', () => {
+	const none = new Map<string, PDFObject>()
+
+	it('maps device and calibrated names and falls back to RGB for an unknown or absent value', () => {
+		expect(resolvePDFColorSpace({ category: 'name', value: 'DeviceGray' })).toStrictEqual({
+			category: 'gray',
+		})
+		expect(resolvePDFColorSpace({ category: 'name', value: 'G' })).toStrictEqual({
+			category: 'gray',
+		})
+		expect(resolvePDFColorSpace({ category: 'name', value: 'DeviceCMYK' })).toStrictEqual({
+			category: 'cmyk',
+		})
+		expect(resolvePDFColorSpace({ category: 'name', value: 'DeviceRGB' })).toStrictEqual({
+			category: 'rgb',
+		})
+		expect(resolvePDFColorSpace(undefined)).toStrictEqual({ category: 'rgb' })
+	})
+
+	it('reads an ICCBased component count or alternate and defaults to RGB', () => {
+		const profiles: ReadonlyArray<ReadonlyArray<readonly [string, PDFObject]>> = [
+			[['N', 1]],
+			[['N', 4]],
+			[['Alternate', { category: 'name', value: 'DeviceCMYK' }]],
+		]
+		const spaces = profiles.map((entries) =>
+			resolvePDFColorSpace([
+				{ category: 'name', value: 'ICCBased' },
+				{ category: 'stream', dictionary: new Map(entries), raw: new Uint8Array(0) },
+			]),
+		)
+		expect(spaces).toStrictEqual([{ category: 'gray' }, { category: 'cmyk' }, { category: 'cmyk' }])
+		expect(resolvePDFColorSpace([{ category: 'name', value: 'ICCBased' }])).toStrictEqual({
+			category: 'rgb',
+		})
+		expect(resolvePDFColorSpace([{ category: 'name', value: 'CalGray' }, none])).toStrictEqual({
+			category: 'gray',
+		})
+	})
+
+	it('reads an Indexed lookup from bytes or a decoded stream and clamps hival', () => {
+		const head = { category: 'name', value: 'Indexed' } as const
+		const base = { category: 'name', value: 'DeviceRGB' } as const
+		expect(resolvePDFColorSpace([head, base, 1, Uint8Array.of(1, 2, 3, 4, 5, 6)])).toStrictEqual({
+			category: 'indexed',
+			base: { category: 'rgb' },
+			hival: 1,
+			lookup: Uint8Array.of(1, 2, 3, 4, 5, 6),
+		})
+		const stream = { category: 'stream', dictionary: none, raw: Uint8Array.of(9) } as const
+		expect(
+			resolvePDFColorSpace([head, base, 999, stream], () => Uint8Array.of(7, 8, 9)),
+		).toMatchObject({ hival: 255, lookup: Uint8Array.of(7, 8, 9) })
+		expect(resolvePDFColorSpace([head, base, 1, stream])).toMatchObject({
+			lookup: new Uint8Array(0),
+		})
+	})
+
+	it('reads a Separation or DeviceN alternate space', () => {
+		expect(
+			resolvePDFColorSpace([
+				{ category: 'name', value: 'Separation' },
+				{ category: 'name', value: 'Spot' },
+				{ category: 'name', value: 'DeviceGray' },
+			]),
+		).toStrictEqual({ category: 'gray' })
+	})
+})
+
+describe('extractPDFCFFFont, extractPDFTrueTypeFont, and extractPDFType1Font', () => {
+	it('extracts a CFF table into charstrings, charset names, and the default font matrix', () => {
+		const font = extractPDFCFFFont(buildMinimalCFFFont())
+		expect(font?.charStrings).toHaveLength(2)
+		expect(font?.gids.name.get('A')).toBe(1)
+		expect(font?.fontMatrix).toStrictEqual([0.001, 0, 0, 0.001, 0, 0])
+	})
+
+	it('refuses a CFF table that is too short or whose index is truncated', () => {
+		expect(extractPDFCFFFont(new Uint8Array(0))).toBeUndefined()
+		expect(extractPDFCFFFont(Uint8Array.of(1, 0, 4, 1, 0))).toBeUndefined()
+	})
+
+	it('extracts an SFNT into its glyph count and Unicode cmap', () => {
+		const font = extractPDFTrueTypeFont(buildMinimalTrueTypeSFNT())
+		expect([font?.unitsPerEm, font?.count]).toStrictEqual([1000, 2])
+		expect(font?.gids.unicode.get(65)).toBe(1)
+		expect(font?.cff).toBeUndefined()
+	})
+
+	it('refuses an SFNT that is too short or whose table directory runs past the end', () => {
+		expect(extractPDFTrueTypeFont(new Uint8Array(11))).toBeUndefined()
+		expect(
+			extractPDFTrueTypeFont(Uint8Array.of(0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0)),
 		).toBeUndefined()
-		expect(toPDFJobRefusal('count', 'ENCRYPTED')).toBeUndefined()
-		expect(toPDFJobRefusal('count', undefined)).toBeUndefined()
+	})
+
+	it('extracts a hex-encoded Type 1 program into its subroutine, glyph, encoding, and matrix', () => {
+		const font = extractPDFType1Font(encodeASCIIBytes(`${TYPE1_HEAD}${TYPE1_EEXEC}`))
+		expect(font?.lenIV).toBe(4)
+		expect(font?.encoding.get(65)).toBe('A')
+		expect(font?.fontMatrix).toStrictEqual([0.001, 0, 0, 0.001, 0, 0])
+		expect(font?.subroutines[0]).toStrictEqual(Uint8Array.of(239, 139, 5, 11))
+		expect(font?.charStrings.get('A')).toStrictEqual(
+			Uint8Array.of(239, 139, 21, 139, 10, 139, 239, 5, 14),
+		)
+	})
+
+	it('refuses a Type 1 program that is too short or has no eexec section', () => {
+		expect(extractPDFType1Font(encodeASCIIBytes('%!short'))).toBeUndefined()
+		expect(
+			extractPDFType1Font(encodeASCIIBytes('%!PS-AdobeFont-1.0: No Section Here\n')),
+		).toBeUndefined()
+	})
+})
+
+describe('extractPDFCIDWidths', () => {
+	it('reads consecutive width arrays and ranges in one /W array', () => {
+		const widths = extractPDFCIDWidths([1, [500, 600], 10, 12, 250])
+		expect([...widths]).toStrictEqual([
+			[1, 500],
+			[2, 600],
+			[10, 250],
+			[11, 250],
+			[12, 250],
+		])
+	})
+
+	it('uses the number before an array, skips non-numeric entries, and refuses a non-array', () => {
+		expect([...extractPDFCIDWidths([1, 2, [700]])]).toStrictEqual([[2, 700]])
+		expect([
+			...extractPDFCIDWidths([
+				{ category: 'name', value: 'X' },
+				5,
+				[{ category: 'name', value: 'Y' }, 300],
+			]),
+		]).toStrictEqual([[6, 300]])
+		expect(extractPDFCIDWidths(null).size).toBe(0)
+		expect(extractPDFCIDWidths(42).size).toBe(0)
+	})
+
+	it('caps a range at 65 536 CIDs and gives an inverted range none', () => {
+		expect(extractPDFCIDWidths([0, 1_000_000, 500]).size).toBe(65_536)
+		expect(extractPDFCIDWidths([10, 5, 500]).size).toBe(0)
+	})
+
+	it('reads a range ahead of an array and keeps the numbers a run leaves for the array', () => {
+		expect([...extractPDFCIDWidths([1, 2, 3, 4, [700, 800]])]).toStrictEqual([
+			[1, 3],
+			[2, 3],
+			[4, 700],
+			[5, 800],
+		])
+		expect([...extractPDFCIDWidths([1, 2, 3, [700]])]).toStrictEqual([
+			[1, 3],
+			[2, 3],
+		])
+		expect([...extractPDFCIDWidths([[700], 5, 6, 7, 9])]).toStrictEqual([
+			[5, 7],
+			[6, 7],
+		])
+	})
+})
+
+describe('readPDFName', () => {
+	it('reads a name up to a delimiter, decodes #xx escapes, and refuses a malformed escape with FORMAT', () => {
+		expect(readPDFName(encodeASCIIBytes('/A#20B rest'), 0)).toStrictEqual([
+			{ category: 'name', value: 'A B' },
+			6,
+		])
+		expect(readPDFName(encodeASCIIBytes('/Name(x)'), 0)).toStrictEqual([
+			{ category: 'name', value: 'Name' },
+			5,
+		])
+		expect(readPDFName(encodeASCIIBytes('/'), 0)).toStrictEqual([
+			{ category: 'name', value: '' },
+			1,
+		])
+		expect(captureThrown(() => readPDFName(encodeASCIIBytes('/A#2'), 0))).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+})
+
+describe('readPDFObject', () => {
+	it('resolves a reference, keeps a direct value, and answers null for absence', async () => {
+		const document = await createPDFDocument(FONT_PDF)
+		const stream = await readPDFObject(document, { category: 'reference', id: 12, generation: 0 })
+		expect(stream !== null && typeof stream === 'object' && 'category' in stream).toBe(true)
+		expect(await readPDFObject(document, 42)).toBe(42)
+		expect(await readPDFObject(document, undefined)).toBeNull()
+		expect(await readPDFObject(document, null)).toBeNull()
+	})
+})
+
+describe('resolvePDFFontEncoding', () => {
+	it('defaults to WinAnsiEncoding and reads the MacRoman and Standard base encodings', () => {
+		const winAnsi = resolvePDFFontEncoding(undefined)
+		expect(winAnsi.unicodes.get(65)).toBe(65)
+		expect(winAnsi.unicodes.get(0x80)).toBe(0x20ac)
+		expect(winAnsi.names.size).toBe(0)
+		const macRoman = resolvePDFFontEncoding({ category: 'name', value: 'MacRomanEncoding' })
+		expect(macRoman.unicodes.get(0x80)).toBe(0xc4)
+		const standard = resolvePDFFontEncoding({ category: 'name', value: 'StandardEncoding' })
+		expect(standard.names.get(65)).toBe('A')
+		expect(standard.unicodes.get(39)).toBe(0x2019)
+	})
+
+	it('uses the program encoding without a base name and no WinAnsi table beside it', () => {
+		const encoding = resolvePDFFontEncoding(undefined, new Map([[65, 'B']]))
+		expect(encoding.names.get(65)).toBe('B')
+		expect(encoding.unicodes.get(65)).toBe(66)
+		expect(encoding.unicodes.has(67)).toBe(false)
+	})
+
+	it('starts an /Encoding dictionary without /BaseEncoding from WinAnsiEncoding', () => {
+		const bare = resolvePDFFontEncoding(new Map<string, PDFObject>())
+		expect(bare.unicodes.get(66)).toBe(66)
+		expect(bare.unicodes.get(0x80)).toBe(0x20ac)
+		const differences = resolvePDFFontEncoding(
+			new Map<string, PDFObject>([['Differences', [65, { category: 'name', value: 'Euro' }]]]),
+		)
+		expect(differences.unicodes.get(65)).toBe(0x20ac)
+		expect(differences.unicodes.get(66)).toBe(66)
+		expect(differences.names.get(65)).toBe('Euro')
+		const embedded = resolvePDFFontEncoding(
+			new Map<string, PDFObject>([['Differences', [65, { category: 'name', value: 'Euro' }]]]),
+			new Map([[66, 'C']]),
+		)
+		expect(embedded.unicodes.get(66)).toBe(67)
+		expect(embedded.unicodes.has(67)).toBe(false)
+	})
+
+	it('applies /Differences over the base, removes unmapped names, and drops codes outside 0..255', () => {
+		const encoding = resolvePDFFontEncoding(
+			new Map<string, PDFObject>([
+				['BaseEncoding', { category: 'name', value: 'WinAnsiEncoding' }],
+				[
+					'Differences',
+					[
+						65,
+						{ category: 'name', value: 'uni20AC' },
+						{ category: 'name', value: 'g9' },
+						300,
+						{ category: 'name', value: 'A' },
+						-5,
+						{ category: 'name', value: 'B' },
+						1.7,
+						{ category: 'name', value: 'one.oldstyle' },
+					],
+				],
+			]),
+		)
+		expect(encoding.unicodes.get(65)).toBe(0x20ac)
+		expect(encoding.names.get(66)).toBe('g9')
+		expect(encoding.unicodes.has(66)).toBe(false)
+		expect(encoding.unicodes.get(67)).toBe(67)
+		expect(encoding.names.has(300)).toBe(false)
+		expect(encoding.names.has(-5)).toBe(false)
+		expect(encoding.unicodes.get(1)).toBe(0x31)
+	})
+})
+
+describe('PDF font and resource readers', () => {
+	it('reads a simple font with /Widths, /Differences, and the Standard-14 width fallback', async () => {
+		const document = await createPDFDocument(FONT_PDF)
+		const dictionary = await readPDFObject(document, {
+			category: 'reference',
+			id: 4,
+			generation: 0,
+		})
+		if (!isPDFDictionary(dictionary)) throw new Error('Font 4 is no dictionary.')
+		const font = await readPDFFont(document, dictionary, (bytes) => new PDFFontProgram(bytes))
+		expect(font.composite).toBe(false)
+		expect(font.widths.missing).toBe(500)
+		expect([...font.widths.codes]).toStrictEqual([
+			[65, 700],
+			[66, 650],
+		])
+		expect(font.encoding.unicodes.get(65)).toBe(0x20ac)
+		expect(font.encoding.unicodes.has(66)).toBe(false)
+		expect(font.encoding.names.has(300)).toBe(false)
+		expect(font.widths.standard?.get(65)).toBe(667)
+		expect(font.program).toBeUndefined()
+	})
+
+	it('reads an embedded TrueType program and a composite font with /W, /ToUnicode, and /CIDToGIDMap', async () => {
+		const document = await createPDFDocument(FONT_PDF)
+		const trueType = await readPDFObject(document, { category: 'reference', id: 5, generation: 0 })
+		const composite = await readPDFObject(document, {
+			category: 'reference',
+			id: 6,
+			generation: 0,
+		})
+		if (!isPDFDictionary(trueType) || !isPDFDictionary(composite)) {
+			throw new Error('Fonts are no dictionaries.')
+		}
+		const embedded = await readPDFFont(document, trueType, (bytes) => new PDFFontProgram(bytes))
+		expect(embedded.program).toBeInstanceOf(PDFFontProgram)
+		expect(embedded.widths.missing).toBe(333)
+		const wide = await readPDFFont(document, composite, (bytes) => new PDFFontProgram(bytes))
+		expect(wide.composite).toBe(true)
+		expect(wide.widths.missing).toBe(900)
+		expect(wide.widths.codes.get(1)).toBe(450)
+		expect(wide.toUnicode?.get(1)).toBe('H')
+		expect(wide.cidToGID).toStrictEqual(Uint8Array.of(0, 0, 0, 5))
+		const orphan = await readPDFFont(
+			document,
+			new Map<string, PDFObject>([['Subtype', { category: 'name', value: 'Type0' }]]),
+			(bytes) => new PDFFontProgram(bytes),
+		)
+		expect(orphan.composite).toBe(true)
+		expect(orphan.widths.missing).toBe(1000)
+		expect(orphan.widths.codes.size).toBe(0)
+	})
+
+	it('skips a program the loader refuses as UNSUPPORTED and rethrows any other refusal', async () => {
+		const document = await createPDFDocument(FONT_PDF)
+		const descriptor = await readPDFObject(document, {
+			category: 'reference',
+			id: 13,
+			generation: 0,
+		})
+		if (!isPDFDictionary(descriptor)) throw new Error('Descriptor 13 is no dictionary.')
+		const skipped = await readPDFFontProgram(document, descriptor, () => {
+			throw new PDFError('Unknown font format.', { code: 'UNSUPPORTED' })
+		})
+		expect(skipped).toBeUndefined()
+		const refused = await readPDFFontProgram(document, descriptor, () => {
+			throw new PDFError('Broken font table.', { code: 'FORMAT' })
+		}).catch((error: unknown) => error)
+		expect(isPDFError(refused) ? refused.code : undefined).toBe('FORMAT')
+		expect(
+			await readPDFFontProgram(document, new Map(), () => new PDFFontProgram(Uint8Array.of())),
+		).toBeUndefined()
+	})
+
+	it('reads color spaces through references for /Indexed and /ICCBased arrays', async () => {
+		const document = await createPDFDocument(FONT_PDF)
+		expect(await readPDFEntries(document, undefined)).toStrictEqual([])
+		expect(await readPDFEntries(document, 7)).toStrictEqual([])
+		const resources = await readPDFObject(document, {
+			category: 'reference',
+			id: 16,
+			generation: 0,
+		})
+		if (!isPDFDictionary(resources)) throw new Error('Resources 16 are no dictionary.')
+		const spaces = await readPDFEntries(document, resources.get('ColorSpace'))
+		expect(spaces.map(([name]) => name)).toStrictEqual(['CS1', 'CS2', 'CS3'])
+		const indexed = await readPDFColorSpace(document, spaces[0]?.[1])
+		expect(
+			indexed.category === 'indexed' ? [indexed.hival, indexed.lookup.length] : [],
+		).toStrictEqual([1, 6])
+		expect(await readPDFColorSpace(document, spaces[1]?.[1])).toStrictEqual({ category: 'gray' })
+		expect(await readPDFColorSpace(document, spaces[2]?.[1])).toStrictEqual({ category: 'cmyk' })
+		expect(await readPDFColorSpace(document, undefined)).toStrictEqual({ category: 'rgb' })
+	})
+
+	it('reads a resource bundle keeping only fonts, streams, and dictionaries of the right kind', async () => {
+		const document = await createPDFDocument(FONT_PDF)
+		const page = await document.page(0)
+		const bundle = await readPDFResources(
+			document,
+			await page.resources(),
+			(bytes) => new PDFFontProgram(bytes),
+		)
+		expect([...bundle.fonts.keys()]).toStrictEqual(['F1', 'F2', 'F3'])
+		expect([...bundle.xobjects.keys()]).toStrictEqual(['Im1', 'Fm1'])
+		expect([...bundle.states.keys()]).toStrictEqual(['G1'])
+		expect([...bundle.spaces.keys()]).toStrictEqual(['CS1', 'CS2', 'CS3'])
+		const empty = await readPDFResources(document, undefined, (bytes) => new PDFFontProgram(bytes))
+		expect([empty.fonts.size, empty.xobjects.size, empty.spaces.size]).toStrictEqual([0, 0, 0])
 	})
 })

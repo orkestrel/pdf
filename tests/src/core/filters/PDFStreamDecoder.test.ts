@@ -1,5 +1,5 @@
 import type { PDFObject, PDFStream } from '@src/core'
-import { isPDFError, PDF_DEFAULT_LIMITS, PDFInflater } from '@src/core'
+import { isPDFError, PDF_DEFAULT_LIMIT_POLICY, PDFStreamDecoder } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	buildFilteredStream,
@@ -9,36 +9,36 @@ import {
 	encodeLZWTest,
 } from '../../../setup.js'
 
-describe('PDFInflater', () => {
-	const inflater = new PDFInflater(PDF_DEFAULT_LIMITS.stream)
+describe('PDFStreamDecoder', () => {
+	const decoder = new PDFStreamDecoder({ limits: PDF_DEFAULT_LIMIT_POLICY.stream })
 
 	it('holds the caps it was created with', () => {
-		expect(inflater.limits).toStrictEqual(PDF_DEFAULT_LIMITS.stream)
+		expect(decoder.limits).toStrictEqual(PDF_DEFAULT_LIMIT_POLICY.stream)
 	})
 
 	it('inflates stored, fixed, and dynamic zlib streams', async () => {
 		const stored = Uint8Array.of(0x78, 0x01, 1, 2, 0, 0xfd, 0xff, 7, 9)
-		expect(inflater.decode(buildFilteredStream('FlateDecode', stored))).toStrictEqual(
+		expect(decoder.decode(buildFilteredStream('FlateDecode', stored))).toStrictEqual(
 			Uint8Array.of(7, 9),
 		)
 		const payload = encodeASCIIBytes('Orkestrel PDF M1 '.repeat(128))
 		const compressed = await deflateZlibWeb(payload)
-		expect(inflater.decode(buildFilteredStream('Fl', compressed))).toStrictEqual(payload)
+		expect(decoder.decode(buildFilteredStream('Fl', compressed))).toStrictEqual(payload)
 	})
 
 	it('refuses with LIMIT mid-stream when output passes the byte or ratio cap', async () => {
 		const compressed = await deflateZlibWeb(new Uint8Array(512 * 1024))
 		const byteErr = captureThrown(() =>
-			new PDFInflater({ ...PDF_DEFAULT_LIMITS.stream, bytes: 32_768 }).decode(
-				buildFilteredStream('FlateDecode', compressed),
-			),
+			new PDFStreamDecoder({
+				limits: { ...PDF_DEFAULT_LIMIT_POLICY.stream, bytes: 32_768 },
+			}).decode(buildFilteredStream('FlateDecode', compressed)),
 		)
 		expect(isPDFError(byteErr)).toBe(true)
 		expect(byteErr).toMatchObject({ code: 'LIMIT' })
 		const ratioErr = captureThrown(() =>
-			new PDFInflater({ bytes: 64 * 1024 * 1024, ratio: 10, floor: 1024 }).decode(
-				buildFilteredStream('FlateDecode', compressed),
-			),
+			new PDFStreamDecoder({
+				limits: { bytes: 64 * 1024 * 1024, ratio: 10, floor: 1024 },
+			}).decode(buildFilteredStream('FlateDecode', compressed)),
 		)
 		expect(isPDFError(ratioErr)).toBe(true)
 		expect(ratioErr).toMatchObject({ code: 'LIMIT' })
@@ -46,7 +46,7 @@ describe('PDFInflater', () => {
 
 	it('refuses an unfiltered stream larger than the byte cap', () => {
 		const error = captureThrown(() =>
-			new PDFInflater({ ...PDF_DEFAULT_LIMITS.stream, bytes: 2 }).decode({
+			new PDFStreamDecoder({ limits: { ...PDF_DEFAULT_LIMIT_POLICY.stream, bytes: 2 } }).decode({
 				category: 'stream',
 				dictionary: new Map(),
 				raw: new Uint8Array(3),
@@ -57,12 +57,12 @@ describe('PDFInflater', () => {
 
 	it('decodes ASCIIHexDecode, ASCII85Decode, and LZWDecode with EarlyChange 1 and 0', () => {
 		expect(
-			inflater.decode(buildFilteredStream('ASCIIHexDecode', encodeASCIIBytes('48 65 6c 6c 6f>'))),
+			decoder.decode(buildFilteredStream('ASCIIHexDecode', encodeASCIIBytes('48 65 6c 6c 6f>'))),
 		).toStrictEqual(encodeASCIIBytes('Hello'))
 		expect(
-			inflater.decode(buildFilteredStream('ASCII85Decode', encodeASCIIBytes('87cURD]j~>'))),
+			decoder.decode(buildFilteredStream('ASCII85Decode', encodeASCIIBytes('87cURD]j~>'))),
 		).toStrictEqual(encodeASCIIBytes('Hello '))
-		expect(inflater.decode(buildFilteredStream('A85', encodeASCIIBytes('z~>')))).toStrictEqual(
+		expect(decoder.decode(buildFilteredStream('A85', encodeASCIIBytes('z~>')))).toStrictEqual(
 			new Uint8Array([0, 0, 0, 0]),
 		)
 		const lzwSource = Uint8Array.from(
@@ -70,10 +70,10 @@ describe('PDFInflater', () => {
 			(_, index) => (index * 13 + (index >>> 4)) & 255,
 		)
 		expect(
-			inflater.decode(buildFilteredStream('LZWDecode', encodeLZWTest(lzwSource, 1))),
+			decoder.decode(buildFilteredStream('LZWDecode', encodeLZWTest(lzwSource, 1))),
 		).toStrictEqual(lzwSource)
 		expect(
-			inflater.decode(
+			decoder.decode(
 				buildFilteredStream('LZW', encodeLZWTest(lzwSource, 0), new Map([['EarlyChange', 0]])),
 			),
 		).toStrictEqual(lzwSource)
@@ -81,7 +81,7 @@ describe('PDFInflater', () => {
 
 	it('refuses an invalid ASCIIHexDecode digit with FORMAT', () => {
 		const error = captureThrown(() =>
-			inflater.decode(buildFilteredStream('AHx', encodeASCIIBytes('4G>'))),
+			decoder.decode(buildFilteredStream('AHx', encodeASCIIBytes('4G>'))),
 		)
 		expect(error).toMatchObject({ code: 'FORMAT' })
 	})
@@ -100,7 +100,7 @@ describe('PDFInflater', () => {
 			]),
 			raw: encodeASCIIBytes('0etOA2)[~>'),
 		}
-		expect(inflater.decode(stream)).toStrictEqual(Uint8Array.of(0x12, 0x34, 0x56))
+		expect(decoder.decode(stream)).toStrictEqual(Uint8Array.of(0x12, 0x34, 0x56))
 	})
 
 	it('applies PNG predictors 10 to 15 and the TIFF predictor 2', async () => {
@@ -112,7 +112,7 @@ describe('PDFInflater', () => {
 			['Columns', 2],
 		])
 		expect(
-			inflater.decode(buildFilteredStream('FlateDecode', await deflateZlibWeb(pngEncoded), png)),
+			decoder.decode(buildFilteredStream('FlateDecode', await deflateZlibWeb(pngEncoded), png)),
 		).toStrictEqual(Uint8Array.of(1, 2, 3, 4, 4, 5, 3, 5, 4, 6))
 		const tiff = new Map<string, PDFObject>([
 			['Predictor', 2],
@@ -121,7 +121,7 @@ describe('PDFInflater', () => {
 			['Columns', 2],
 		])
 		expect(
-			inflater.decode(
+			decoder.decode(
 				buildFilteredStream(
 					'FlateDecode',
 					await deflateZlibWeb(Uint8Array.of(10, 20, 30, 5, 250, 1)),
@@ -133,12 +133,12 @@ describe('PDFInflater', () => {
 
 	it('refuses an unknown filter and an unknown predictor with UNSUPPORTED', async () => {
 		expect(
-			captureThrown(() => inflater.decode(buildFilteredStream('JBIG2Decode', new Uint8Array(1)))),
+			captureThrown(() => decoder.decode(buildFilteredStream('JBIG2Decode', new Uint8Array(1)))),
 		).toMatchObject({ code: 'UNSUPPORTED' })
 		const bad = new Map<string, PDFObject>([['Predictor', 7]])
 		const compressed = await deflateZlibWeb(Uint8Array.of(1))
 		expect(
-			captureThrown(() => inflater.decode(buildFilteredStream('FlateDecode', compressed, bad))),
+			captureThrown(() => decoder.decode(buildFilteredStream('FlateDecode', compressed, bad))),
 		).toMatchObject({ code: 'UNSUPPORTED' })
 	})
 })

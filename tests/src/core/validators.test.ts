@@ -1,10 +1,9 @@
 import {
 	createPDFMemorySource,
-	isPDFNonNegativeInteger,
-	isPDFArray,
+	PDF_OBJECT_DEPTH_LIMIT,
 	isPDFBox,
 	isPDFByteArray,
-	isPDFDict,
+	isPDFDictionary,
 	isPDFHeaderRecord,
 	isPDFJob,
 	isPDFJobOutcome,
@@ -17,7 +16,7 @@ import {
 	isPDFPositiveNumber,
 	isPDFScannedImage,
 	isPDFTextPage,
-	isPDFRef,
+	isPDFReference,
 	isPDFSource,
 	isPDFStream,
 	isPDFPositiveInteger,
@@ -44,32 +43,41 @@ describe('core PDF validators', () => {
 		expect(isPDFHeaderRecord('authorization')).toBe(false)
 	})
 
-	it('validates integer bounds cleanly', () => {
-		expect(isPDFNonNegativeInteger(0)).toBe(true)
-		expect(isPDFNonNegativeInteger(-1)).toBe(false)
-		expect(isPDFNonNegativeInteger(1.5)).toBe(false)
+	it('validates positive integers cleanly', () => {
 		expect(isPDFPositiveInteger(1)).toBe(true)
 		expect(isPDFPositiveInteger(0)).toBe(false)
+		expect(isPDFPositiveInteger(1.5)).toBe(false)
 	})
 
-	it('validates PDF sources, names, refs, dicts, streams, boxes, and objects', () => {
+	it('validates PDF sources, names, references, dictionaries, streams, boxes, and objects', () => {
 		const mem = createPDFMemorySource(new Uint8Array([1, 2, 3]))
 		expect(isPDFSource(mem)).toBe(true)
 		expect(isPDFSource(new Uint8Array(3))).toBe(false)
+		expect(isPDFSource({ size: -1, read: () => undefined })).toBe(false)
 		expect(isPDFName({ category: 'name', value: 'Page' })).toBe(true)
 		expect(isPDFName('Page')).toBe(false)
-		expect(isPDFRef({ category: 'ref', id: 2, generation: 0 })).toBe(true)
-		expect(isPDFRef({ category: 'ref', id: -1, generation: 0 })).toBe(false)
-		const dict = new Map([['Count', 1]])
-		expect(isPDFDict(dict)).toBe(true)
-		expect(isPDFDict({})).toBe(false)
-		const stream = { category: 'stream', dictionary: dict, raw: new Uint8Array(2) }
+		expect(isPDFReference({ category: 'reference', id: 2, generation: 0 })).toBe(true)
+		expect(isPDFReference({ category: 'reference', id: -1, generation: 0 })).toBe(false)
+		expect(isPDFReference({ category: 'ref', id: 2, generation: 0 })).toBe(false)
+		const dictionary = new Map([['Count', 1]])
+		expect(isPDFDictionary(dictionary)).toBe(true)
+		expect(isPDFDictionary({})).toBe(false)
+		expect(isPDFDictionary(new Map([[1, 1]]))).toBe(false)
+		const stream = { category: 'stream', dictionary, raw: new Uint8Array(2) }
 		expect(isPDFStream(stream)).toBe(true)
-		expect(isPDFArray([1, 2])).toBe(true)
 		expect(isPDFBox([0, 0, 612, 792])).toBe(true)
 		expect(isPDFBox([0, 0, Number.NaN, 792])).toBe(false)
 		expect(isPDFObject(stream)).toBe(true)
 		expect(isPDFObject(undefined)).toBe(false)
+	})
+
+	it('accepts nesting up to the object depth limit and refuses one level past it', () => {
+		const deepest = Array.from({ length: PDF_OBJECT_DEPTH_LIMIT }).reduce<unknown>(
+			(inner) => [inner],
+			1,
+		)
+		expect(isPDFObject(deepest)).toBe(true)
+		expect(isPDFObject([deepest])).toBe(false)
 	})
 })
 
@@ -86,16 +94,17 @@ describe('core PDF job validators', () => {
 		expect(isPDFByteArray([1, 2])).toBe(false)
 	})
 
-	it('accepts both scanned image encodings and refuses a JPEG image without its bytes', () => {
+	it('accepts both scanned image formats and refuses a JPEG image without its bytes', () => {
 		const pixels = new Uint8Array(3)
-		expect(isPDFScannedImage({ encoding: 'decoded', width: 1, height: 1, pixels })).toBe(true)
-		expect(isPDFScannedImage({ encoding: 'jpeg', width: 1, height: 1, pixels, jpeg: bytes })).toBe(
+		expect(isPDFScannedImage({ format: 'raw', width: 1, height: 1, pixels })).toBe(true)
+		expect(isPDFScannedImage({ format: 'jpeg', width: 1, height: 1, pixels, jpeg: bytes })).toBe(
 			true,
 		)
-		expect(isPDFScannedImage({ encoding: 'jpeg', width: 1, height: 1, pixels })).toBe(false)
-		expect(isPDFScannedImage({ encoding: 'png', width: 1, height: 1, pixels })).toBe(false)
-		expect(isPDFScannedImage({ encoding: 'decoded', width: 0, height: 1, pixels })).toBe(false)
-		expect(isPDFScannedImage({ encoding: 'decoded', width: 1, height: 1, pixels: [0] })).toBe(false)
+		expect(isPDFScannedImage({ format: 'jpeg', width: 1, height: 1, pixels })).toBe(false)
+		expect(isPDFScannedImage({ format: 'png', width: 1, height: 1, pixels })).toBe(false)
+		expect(isPDFScannedImage({ encoding: 'raw', width: 1, height: 1, pixels })).toBe(false)
+		expect(isPDFScannedImage({ format: 'raw', width: 0, height: 1, pixels })).toBe(false)
+		expect(isPDFScannedImage({ format: 'raw', width: 1, height: 1, pixels: [0] })).toBe(false)
 	})
 
 	it('accepts a text page and refuses malformed blocks and counts', () => {
@@ -162,7 +171,7 @@ describe('core PDF job validators', () => {
 		expect(isPDFJob({ operation: 'count', source: { via: 'bytes', bytes } }, isString)).toBe(false)
 		expect(
 			isPDFJob({ operation: 'count', source: {} }, (value: unknown): value is never => {
-				throw new Error(`hostile guard over ${String(value)}`)
+				throw new Error(`throwing guard over ${String(value)}`)
 			}),
 		).toBe(false)
 	})
@@ -199,10 +208,11 @@ describe('core PDF job validators', () => {
 			isPDFJobResult({
 				operation: 'scan',
 				index: 0,
-				image: { encoding: 'decoded', width: 2, height: 2, pixels },
+				image: { format: 'raw', width: 2, height: 2, pixels },
 			}),
 		).toBe(true)
-		expect(isPDFJobResult({ operation: 'text', text })).toBe(true)
+		expect(isPDFJobResult({ operation: 'text', index: 0, text })).toBe(true)
+		expect(isPDFJobResult({ operation: 'text', text })).toBe(false)
 		expect(isPDFJobResult({ operation: 'profile', index: 0, profile })).toBe(true)
 		expect(isPDFJobResult({ operation: 'count', count: 1, version: '1.4', code: 'FORMAT' })).toBe(
 			false,
@@ -218,10 +228,10 @@ describe('core PDF job validators', () => {
 				peak: 12,
 			}),
 		).toBe(false)
-		expect(isPDFJobResult({ operation: 'scan', index: 0, image: { encoding: 'jpeg' } })).toBe(false)
+		expect(isPDFJobResult({ operation: 'scan', index: 0, image: { format: 'jpeg' } })).toBe(false)
 		expect(isPDFJobResult({ operation: 'profile', index: 0, profile: {} })).toBe(false)
 		expect(isPDFJobResult({ operation: 'png', width: 2, height: 2, png: bytes })).toBe(false)
-		expect(isPDFJobResult({ operation: 'text', text: {} })).toBe(false)
+		expect(isPDFJobResult({ operation: 'text', index: 0, text: {} })).toBe(false)
 	})
 
 	it('accepts a result or a refusal as an outcome and nothing else', () => {
@@ -232,6 +242,16 @@ describe('core PDF job validators', () => {
 	})
 
 	it.for([
+		['isPDFPositiveInteger', isPDFPositiveInteger],
+		['isPDFPositiveNumber', isPDFPositiveNumber],
+		['isPDFHeaderRecord', isPDFHeaderRecord],
+		['isPDFSource', isPDFSource],
+		['isPDFName', isPDFName],
+		['isPDFReference', isPDFReference],
+		['isPDFDictionary', isPDFDictionary],
+		['isPDFStream', isPDFStream],
+		['isPDFBox', isPDFBox],
+		['isPDFObject', isPDFObject],
 		['isPDFByteArray', isPDFByteArray],
 		['isPDFScannedImage', isPDFScannedImage],
 		['isPDFTextPage', isPDFTextPage],
@@ -241,29 +261,52 @@ describe('core PDF job validators', () => {
 		['isPDFJobRefusal', isPDFJobRefusal],
 		['isPDFJobResult', isPDFJobResult],
 		['isPDFJobOutcome', isPDFJobOutcome],
-	] as const)('returns false for hostile getters and revoked proxies in %s', ([, guard]) => {
+	] as const)('returns false for throwing getters and revoked proxies in %s', ([, guard]) => {
 		const revoked = Proxy.revocable({}, {})
 		revoked.revoke()
-		const hostile = new Proxy(
-			{},
+		const throwing = new Proxy(
+			{ a: 1 },
 			{
 				get: () => {
-					throw new Error('hostile getter')
+					throw new Error('throwing getter')
 				},
 				has: () => {
-					throw new Error('hostile has')
+					throw new Error('throwing has')
+				},
+				ownKeys: () => {
+					throw new Error('throwing ownKeys')
 				},
 			},
 		)
-		expect(guard(hostile)).toBe(false)
+		expect(guard(throwing)).toBe(false)
 		expect(guard(revoked.proxy)).toBe(false)
 		expect(
 			guard({
 				operation: 'count',
 				get source(): unknown {
-					throw new Error('hostile source')
+					throw new Error('throwing source')
 				},
 			}),
 		).toBe(false)
+	})
+
+	it('refuses invalid depth values and multi-read render buffer length mismatches cleanly', () => {
+		expect(isPDFObject(1, Number.NaN)).toBe(false)
+		expect(isPDFObject(1, -1)).toBe(false)
+		expect(isPDFObject(1, 1.5)).toBe(false)
+		const reads: number[] = []
+		const shiftingWidth = Object.defineProperty(
+			{ operation: 'render', index: 0, height: 1, channels: 3, peak: 3, pixels: new Uint8Array(3) },
+			'width',
+			{
+				enumerable: true,
+				get(): number {
+					reads.push(1)
+					return reads.length === 1 ? 1 : 9
+				},
+			},
+		)
+		expect(isPDFJobResult(shiftingWidth)).toBe(true)
+		expect(reads).toHaveLength(1)
 	})
 })

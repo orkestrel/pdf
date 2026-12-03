@@ -1,16 +1,18 @@
 import type {
-	PDFDecodeParms,
-	PDFInflaterInterface,
-	PDFLimits,
+	PDFDecodePolicy,
+	PDFLimitPolicy,
 	PDFObject,
 	PDFStream,
+	PDFStreamDecoderInterface,
+	PDFStreamDecoderOptions,
 } from '../types.js'
+import { isArray } from '@orkestrel/contract'
 import {
-	PDF_CODE_ORDER,
-	PDF_DISTANCE_CODES,
-	PDF_FIXED_DISTANCE_LENGTHS,
-	PDF_FIXED_LITERAL_LENGTHS,
-	PDF_LENGTH_CODES,
+	PDF_INFLATE_CODE_ORDER,
+	PDF_INFLATE_DISTANCE_CODES,
+	PDF_INFLATE_FIXED_DISTANCE_LENGTHS,
+	PDF_INFLATE_FIXED_LITERAL_LENGTHS,
+	PDF_INFLATE_LENGTH_CODES,
 } from '../constants.js'
 import { PDFError } from '../errors.js'
 import {
@@ -19,10 +21,11 @@ import {
 	buildPDFInflateTable,
 	growPDFInflateOutput,
 	readPDFBigEndianBits,
+	readPDFDecodePolicy,
 	readPDFInflateBits,
 	readPDFInflateSymbol,
 } from '../helpers.js'
-import { parsePDFDecodeParms, parsePDFHexDigit } from '../parsers.js'
+import { parsePDFHexDigit } from '../parsers.js'
 import { isPDFName } from '../validators.js'
 
 /**
@@ -31,29 +34,29 @@ import { isPDFName } from '../validators.js'
  * @remarks
  * Implements `FlateDecode`, `LZWDecode`, `ASCIIHexDecode`, and `ASCII85Decode` with PNG and TIFF
  * predictors. The native `DecompressionStream` is asynchronous and cannot stop mid-stream at a byte
- * or ratio cap, so a hostile stream would inflate fully before any check; this inflater refuses with
- * `LIMIT` as soon as its output passes `min(bytes, max(floor, input * ratio))`.
+ * or ratio cap, so an untrusted stream would inflate fully before any check; this decoder refuses
+ * with `LIMIT` as soon as its output passes `min(bytes, max(floor, input * ratio))`.
  *
  * @example
  * ```ts
- * const inflater = new PDFInflater({ bytes: 1_048_576, ratio: 100, floor: 262_144 })
- * inflater.decode({ category: 'stream', dictionary: new Map(), raw: new Uint8Array([65]) }) // Uint8Array [65]
+ * const decoder = new PDFStreamDecoder({ limits: { bytes: 1_048_576, ratio: 100, floor: 262_144 } })
+ * decoder.decode({ category: 'stream', dictionary: new Map(), raw: new Uint8Array([65]) }) // Uint8Array [65]
  * ```
  */
-export class PDFInflater implements PDFInflaterInterface {
-	readonly #limits: PDFLimits['stream']
+export class PDFStreamDecoder implements PDFStreamDecoderInterface {
+	readonly #limits: PDFLimitPolicy['stream']
 
 	/**
 	 * Creates a stream decoder bound to one set of decompression caps.
 	 *
-	 * @param limits - Output byte cap, expansion ratio cap, and small-stream floor
+	 * @param options - Output byte cap, expansion ratio cap, and small-stream floor under `limits`
 	 */
-	constructor(limits: PDFLimits['stream']) {
-		this.#limits = limits
+	constructor(options: PDFStreamDecoderOptions) {
+		this.#limits = options.limits
 	}
 
-	/** Holds the output byte cap, expansion ratio cap, and small-stream floor this inflater enforces. */
-	get limits(): PDFLimits['stream'] {
+	/** Holds the output byte cap, expansion ratio cap, and small-stream floor this decoder enforces. */
+	get limits(): PDFLimitPolicy['stream'] {
 		return this.#limits
 	}
 
@@ -67,7 +70,7 @@ export class PDFInflater implements PDFInflaterInterface {
 	decode(stream: PDFStream): Uint8Array<ArrayBuffer> {
 		const rawFilter = stream.dictionary.get('Filter')
 		const filters: readonly PDFObject[] =
-			rawFilter === undefined ? [] : Array.isArray(rawFilter) ? rawFilter : [rawFilter]
+			rawFilter === undefined ? [] : isArray(rawFilter) ? rawFilter : [rawFilter]
 		if (filters.length === 0) {
 			if (stream.raw.length > this.#limits.bytes) {
 				throw new PDFError(
@@ -77,14 +80,14 @@ export class PDFInflater implements PDFInflaterInterface {
 			}
 			return new Uint8Array(stream.raw)
 		}
-		const rawParms = stream.dictionary.get('DecodeParms')
-		const parmsList: readonly PDFObject[] = Array.isArray(rawParms)
-			? rawParms
-			: rawParms !== undefined
-				? [rawParms]
+		const rawParameters = stream.dictionary.get('DecodeParms')
+		const parameterList: readonly PDFObject[] = isArray(rawParameters)
+			? rawParameters
+			: rawParameters !== undefined
+				? [rawParameters]
 				: []
 		return filters.reduce<Uint8Array<ArrayBuffer>>(
-			(data, filter, index) => this.#applyFilter(data, filter, parmsList[index]),
+			(data, filter, index) => this.#applyFilter(data, filter, parameterList[index]),
 			new Uint8Array(stream.raw),
 		)
 	}
@@ -93,18 +96,18 @@ export class PDFInflater implements PDFInflaterInterface {
 	#applyFilter(
 		data: Uint8Array<ArrayBuffer>,
 		filter: PDFObject,
-		rawParms: PDFObject | undefined,
+		rawParameters: PDFObject | undefined,
 	): Uint8Array<ArrayBuffer> {
 		if (!isPDFName(filter)) {
 			throw new PDFError('PDF stream /Filter entry must be a name.', { code: 'FORMAT' })
 		}
-		const parms = parsePDFDecodeParms(rawParms)
+		const parameters = readPDFDecodePolicy(rawParameters)
 		const name = filter.value
 		if (name === 'FlateDecode' || name === 'Fl') {
-			return this.#applyPredictor(this.#inflateZlib(data), parms)
+			return this.#applyPredictor(this.#inflateZlib(data), parameters)
 		}
 		if (name === 'LZWDecode' || name === 'LZW') {
-			return this.#applyPredictor(this.#decodeLZW(data, parms?.earlyChange ?? 1), parms)
+			return this.#applyPredictor(this.#decodeLZW(data, parameters?.earlyChange ?? 1), parameters)
 		}
 		if (name === 'ASCIIHexDecode' || name === 'AHx') return this.#decodeASCIIHex(data)
 		if (name === 'ASCII85Decode' || name === 'A85') return this.#decodeASCII85(data)
@@ -165,7 +168,7 @@ export class PDFInflater implements PDFInflaterInterface {
 		const codeCount = readPDFInflateBits(bytes, position + 10, 4) + 4
 		const codes = buildPDFInflateTable(
 			Array.from({ length: 19 }, (_, symbol) => {
-				const rank = PDF_CODE_ORDER.findIndex((entry) => entry === symbol)
+				const rank = PDF_INFLATE_CODE_ORDER.findIndex((entry) => entry === symbol)
 				return rank < codeCount ? readPDFInflateBits(bytes, position + 14 + rank * 3, 3) : 0
 			}),
 		)
@@ -248,7 +251,7 @@ export class PDFInflater implements PDFInflaterInterface {
 				output[end] = symbol
 				end += 1
 			} else {
-				const [base, extra] = PDF_LENGTH_CODES[symbol - 257] ?? [0, -1]
+				const [base, extra] = PDF_INFLATE_LENGTH_CODES[symbol - 257] ?? [0, -1]
 				if (base === undefined || extra === undefined || extra < 0) {
 					throw new PDFError(`Deflate stream holds invalid length symbol ${symbol}.`, {
 						code: 'FORMAT',
@@ -259,7 +262,7 @@ export class PDFInflater implements PDFInflaterInterface {
 				cursor += extra
 				const code = readPDFInflateSymbol(bytes, cursor, distances)
 				cursor += code & 15
-				const [start, more] = PDF_DISTANCE_CODES[code >>> 4] ?? [0, -1]
+				const [start, more] = PDF_INFLATE_DISTANCE_CODES[code >>> 4] ?? [0, -1]
 				if (start === undefined || more === undefined || more < 0) {
 					throw new PDFError(`Deflate stream holds invalid distance symbol ${code >>> 4}.`, {
 						code: 'FORMAT',
@@ -295,24 +298,24 @@ export class PDFInflater implements PDFInflaterInterface {
 
 	// Inflates an RFC 1951 raw deflate stream while enforcing byte and expansion-ratio limits mid-stream.
 	#inflateRaw(bytes: Uint8Array, limit: number): Uint8Array<ArrayBuffer> {
-		const fixedLiterals = buildPDFInflateTable(PDF_FIXED_LITERAL_LENGTHS)
-		const fixedDistances = buildPDFInflateTable(PDF_FIXED_DISTANCE_LENGTHS)
+		const fixedLiterals = buildPDFInflateTable(PDF_INFLATE_FIXED_LITERAL_LENGTHS)
+		const fixedDistances = buildPDFInflateTable(PDF_INFLATE_FIXED_DISTANCE_LENGTHS)
 		let position = 0
 		let output: Uint8Array<ArrayBuffer> = new Uint8Array(0)
 		for (let at = 0; at < bytes.length * 8; at = position) {
 			const final = readPDFInflateBits(bytes, at, 1)
-			const encoding = readPDFInflateBits(bytes, at + 1, 2)
-			if (encoding === 3) {
+			const block = readPDFInflateBits(bytes, at + 1, 2)
+			if (block === 3) {
 				throw new PDFError(`Deflate stream holds reserved block type 3 at bit ${at}.`, {
 					code: 'FORMAT',
 					context: { position: at },
 				})
 			}
-			if (encoding === 0) {
+			if (block === 0) {
 				const [after, inflated] = this.#inflateStored(bytes, at + 3, output, limit)
 				position = after
 				output = inflated
-			} else if (encoding === 1) {
+			} else if (block === 1) {
 				const [after, inflated] = this.#inflateBlock(
 					bytes,
 					at + 3,
@@ -578,11 +581,14 @@ export class PDFInflater implements PDFInflaterInterface {
 	}
 
 	// Applies a PDF `/Predictor` transform (`1` none, `2` TIFF, `10..15` PNG) to decoded bytes.
-	#applyPredictor(bytes: Uint8Array<ArrayBuffer>, parms?: PDFDecodeParms): Uint8Array<ArrayBuffer> {
-		const predictor = parms?.predictor ?? 1
+	#applyPredictor(
+		bytes: Uint8Array<ArrayBuffer>,
+		parameters?: PDFDecodePolicy,
+	): Uint8Array<ArrayBuffer> {
+		const predictor = parameters?.predictor ?? 1
 		if (predictor === 1) return bytes
-		if (predictor === 2) return applyPDFTIFFPredictor(bytes, parms)
-		if (predictor >= 10 && predictor <= 15) return applyPDFPNGPredictor(bytes, parms)
+		if (predictor === 2) return applyPDFTIFFPredictor(bytes, parameters)
+		if (predictor >= 10 && predictor <= 15) return applyPDFPNGPredictor(bytes, parameters)
 		throw new PDFError(`Unsupported PDF stream /Predictor ${predictor}.`, {
 			code: 'UNSUPPORTED',
 			context: { predictor },
