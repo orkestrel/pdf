@@ -30,7 +30,7 @@ export class PDFJPEGDecoder {
 	#restartInterval = 0
 	#adobeTransform = -1
 	#hasJFIF = false
-	readonly #components: PDFJPEGComponent[] = []
+	#components: PDFJPEGComponent[] = []
 	readonly #quantizers: Array<Int32Array | undefined> = [undefined, undefined, undefined, undefined]
 	readonly #dcTables: Array<PDFJPEGHuffmanTable | undefined> = [
 		undefined,
@@ -181,27 +181,22 @@ export class PDFJPEGDecoder {
 		this.#width = ((this.#bytes[this.#pos + 3] ?? 0) << 8) | (this.#bytes[this.#pos + 4] ?? 0)
 		const nComp = this.#bytes[this.#pos + 5] ?? 0
 		this.#pos += 6
-		this.#components.length = 0
-		this.#maxH = 1
-		this.#maxV = 1
-		for (let at = this.#pos; at + 3 <= end && this.#components.length < nComp; at = this.#pos) {
-			const id = this.#bytes[at] ?? 0
+		const start = this.#pos
+		const count = Math.max(0, Math.min(nComp, Math.floor((end - start) / 3)))
+		this.#components = Array.from({ length: count }, (_, index): PDFJPEGComponent => {
+			const at = start + index * 3
 			const hv = this.#bytes[at + 1] ?? 0x11
-			const quantizer = this.#bytes[at + 2] ?? 0
-			this.#pos = at + 3
-			const hSample = Math.max(1, Math.min(4, hv >>> 4))
-			const vSample = Math.max(1, Math.min(4, hv & 0x0f))
-			if (hSample > this.#maxH) this.#maxH = hSample
-			if (vSample > this.#maxV) this.#maxV = vSample
-			this.#components.push({
-				id,
-				hSample,
-				vSample,
-				quantizer,
+			return {
+				id: this.#bytes[at] ?? 0,
+				hSample: Math.max(1, Math.min(4, hv >>> 4)),
+				vSample: Math.max(1, Math.min(4, hv & 0x0f)),
+				quantizer: this.#bytes[at + 2] ?? 0,
 				dcTable: 0,
 				acTable: 0,
-			})
-		}
+			}
+		})
+		this.#maxH = Math.max(1, ...this.#components.map((comp) => comp.hSample))
+		this.#maxV = Math.max(1, ...this.#components.map((comp) => comp.vSample))
 		this.#pos = end
 	}
 

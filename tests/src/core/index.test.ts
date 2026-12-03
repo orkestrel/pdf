@@ -25,6 +25,23 @@ describe('src core entry', () => {
 				'computePDFGrid',
 				'encodePDFPNG',
 				'resolvePDFLimits',
+				'PDF_MAX_GRAPHICS_DEPTH',
+				'PDF_MAX_CMAP_ENTRIES',
+				'parsePDFColorSpace',
+				'parsePDFCFFFont',
+				'parsePDFType1Font',
+				'parsePDFTrueTypeFont',
+				'parsePDFToUnicodeOffset',
+				'convertPDFColorToRGB',
+				'buildPDFClipRegion',
+				'buildPDFDecodedImage',
+				'strokePDFContours',
+				'rasterizePDFContoursIntoStrip',
+				'compositePDFImageIntoStrip',
+				'readPDFInflateBits',
+				'readPDFInflateSymbol',
+				'scanPDFCMapTokens',
+				'findPDFCMapRunEnd',
 			]),
 		)
 	})
@@ -41,8 +58,6 @@ describe('src core entry', () => {
 			'inflateZlib',
 			'decodeLZW',
 			'parseXRefTable',
-			'parsePDFTrueTypeFont',
-			'strokePDFContours',
 			'DEFAULT_PDF_LIMITS',
 		]) {
 			expect(names).not.toContain(removed)

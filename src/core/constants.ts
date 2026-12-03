@@ -100,6 +100,56 @@ export const PDF_XREF_WINDOW_BYTES = 4096
 export const PDF_OBJECT_STREAM_CACHE_LIMIT = 32
 
 /**
+ * Bounds the nesting of saved graphics states (`q` operators and form XObject entries) in one page render.
+ *
+ * @example
+ * ```ts
+ * PDF_MAX_GRAPHICS_DEPTH // 64
+ * ```
+ */
+export const PDF_MAX_GRAPHICS_DEPTH = 64
+
+/**
+ * Bounds the code mappings one `/ToUnicode` CMap may declare, counting each `bfrange` code individually.
+ *
+ * @example
+ * ```ts
+ * PDF_MAX_CMAP_ENTRIES // 262144
+ * ```
+ */
+export const PDF_MAX_CMAP_ENTRIES = 262_144
+
+/**
+ * Bounds the codes one `bfrange` of a `/ToUnicode` CMap may map, the size of a two-byte code space.
+ *
+ * @example
+ * ```ts
+ * PDF_MAX_CMAP_SPAN // 65536
+ * ```
+ */
+export const PDF_MAX_CMAP_SPAN = 65_536
+
+/**
+ * Matches one `/ToUnicode` CMap token in a single linear pass: a hex string, an array bracket, or a word.
+ *
+ * @example
+ * ```ts
+ * [...'<0041> [ ]'.matchAll(PDF_CMAP_TOKEN)].length // 3
+ * ```
+ */
+export const PDF_CMAP_TOKEN = /<([0-9A-Fa-f\s]*)>|([[\]])|([A-Za-z]+)/gu
+
+/**
+ * Bounds the arguments one `String.fromCharCode` call receives when a long run of UTF-16 units decodes.
+ *
+ * @example
+ * ```ts
+ * PDF_CHARCODE_CHUNK // 8192
+ * ```
+ */
+export const PDF_CHARCODE_CHUNK = 8192
+
+/**
  * Holds the default safety caps applied when opening, parsing, and decoding PDF files.
  *
  * @example
@@ -246,7 +296,7 @@ export const PDF_FIXED_DISTANCE_LENGTHS: readonly number[] = Object.freeze(
  * ```
  */
 export const PDF_GRID_PRESET_TOKENS: Readonly<Record<PDFGridPreset, number>> = Object.freeze({
-	fast: 300,
+	sparse: 300,
 	balanced: 512,
 	dense: 1008,
 })

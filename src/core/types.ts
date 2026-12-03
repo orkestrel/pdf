@@ -581,7 +581,7 @@ export interface PDFPageInherited {
  * const preset: PDFGridPreset = 'balanced'
  * ```
  */
-export type PDFGridPreset = 'fast' | 'balanced' | 'dense'
+export type PDFGridPreset = 'sparse' | 'balanced' | 'dense'
 
 /**
  * Configures target pixel grid calculation in {@link computePDFGrid}.
@@ -592,7 +592,7 @@ export type PDFGridPreset = 'fast' | 'balanced' | 'dense'
  * ```
  */
 export interface PDFGridOptions {
-	/** Selects a named vision token budget preset (`'fast'` 300, `'balanced'` 512, `'dense'` 1008). */
+	/** Selects a named vision token budget preset (`'sparse'` 300, `'balanced'` 512, `'dense'` 1008). */
 	readonly preset?: PDFGridPreset
 	/** Caps the number of vision grid tokens (`columns * rows`). */
 	readonly tokens?: number
@@ -926,6 +926,87 @@ export type PDFColorSpace =
 			readonly hival: number
 			readonly lookup: Uint8Array<ArrayBuffer>
 	  }
+
+/**
+ * Decodes the filters of one PDF stream into its plain bytes.
+ *
+ * @example
+ * ```ts
+ * const decode: PDFStreamDecoder = (stream) => stream.raw
+ * ```
+ */
+export type PDFStreamDecoder = (stream: PDFStream) => Uint8Array<ArrayBuffer>
+
+/**
+ * Describes a decoded soft-mask sample grid that scales onto an image's alpha channel.
+ *
+ * @example
+ * ```ts
+ * const mask: PDFImageMask = { width: 1, height: 1, samples: new Uint8Array([255]) }
+ * ```
+ */
+export interface PDFImageMask {
+	/** Holds the mask width in samples. */
+	readonly width: number
+	/** Holds the mask height in samples. */
+	readonly height: number
+	/** Holds one 8-bit alpha sample per mask pixel, row-major. */
+	readonly samples: Uint8Array
+	/** If `true`, any non-zero sample is fully opaque; if `false` or absent, the sample is the alpha. */
+	readonly binaryMask?: boolean
+}
+
+/**
+ * Holds the fonts, XObjects, graphics-state dictionaries, and color spaces one resource dictionary names.
+ *
+ * @example
+ * ```ts
+ * const bundle: PDFResourceBundle = {
+ * 	fonts: new Map(),
+ * 	xobjects: new Map(),
+ * 	extGStates: new Map(),
+ * 	colorSpaces: new Map(),
+ * }
+ * ```
+ */
+export interface PDFResourceBundle {
+	/** Maps resource names to resolved fonts. */
+	readonly fonts: ReadonlyMap<string, PDFResolvedFont>
+	/** Maps resource names to XObject streams. */
+	readonly xobjects: ReadonlyMap<string, PDFStream>
+	/** Maps resource names to `/ExtGState` dictionaries. */
+	readonly extGStates: ReadonlyMap<string, PDFDict>
+	/** Maps resource names to parsed color spaces. */
+	readonly colorSpaces: ReadonlyMap<string, PDFColorSpace>
+}
+
+/**
+ * Represents one lexical token of a `/ToUnicode` CMap: a hex string, an array bracket, or a keyword.
+ *
+ * @example
+ * ```ts
+ * const token: PDFCMapToken = { category: 'hex', value: '0041' }
+ * ```
+ */
+export type PDFCMapToken =
+	| { readonly category: 'hex'; readonly value: string }
+	| { readonly category: 'bracket'; readonly value: '[' | ']' }
+	| { readonly category: 'keyword'; readonly value: string }
+
+/**
+ * Holds the result of running one charstring slice: whether the glyph ended and the operand stack left behind.
+ *
+ * @example
+ * ```ts
+ * const outcome: PDFCharstringOutcome = { done: false, stack: [] }
+ * ```
+ */
+export interface PDFCharstringOutcome {
+	/** If `true`, the glyph program ended with `endchar`; if `false`, the slice returned or ran out. */
+	readonly done: boolean
+	/** Holds the operand stack the slice left for its caller. */
+	readonly stack: readonly number[]
+}
 
 /**
  * Represents a parsed token from a PDF content stream including inline `BI/ID/EI` images.

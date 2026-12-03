@@ -1,7 +1,7 @@
 import type {
 	PDFCFFFontData,
+	PDFCharstringOutcome,
 	PDFFontProgramInterface,
-	PDFMatrix,
 	PDFOutline,
 	PDFOutlineSegment,
 	PDFResolvedFont,
@@ -11,18 +11,8 @@ import type {
 import { decodeLatin1 } from '@orkestrel/codec'
 import { PDF_GLYPH_NAME_UNICODE, PDF_STANDARD_ENCODING_NAMES } from '../constants.js'
 import { PDFError } from '../errors.js'
-import {
-	computePDFCFFSubrBias,
-	decryptPDFType1Cipher,
-	readPDFTrueTypeCoords,
-	resolvePDFCIDGlyphId,
-} from '../helpers.js'
-import {
-	parsePDFCFFDict,
-	parsePDFCFFIndex,
-	parsePDFCFFString,
-	parsePDFHexBytes,
-} from '../parsers.js'
+import { computePDFCFFSubrBias, readPDFTrueTypeCoords, resolvePDFCIDGlyphId } from '../helpers.js'
+import { parsePDFCFFFont, parsePDFTrueTypeFont, parsePDFType1Font } from '../parsers.js'
 
 /**
  * Parses one embedded TrueType, OpenType, CFF, or Type 1 font program and extracts glyph outlines.
@@ -56,9 +46,9 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 		const tag = decodeLatin1(bytes.subarray(0, 4))
 		const sfnt = tag === '\u0000\u0001\u0000\u0000' || tag === 'true' || tag === 'OTTO'
 		const type1 = bytes[0] === 0x80 || tag.startsWith('%!')
-		this.#trueType = sfnt ? this.#parseTrueTypeFont(bytes) : undefined
-		this.#cff = this.#trueType?.cff ?? (sfnt || type1 ? undefined : this.#parseCFFFont(bytes))
-		this.#type1 = type1 ? this.#parseType1Font(bytes) : undefined
+		this.#trueType = sfnt ? parsePDFTrueTypeFont(bytes) : undefined
+		this.#cff = this.#trueType?.cff ?? (sfnt || type1 ? undefined : parsePDFCFFFont(bytes))
+		this.#type1 = type1 ? parsePDFType1Font(bytes) : undefined
 		if (this.#trueType === undefined && this.#cff === undefined && this.#type1 === undefined) {
 			throw new PDFError(`The ${bytes.length}-byte font program matches no supported format.`, {
 				code: 'UNSUPPORTED',
@@ -117,27 +107,28 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 		font: PDFCFFFontData,
 		localSubrs: ReadonlyArray<Uint8Array<ArrayBuffer>>,
 		bytes: Uint8Array,
-		stack: number[],
+		initial: readonly number[],
 		segments: PDFOutlineSegment[],
 		state: { x: number; y: number; open: boolean; hasWidth: boolean; nStems: number },
 		depth: number,
-	): boolean {
-		if (depth > 16) return true
+	): PDFCharstringOutcome {
+		if (depth > 16) return { done: true, stack: initial }
 		let pos = 0
+		let stack = initial
 		for (let at = 0; at < bytes.length; at = pos) {
 			const b0 = bytes[at] ?? 0
 			if (b0 >= 32 && b0 <= 246) {
-				stack.push(b0 - 139)
+				stack = [...stack, b0 - 139]
 				pos += 1
 			} else if (b0 >= 247 && b0 <= 250 && pos + 1 < bytes.length) {
-				stack.push((b0 - 247) * 256 + (bytes[pos + 1] ?? 0) + 108)
+				stack = [...stack, (b0 - 247) * 256 + (bytes[pos + 1] ?? 0) + 108]
 				pos += 2
 			} else if (b0 >= 251 && b0 <= 254 && pos + 1 < bytes.length) {
-				stack.push(-(b0 - 251) * 256 - (bytes[pos + 1] ?? 0) - 108)
+				stack = [...stack, -(b0 - 251) * 256 - (bytes[pos + 1] ?? 0) - 108]
 				pos += 2
 			} else if (b0 === 28 && pos + 2 < bytes.length) {
 				const raw = ((bytes[pos + 1] ?? 0) << 8) | (bytes[pos + 2] ?? 0)
-				stack.push(raw >= 0x8000 ? raw - 0x10000 : raw)
+				stack = [...stack, raw >= 0x8000 ? raw - 0x10000 : raw]
 				pos += 3
 			} else if (b0 === 255 && pos + 4 < bytes.length) {
 				const raw =
@@ -145,40 +136,35 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					((bytes[pos + 2] ?? 0) << 16) |
 					((bytes[pos + 3] ?? 0) << 8) |
 					(bytes[pos + 4] ?? 0)
-				stack.push((raw | 0) / 65_536)
+				stack = [...stack, (raw | 0) / 65_536]
 				pos += 5
 			} else if (b0 === 12 && pos + 1 < bytes.length) {
 				const b1 = bytes[pos + 1] ?? 0
 				pos += 2
+				const top = stack.at(-1)
+				const below = stack.at(-2)
 				if (b1 === 12) {
-					const b = stack.pop() ?? 1
-					const a = stack.pop() ?? 0
-					stack.push(b === 0 ? 0 : a / b)
+					stack = [...stack.slice(0, -2), (top ?? 1) === 0 ? 0 : (below ?? 0) / (top ?? 1)]
 				} else if (b1 === 9) {
-					stack.push(Math.abs(stack.pop() ?? 0))
+					stack = [...stack.slice(0, -1), Math.abs(top ?? 0)]
 				} else if (b1 === 10) {
-					const b = stack.pop() ?? 0
-					stack.push((stack.pop() ?? 0) + b)
+					stack = [...stack.slice(0, -2), (below ?? 0) + (top ?? 0)]
 				} else if (b1 === 11) {
-					const b = stack.pop() ?? 0
-					stack.push((stack.pop() ?? 0) - b)
+					stack = [...stack.slice(0, -2), (below ?? 0) - (top ?? 0)]
 				} else if (b1 === 14) {
-					stack.push(-(stack.pop() ?? 0))
+					stack = [...stack.slice(0, -1), -(top ?? 0)]
 				} else if (b1 === 24) {
-					const b = stack.pop() ?? 0
-					stack.push((stack.pop() ?? 0) * b)
+					stack = [...stack.slice(0, -2), (below ?? 0) * (top ?? 0)]
 				} else if (b1 === 26) {
-					stack.push(Math.sqrt(Math.max(0, stack.pop() ?? 0)))
+					stack = [...stack.slice(0, -1), Math.sqrt(Math.max(0, top ?? 0))]
 				} else if (b1 === 18) {
-					stack.pop()
+					stack = stack.slice(0, -1)
 				} else if (b1 === 27) {
-					stack.push(stack[stack.length - 1] ?? 0)
+					stack = [...stack, top ?? 0]
 				} else if (b1 === 28) {
-					const b = stack.pop() ?? 0
-					const a = stack.pop() ?? 0
-					stack.push(b, a)
+					stack = [...stack.slice(0, -2), top ?? 0, below ?? 0]
 				} else if (b1 === 34 && stack.length >= 7) {
-					const vals = stack.splice(0, 7)
+					const vals = stack.slice(0, 7)
 					const p1x = state.x + (vals[0] ?? 0)
 					const p1y = state.y
 					const p2x = p1x + (vals[1] ?? 0)
@@ -195,9 +181,9 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					segments.push({ command: 'C', x1: p4x, y1: p4y, x2: p5x, y2: p5y, x: p6x, y: p6y })
 					state.x = p6x
 					state.y = p6y
-					stack.length = 0
+					stack = []
 				} else if (b1 === 35 && stack.length >= 13) {
-					const vals = stack.splice(0, 13)
+					const vals = stack.slice(0, 13)
 					const p1x = state.x + (vals[0] ?? 0)
 					const p1y = state.y + (vals[1] ?? 0)
 					const p2x = p1x + (vals[2] ?? 0)
@@ -214,9 +200,9 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					segments.push({ command: 'C', x1: p4x, y1: p4y, x2: p5x, y2: p5y, x: p6x, y: p6y })
 					state.x = p6x
 					state.y = p6y
-					stack.length = 0
+					stack = []
 				} else if (b1 === 36 && stack.length >= 9) {
-					const vals = stack.splice(0, 9)
+					const vals = stack.slice(0, 9)
 					const p1x = state.x + (vals[0] ?? 0)
 					const p1y = state.y + (vals[1] ?? 0)
 					const p2x = p1x + (vals[2] ?? 0)
@@ -233,9 +219,9 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					segments.push({ command: 'C', x1: p4x, y1: p4y, x2: p5x, y2: p5y, x: p6x, y: p6y })
 					state.x = p6x
 					state.y = p6y
-					stack.length = 0
+					stack = []
 				} else if (b1 === 37 && stack.length >= 11) {
-					const vals = stack.splice(0, 11)
+					const vals = stack.slice(0, 11)
 					const p1x = state.x + (vals[0] ?? 0)
 					const p1y = state.y + (vals[1] ?? 0)
 					const p2x = p1x + (vals[2] ?? 0)
@@ -254,79 +240,77 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					segments.push({ command: 'C', x1: p4x, y1: p4y, x2: p5x, y2: p5y, x: p6x, y: p6y })
 					state.x = p6x
 					state.y = p6y
-					stack.length = 0
+					stack = []
 				} else {
-					stack.length = 0
+					stack = []
 				}
 			} else {
 				pos += 1
-				if (b0 === 10) {
-					const idx = (stack.pop() ?? 0) + computePDFCFFSubrBias(localSubrs.length)
-					const sub = localSubrs[idx]
-					if (
-						sub !== undefined &&
-						this.#execType2Slice(font, localSubrs, sub, stack, segments, state, depth + 1)
-					) {
-						return true
-					}
-				} else if (b0 === 29) {
-					const idx = (stack.pop() ?? 0) + computePDFCFFSubrBias(font.globalSubrs.length)
-					const sub = font.globalSubrs[idx]
-					if (
-						sub !== undefined &&
-						this.#execType2Slice(font, localSubrs, sub, stack, segments, state, depth + 1)
-					) {
-						return true
+				if (b0 === 10 || b0 === 29) {
+					const subrs = b0 === 10 ? localSubrs : font.globalSubrs
+					const sub = subrs[(stack.at(-1) ?? 0) + computePDFCFFSubrBias(subrs.length)]
+					stack = stack.slice(0, -1)
+					if (sub !== undefined) {
+						const called = this.#execType2Slice(
+							font,
+							localSubrs,
+							sub,
+							stack,
+							segments,
+							state,
+							depth + 1,
+						)
+						stack = called.stack
+						if (called.done) return { done: true, stack }
 					}
 				} else if (b0 === 11) {
-					return false
+					return { done: false, stack }
 				} else if (b0 === 14) {
 					if (state.open) segments.push({ command: 'Z' })
-					stack.length = 0
-					return true
+					return { done: true, stack: [] }
 				} else if (b0 === 1 || b0 === 3 || b0 === 18 || b0 === 23) {
-					if (!state.hasWidth && stack.length % 2 === 1) stack.shift()
+					if (!state.hasWidth && stack.length % 2 === 1) stack = stack.slice(1)
 					state.hasWidth = true
 					state.nStems += stack.length >>> 1
-					stack.length = 0
+					stack = []
 				} else if (b0 === 19 || b0 === 20) {
-					if (!state.hasWidth && stack.length % 2 === 1) stack.shift()
+					if (!state.hasWidth && stack.length % 2 === 1) stack = stack.slice(1)
 					state.hasWidth = true
 					state.nStems += stack.length >>> 1
-					stack.length = 0
+					stack = []
 					pos += Math.ceil(state.nStems / 8)
 				} else if (b0 === 21) {
-					if (!state.hasWidth && stack.length > 2) stack.shift()
+					if (!state.hasWidth && stack.length > 2) stack = stack.slice(1)
 					state.hasWidth = true
 					if (state.open) segments.push({ command: 'Z' })
 					state.x += stack[0] ?? 0
 					state.y += stack[1] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack.length = 0
+					stack = []
 				} else if (b0 === 22) {
-					if (!state.hasWidth && stack.length > 1) stack.shift()
+					if (!state.hasWidth && stack.length > 1) stack = stack.slice(1)
 					state.hasWidth = true
 					if (state.open) segments.push({ command: 'Z' })
 					state.x += stack[0] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack.length = 0
+					stack = []
 				} else if (b0 === 4) {
-					if (!state.hasWidth && stack.length > 1) stack.shift()
+					if (!state.hasWidth && stack.length > 1) stack = stack.slice(1)
 					state.hasWidth = true
 					if (state.open) segments.push({ command: 'Z' })
 					state.y += stack[0] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack.length = 0
+					stack = []
 				} else if (b0 === 5) {
 					for (let i = 0; i + 1 < stack.length; i += 2) {
 						state.x += stack[i] ?? 0
 						state.y += stack[i + 1] ?? 0
 						segments.push({ command: 'L', x: state.x, y: state.y })
 					}
-					stack.length = 0
+					stack = []
 				} else if (b0 === 6 || b0 === 7) {
 					for (let i = 0; i < stack.length; i += 1) {
 						const isHoriz = b0 === 6 ? i % 2 === 0 : i % 2 === 1
@@ -334,7 +318,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						else state.y += stack[i] ?? 0
 						segments.push({ command: 'L', x: state.x, y: state.y })
 					}
-					stack.length = 0
+					stack = []
 				} else if (b0 === 8) {
 					for (let i = 0; i + 5 < stack.length; i += 6) {
 						const x1 = state.x + (stack[i] ?? 0)
@@ -347,7 +331,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						state.x = x3
 						state.y = y3
 					}
-					stack.length = 0
+					stack = []
 				} else if (b0 === 24) {
 					const curveEnd = Math.floor((stack.length - 2) / 6) * 6
 					for (let i = 0; i < curveEnd; i += 6) {
@@ -366,7 +350,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						state.y += stack[curveEnd + 1] ?? 0
 						segments.push({ command: 'L', x: state.x, y: state.y })
 					}
-					stack.length = 0
+					stack = []
 				} else if (b0 === 25) {
 					const lineEnd = Math.floor((stack.length - 6) / 2) * 2
 					for (let i = 0; i < lineEnd; i += 2) {
@@ -385,7 +369,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						state.x = x3
 						state.y = y3
 					}
-					stack.length = 0
+					stack = []
 				} else if (b0 === 26 || b0 === 27) {
 					const hasStartDx = stack.length % 4 === 1
 					const startOffset = hasStartDx ? 1 : 0
@@ -401,7 +385,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						state.x = x3
 						state.y = y3
 					}
-					stack.length = 0
+					stack = []
 				} else if (b0 === 30 || b0 === 31) {
 					const startHoriz = b0 === 31
 					for (let stepIdx = 0; stepIdx * 4 + 3 < stack.length; stepIdx += 1) {
@@ -420,13 +404,13 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						state.y = y3
 						if (isLast) break
 					}
-					stack.length = 0
+					stack = []
 				} else {
-					stack.length = 0
+					stack = []
 				}
 			}
 		}
-		return false
+		return { done: false, stack }
 	}
 
 	// Executes a CFF Type 2 charstring program into normalized font-space outline segments.
@@ -438,10 +422,9 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 			fdIdx !== undefined
 				? (font.fdPrivates[fdIdx]?.localSubrs ?? font.localSubrs)
 				: font.localSubrs
-		const stack: number[] = []
 		const segments: PDFOutlineSegment[] = []
 		const state = { x: 0, y: 0, open: false, hasWidth: false, nStems: 0 }
-		this.#execType2Slice(font, localSubrs, charBytes, stack, segments, state, 0)
+		this.#execType2Slice(font, localSubrs, charBytes, [], segments, state, 0)
 		const [a, b, c, d, e, f] = font.fontMatrix
 		return segments.map((seg) => {
 			if (seg.command === 'Z') return seg
@@ -467,24 +450,25 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 	#execType1Slice(
 		font: PDFType1FontData,
 		bytes: Uint8Array,
-		stack: number[],
+		initial: readonly number[],
 		psStack: number[],
 		segments: PDFOutlineSegment[],
 		state: { x: number; y: number; open: boolean },
 		depth: number,
-	): boolean {
-		if (depth > 16) return true
+	): PDFCharstringOutcome {
+		if (depth > 16) return { done: true, stack: initial }
 		let pos = 0
+		let stack = initial
 		for (let at = 0; at < bytes.length; at = pos) {
 			const b0 = bytes[at] ?? 0
 			if (b0 >= 32 && b0 <= 246) {
-				stack.push(b0 - 139)
+				stack = [...stack, b0 - 139]
 				pos += 1
 			} else if (b0 >= 247 && b0 <= 250 && pos + 1 < bytes.length) {
-				stack.push((b0 - 247) * 256 + (bytes[pos + 1] ?? 0) + 108)
+				stack = [...stack, (b0 - 247) * 256 + (bytes[pos + 1] ?? 0) + 108]
 				pos += 2
 			} else if (b0 >= 251 && b0 <= 254 && pos + 1 < bytes.length) {
-				stack.push(-(b0 - 251) * 256 - (bytes[pos + 1] ?? 0) - 108)
+				stack = [...stack, -(b0 - 251) * 256 - (bytes[pos + 1] ?? 0) - 108]
 				pos += 2
 			} else if (b0 === 255 && pos + 4 < bytes.length) {
 				const raw =
@@ -492,7 +476,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					((bytes[pos + 2] ?? 0) << 16) |
 					((bytes[pos + 3] ?? 0) << 8) |
 					(bytes[pos + 4] ?? 0)
-				stack.push(raw | 0)
+				stack = [...stack, raw | 0]
 				pos += 5
 			} else if (b0 === 12 && pos + 1 < bytes.length) {
 				const b1 = bytes[pos + 1] ?? 0
@@ -500,81 +484,90 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 				if (b1 === 7) {
 					state.x = stack[0] ?? 0
 					state.y = stack[1] ?? 0
-					stack.length = 0
+					stack = []
 				} else if (b1 === 12) {
-					const num2 = stack.pop() ?? 1
-					const num1 = stack.pop() ?? 0
-					stack.push(num2 === 0 ? 0 : num1 / num2)
+					const num2 = stack.at(-1) ?? 1
+					const num1 = stack.at(-2) ?? 0
+					stack = [...stack.slice(0, -2), num2 === 0 ? 0 : num1 / num2]
 				} else if (b1 === 16) {
-					const otherSubr = stack.pop() ?? 0
-					const nArgs = stack.pop() ?? 0
-					const args = stack.splice(Math.max(0, stack.length - nArgs), nArgs)
+					const otherSubr = stack.at(-1) ?? 0
+					const rest = stack.slice(0, -2)
+					const count = Math.max(0, Math.trunc(stack.at(-2) ?? 0) || 0)
+					const cut = Math.max(0, rest.length - count)
+					const args = rest.slice(cut, cut + count)
+					stack = [...rest.slice(0, cut), ...rest.slice(cut + count)]
 					if (otherSubr === 0 && args.length >= 3) {
 						psStack.push(args[0] ?? 0, args[1] ?? 0)
 					} else {
 						for (let k = args.length - 1; k >= 0; k -= 1) psStack.push(args[k] ?? 0)
 					}
 				} else if (b1 === 17) {
-					stack.push(psStack.pop() ?? 0)
+					stack = [...stack, psStack.pop() ?? 0]
 				} else {
-					stack.length = 0
+					stack = []
 				}
 			} else {
 				pos += 1
 				if (b0 === 10) {
-					const idx = stack.pop() ?? 0
-					const sub = font.subrs[idx]
-					if (
-						sub !== undefined &&
-						this.#execType1Slice(font, sub, stack, psStack, segments, state, depth + 1)
-					) {
-						return true
+					const sub = font.subrs[stack.at(-1) ?? 0]
+					stack = stack.slice(0, -1)
+					if (sub !== undefined) {
+						const called = this.#execType1Slice(
+							font,
+							sub,
+							stack,
+							psStack,
+							segments,
+							state,
+							depth + 1,
+						)
+						stack = called.stack
+						if (called.done) return { done: true, stack }
 					}
 				} else if (b0 === 11) {
-					return false
+					return { done: false, stack }
 				} else if (b0 === 14) {
 					if (state.open) segments.push({ command: 'Z' })
-					stack.length = 0
-					return true
+					return { done: true, stack: [] }
 				} else if (b0 === 9) {
 					if (state.open) {
 						segments.push({ command: 'Z' })
 						state.open = false
 					}
-					stack.length = 0
+					stack = []
 				} else if (b0 === 13) {
 					state.x = stack[0] ?? 0
 					state.y = 0
-					stack.length = 0
+					stack = []
 				} else if (b0 === 21) {
 					state.x += stack[0] ?? 0
 					state.y += stack[1] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack.length = 0
+					stack = []
 				} else if (b0 === 22) {
 					state.x += stack[0] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack.length = 0
+					stack = []
 				} else if (b0 === 4) {
 					state.y += stack[0] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack.length = 0
+					stack = []
 				} else if (b0 === 5) {
 					state.x += stack[0] ?? 0
 					state.y += stack[1] ?? 0
 					segments.push({ command: 'L', x: state.x, y: state.y })
-					stack.length = 0
+					stack = []
 				} else if (b0 === 6) {
 					state.x += stack[0] ?? 0
 					segments.push({ command: 'L', x: state.x, y: state.y })
-					stack.length = 0
+					stack = []
 				} else if (b0 === 7) {
 					state.y += stack[0] ?? 0
 					segments.push({ command: 'L', x: state.x, y: state.y })
-					stack.length = 0
+					stack = []
 				} else if (b0 === 8) {
 					const x1 = state.x + (stack[0] ?? 0)
 					const y1 = state.y + (stack[1] ?? 0)
@@ -585,7 +578,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					segments.push({ command: 'C', x1, y1, x2, y2, x: x3, y: y3 })
 					state.x = x3
 					state.y = y3
-					stack.length = 0
+					stack = []
 				} else if (b0 === 30) {
 					const x1 = state.x
 					const y1 = state.y + (stack[0] ?? 0)
@@ -596,7 +589,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					segments.push({ command: 'C', x1, y1, x2, y2, x: x3, y: y3 })
 					state.x = x3
 					state.y = y3
-					stack.length = 0
+					stack = []
 				} else if (b0 === 31) {
 					const x1 = state.x + (stack[0] ?? 0)
 					const y1 = state.y
@@ -607,24 +600,23 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					segments.push({ command: 'C', x1, y1, x2, y2, x: x3, y: y3 })
 					state.x = x3
 					state.y = y3
-					stack.length = 0
+					stack = []
 				} else {
-					stack.length = 0
+					stack = []
 				}
 			}
 		}
-		return false
+		return { done: false, stack }
 	}
 
 	// Extracts normalized font-space vector outline segments for a Type 1 glyph by name.
 	#extractType1Outline(font: PDFType1FontData, glyphName: string): PDFOutline {
 		const bytes = font.charStrings.get(glyphName)
 		if (bytes === undefined) return []
-		const stack: number[] = []
 		const psStack: number[] = []
 		const segments: PDFOutlineSegment[] = []
 		const state = { x: 0, y: 0, open: false }
-		this.#execType1Slice(font, bytes, stack, psStack, segments, state, 0)
+		this.#execType1Slice(font, bytes, [], psStack, segments, state, 0)
 		const [a, b, c, d, e, f] = font.fontMatrix
 		return segments.map((seg) => {
 			if (seg.command === 'Z') return seg
@@ -825,409 +817,5 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 			first = last + 1
 		}
 		return out
-	}
-
-	// Parses a Compact Font Format (CFF) font table into charstrings, subroutines, and encodings.
-	#parseCFFFont(cff: Uint8Array): PDFCFFFontData | undefined {
-		if (cff.length < 4) return undefined
-		const hdrSize = cff[2] ?? 4
-		const nameIdx = parsePDFCFFIndex(cff, hdrSize)
-		if (nameIdx === undefined) return undefined
-		const topIdx = parsePDFCFFIndex(cff, nameIdx[1])
-		if (topIdx === undefined || topIdx[0].length === 0) return undefined
-		const strIdx = parsePDFCFFIndex(cff, topIdx[1])
-		if (strIdx === undefined) return undefined
-		const gsubrIdx = parsePDFCFFIndex(cff, strIdx[1])
-		if (gsubrIdx === undefined) return undefined
-		const customStrings = strIdx[0].map((slice) => decodeLatin1(slice))
-		const topDict = parsePDFCFFDict(topIdx[0][0] ?? new Uint8Array(0))
-		const charStringsOff = topDict.get(17)?.[0]
-		if (charStringsOff === undefined || charStringsOff <= 0) return undefined
-		const charIdx = parsePDFCFFIndex(cff, charStringsOff)
-		if (charIdx === undefined) return undefined
-		const charStrings = charIdx[0]
-		const glyphCount = charStrings.length
-		const matrixVals = topDict.get((12 << 8) | 7)
-		const fontMatrix: PDFMatrix =
-			matrixVals !== undefined && matrixVals.length >= 6
-				? [
-						matrixVals[0] ?? 0.001,
-						matrixVals[1] ?? 0,
-						matrixVals[2] ?? 0,
-						matrixVals[3] ?? 0.001,
-						matrixVals[4] ?? 0,
-						matrixVals[5] ?? 0,
-					]
-				: [0.001, 0, 0, 0.001, 0, 0]
-
-		const privEntry = topDict.get(18)
-		const privSize = privEntry?.[0] ?? 0
-		const privOff = privEntry?.[1] ?? 0
-		const privDict =
-			privSize > 0 && privOff > 0 && privOff + privSize <= cff.length
-				? parsePDFCFFDict(cff.subarray(privOff, privOff + privSize))
-				: new Map<number, readonly number[]>()
-		const subrRel = privDict.get(19)?.[0] ?? 0
-		const localSubrs =
-			subrRel > 0 && privOff + subrRel < cff.length
-				? (parsePDFCFFIndex(cff, privOff + subrRel)?.[0] ?? [])
-				: []
-		const defaultWidthX = privDict.get(20)?.[0] ?? 0
-		const nominalWidthX = privDict.get(21)?.[0] ?? 0
-
-		// Parse Charset for name -> GID
-		const nameToGid = new Map<string, number>([['.notdef', 0]])
-		const charsetOff = topDict.get(15)?.[0] ?? 0
-		if (charsetOff > 2 && charsetOff < cff.length) {
-			const fmt = cff[charsetOff] ?? 0
-			if (fmt === 0) {
-				for (
-					let gid = 1;
-					gid < glyphCount && charsetOff + 1 + (gid - 1) * 2 + 2 <= cff.length;
-					gid += 1
-				) {
-					const sid =
-						((cff[charsetOff + 1 + (gid - 1) * 2] ?? 0) << 8) |
-						(cff[charsetOff + 2 + (gid - 1) * 2] ?? 0)
-					nameToGid.set(parsePDFCFFString(sid, customStrings), gid)
-				}
-			} else if (fmt === 1 || fmt === 2) {
-				const entrySize = fmt === 1 ? 3 : 4
-				let pos = charsetOff + 1
-				let gid = 1
-				for (
-					let step = 0;
-					step < glyphCount && gid < glyphCount && pos + entrySize <= cff.length;
-					step += 1
-				) {
-					const firstSid = ((cff[pos] ?? 0) << 8) | (cff[pos + 1] ?? 0)
-					const nLeft =
-						fmt === 1 ? (cff[pos + 2] ?? 0) : ((cff[pos + 2] ?? 0) << 8) | (cff[pos + 3] ?? 0)
-					pos += entrySize
-					for (let k = 0; k <= nLeft && gid < glyphCount; k += 1) {
-						nameToGid.set(parsePDFCFFString(firstSid + k, customStrings), gid)
-						gid += 1
-					}
-				}
-			}
-		}
-
-		// Parse CFF internal Encoding
-		const codeToGid = new Map<number, number>()
-		const encOff = topDict.get(16)?.[0] ?? 0
-		if (encOff > 1 && encOff < cff.length) {
-			const fmt = (cff[encOff] ?? 0) & 0x7f
-			if (fmt === 0) {
-				const nCodes = cff[encOff + 1] ?? 0
-				for (let i = 0; i < nCodes && encOff + 2 + i < cff.length; i += 1) {
-					codeToGid.set(cff[encOff + 2 + i] ?? 0, i + 1)
-				}
-			} else if (fmt === 1) {
-				const nRanges = cff[encOff + 1] ?? 0
-				let gid = 1
-				for (let r = 0; r < nRanges && encOff + 2 + r * 2 + 2 <= cff.length; r += 1) {
-					const first = cff[encOff + 2 + r * 2] ?? 0
-					const nLeft = cff[encOff + 3 + r * 2] ?? 0
-					for (let k = 0; k <= nLeft; k += 1) {
-						codeToGid.set(first + k, gid)
-						gid += 1
-					}
-				}
-			}
-		}
-
-		// CID-keyed FDArray & FDSelect
-		const fdPrivates: Array<{
-			readonly localSubrs: ReadonlyArray<Uint8Array<ArrayBuffer>>
-			readonly defaultWidthX: number
-			readonly nominalWidthX: number
-		}> = []
-		const fdArrayOff = topDict.get((12 << 8) | 36)?.[0]
-		if (fdArrayOff !== undefined && fdArrayOff > 0) {
-			const fdIdx = parsePDFCFFIndex(cff, fdArrayOff)
-			if (fdIdx !== undefined) {
-				for (const fdBytes of fdIdx[0]) {
-					const fdDict = parsePDFCFFDict(fdBytes)
-					const fPriv = fdDict.get(18)
-					const fSize = fPriv?.[0] ?? 0
-					const fOff = fPriv?.[1] ?? 0
-					const fpDict =
-						fSize > 0 && fOff > 0 && fOff + fSize <= cff.length
-							? parsePDFCFFDict(cff.subarray(fOff, fOff + fSize))
-							: new Map<number, readonly number[]>()
-					const fSubrRel = fpDict.get(19)?.[0] ?? 0
-					const fSubrs =
-						fSubrRel > 0 && fOff + fSubrRel < cff.length
-							? (parsePDFCFFIndex(cff, fOff + fSubrRel)?.[0] ?? [])
-							: []
-					fdPrivates.push({
-						localSubrs: fSubrs,
-						defaultWidthX: fpDict.get(20)?.[0] ?? 0,
-						nominalWidthX: fpDict.get(21)?.[0] ?? 0,
-					})
-				}
-			}
-		}
-		const fdSelectMap = new Map<number, number>()
-		const fdSelectOff = topDict.get((12 << 8) | 37)?.[0]
-		if (fdSelectOff !== undefined && fdSelectOff > 0 && fdSelectOff < cff.length) {
-			const fmt = cff[fdSelectOff] ?? 0
-			if (fmt === 0) {
-				for (let gid = 0; gid < glyphCount && fdSelectOff + 1 + gid < cff.length; gid += 1) {
-					fdSelectMap.set(gid, cff[fdSelectOff + 1 + gid] ?? 0)
-				}
-			} else if (fmt === 3 && fdSelectOff + 3 <= cff.length) {
-				const nRanges = ((cff[fdSelectOff + 1] ?? 0) << 8) | (cff[fdSelectOff + 2] ?? 0)
-				for (let r = 0; r < nRanges && fdSelectOff + 3 + r * 3 + 5 <= cff.length; r += 1) {
-					const base = fdSelectOff + 3 + r * 3
-					const firstGid = ((cff[base] ?? 0) << 8) | (cff[base + 1] ?? 0)
-					const fd = cff[base + 2] ?? 0
-					const nextGid = ((cff[base + 3] ?? 0) << 8) | (cff[base + 4] ?? 0)
-					for (let gid = firstGid; gid < nextGid; gid += 1) {
-						fdSelectMap.set(gid, fd)
-					}
-				}
-			}
-		}
-
-		return {
-			cff: new Uint8Array(cff),
-			glyphCount,
-			charStrings,
-			globalSubrs: gsubrIdx[0],
-			localSubrs,
-			defaultWidthX,
-			nominalWidthX,
-			fontMatrix,
-			nameToGid,
-			codeToGid,
-			fdPrivates,
-			...(fdSelectMap.size > 0 ? { fdSelect: fdSelectMap } : {}),
-		}
-	}
-
-	// Parses an embedded Type 1 `/FontFile` (PFB or PFA) into charstrings, subroutines, and encoding.
-	#parseType1Font(bytes: Uint8Array): PDFType1FontData | undefined {
-		if (bytes.length < 16) return undefined
-		const parts: Uint8Array[] = []
-		if (bytes[0] === 0x80) {
-			let pos = 0
-			for (let at = pos; at + 2 <= bytes.length; at = pos) {
-				if (bytes[at] !== 0x80) break
-				const segType = bytes[at + 1] ?? 0
-				if (segType === 3) break
-				if (pos + 6 > bytes.length) break
-				const len =
-					(bytes[pos + 2] ?? 0) |
-					((bytes[pos + 3] ?? 0) << 8) |
-					((bytes[pos + 4] ?? 0) << 16) |
-					((bytes[pos + 5] ?? 0) << 24)
-				const start = pos + 6
-				const end = Math.min(bytes.length, start + Math.max(0, len))
-				parts.push(bytes.subarray(start, end))
-				pos = end
-			}
-		} else {
-			parts.push(bytes)
-		}
-		const totalLen = parts.reduce((sum, part) => sum + part.length, 0)
-		const flat = new Uint8Array(totalLen)
-		let writePos = 0
-		for (let i = 0; i < parts.length; i += 1) {
-			const part = parts[i]
-			if (part === undefined) continue
-			flat.set(part, writePos)
-			writePos += part.length
-		}
-		const headText = decodeLatin1(flat.subarray(0, Math.min(flat.length, 65_536)))
-		const fmMatch =
-			/\/FontMatrix\s*\[\s*([+-]?[\d.]+)\s+([+-]?[\d.]+)\s+([+-]?[\d.]+)\s+([+-]?[\d.]+)\s+([+-]?[\d.]+)\s+([+-]?[\d.]+)\s*\]/u.exec(
-				headText,
-			)
-		const fontMatrix: PDFMatrix =
-			fmMatch !== null
-				? [
-						Number(fmMatch[1]),
-						Number(fmMatch[2]),
-						Number(fmMatch[3]),
-						Number(fmMatch[4]),
-						Number(fmMatch[5]),
-						Number(fmMatch[6]),
-					]
-				: [0.001, 0, 0, 0.001, 0, 0]
-		const encoding = new Map<number, string>()
-		for (const match of headText.matchAll(/dup\s+(\d+)\s+\/([^\s/[\]{}()<>%]+)\s+put/gu)) {
-			const code = Number(match[1])
-			const name = match[2]
-			if (name !== undefined && code >= 0 && code <= 255) encoding.set(code, name)
-		}
-		const eexecIdx = headText.indexOf('eexec')
-		if (eexecIdx === -1) return undefined
-		const afterEexec = eexecIdx + 5
-		const eexecStart =
-			flat[afterEexec] === 13 && flat[afterEexec + 1] === 10
-				? afterEexec + 2
-				: flat[afterEexec] === 10 || flat[afterEexec] === 13 || flat[afterEexec] === 32
-					? afterEexec + 1
-					: afterEexec
-		const encryptedSlice = flat.subarray(eexecStart)
-		const isHex = /^[0-9A-Fa-f\s]{16,}/u.test(decodeLatin1(encryptedSlice.subarray(0, 32)))
-		const cipherBytes = isHex ? parsePDFHexBytes(encryptedSlice) : encryptedSlice
-		const plain = decryptPDFType1Cipher(cipherBytes, 55_665, 4)
-		const plainText = decodeLatin1(plain)
-		const lenIVMatch = /\/lenIV\s+(\d+)/u.exec(plainText)
-		const lenIV = lenIVMatch !== null ? Number(lenIVMatch[1]) : 4
-		const subrs: Array<Uint8Array<ArrayBuffer> | undefined> = []
-		const subrsMatch =
-			/\/Subrs\s+(\d+)\s+array([\s\S]*?)ND|\/Subrs\s+(\d+)\s+array([\s\S]*?)\|-/u.exec(plainText)
-		if (subrsMatch !== null) {
-			for (const m of plainText.matchAll(/dup\s+(\d+)\s+(\d+)\s+(?:RD|-\|)\s/gu)) {
-				const idx = Number(m[1])
-				const len = Number(m[2])
-				const start = (m.index ?? 0) + m[0].length
-				if (start + len <= plain.length) {
-					subrs[idx] = decryptPDFType1Cipher(plain.subarray(start, start + len), 4330, lenIV)
-				}
-			}
-		}
-		const charStrings = new Map<string, Uint8Array<ArrayBuffer>>()
-		const csStart = plainText.indexOf('/CharStrings')
-		if (csStart !== -1) {
-			const csTail = plainText.slice(csStart)
-			for (const m of csTail.matchAll(/\/([^\s/[\]{}()<>%]+)\s+(\d+)\s+(?:RD|-\|)\s/gu)) {
-				const glyphName = m[1]
-				const len = Number(m[2])
-				const start = csStart + (m.index ?? 0) + m[0].length
-				if (glyphName !== undefined && start + len <= plain.length) {
-					charStrings.set(
-						glyphName,
-						decryptPDFType1Cipher(plain.subarray(start, start + len), 4330, lenIV),
-					)
-				}
-			}
-		}
-		return { lenIV, fontMatrix, subrs, charStrings, encoding }
-	}
-
-	// Parses a TrueType/OpenType SFNT font stream into table offsets and `cmap` glyph mappings.
-	#parseTrueTypeFont(sfnt: Uint8Array): PDFTrueTypeFontData | undefined {
-		if (sfnt.length < 12) return undefined
-		const dv = new DataView(sfnt.buffer, sfnt.byteOffset, sfnt.byteLength)
-		const numTables = dv.getUint16(4, false)
-		if (12 + numTables * 16 > sfnt.length) return undefined
-		const tables = new Map<string, readonly [offset: number, length: number]>()
-		for (let i = 0; i < numTables; i += 1) {
-			const rec = 12 + i * 16
-			const tag = decodeLatin1(sfnt.subarray(rec, rec + 4))
-			const off = dv.getUint32(rec + 8, false)
-			const len = dv.getUint32(rec + 12, false)
-			if (off + len <= sfnt.length) tables.set(tag, [off, len])
-		}
-		const head = tables.get('head')
-		const unitsPerEm =
-			head !== undefined && head[0] + 52 <= sfnt.length
-				? dv.getUint16(head[0] + 18, false) || 1000
-				: 1000
-		const indexToLocFormat =
-			head !== undefined && head[0] + 52 <= sfnt.length ? dv.getInt16(head[0] + 50, false) : 0
-		const maxp = tables.get('maxp')
-		const numGlyphs =
-			maxp !== undefined && maxp[0] + 6 <= sfnt.length ? dv.getUint16(maxp[0] + 4, false) : 0
-		const hhea = tables.get('hhea')
-		const numberOfHMetrics =
-			hhea !== undefined && hhea[0] + 36 <= sfnt.length ? dv.getUint16(hhea[0] + 34, false) : 0
-		const glyfOffset = tables.get('glyf')?.[0] ?? 0
-		const locaOffset = tables.get('loca')?.[0] ?? 0
-		const hmtxOffset = tables.get('hmtx')?.[0] ?? 0
-
-		const unicodeToGid = new Map<number, number>()
-		const codeToGid = new Map<number, number>()
-		const cmap = tables.get('cmap')
-		if (cmap !== undefined && cmap[0] + 4 <= sfnt.length) {
-			const cmapOff = cmap[0]
-			const numSub = dv.getUint16(cmapOff + 2, false)
-			for (let i = 0; i < numSub && cmapOff + 4 + (i + 1) * 8 <= sfnt.length; i += 1) {
-				const rec = cmapOff + 4 + i * 8
-				const platformId = dv.getUint16(rec, false)
-				const encodingId = dv.getUint16(rec + 2, false)
-				const subOff = cmapOff + dv.getUint32(rec + 4, false)
-				if (subOff + 6 > sfnt.length) continue
-				const fmt = dv.getUint16(subOff, false)
-				const isUnicode =
-					platformId === 0 || (platformId === 3 && (encodingId === 1 || encodingId === 10))
-				const target = isUnicode ? unicodeToGid : codeToGid
-				if (fmt === 0 && subOff + 262 <= sfnt.length) {
-					for (let c = 0; c < 256; c += 1) {
-						const gid = sfnt[subOff + 6 + c] ?? 0
-						if (gid !== 0 && !target.has(c)) target.set(c, gid)
-					}
-				} else if (fmt === 4 && subOff + 14 <= sfnt.length) {
-					const segCount = dv.getUint16(subOff + 6, false) >>> 1
-					const endCodesOff = subOff + 14
-					const startCodesOff = endCodesOff + segCount * 2 + 2
-					const deltasOff = startCodesOff + segCount * 2
-					const rangeOffsOff = deltasOff + segCount * 2
-					if (rangeOffsOff + segCount * 2 <= sfnt.length) {
-						for (let s = 0; s < segCount; s += 1) {
-							const startCode = dv.getUint16(startCodesOff + s * 2, false)
-							const endCode = dv.getUint16(endCodesOff + s * 2, false)
-							const idDelta = dv.getInt16(deltasOff + s * 2, false)
-							const rangeOff = dv.getUint16(rangeOffsOff + s * 2, false)
-							if (startCode === 0xffff && endCode === 0xffff) break
-							for (let c = startCode; c <= endCode; c += 1) {
-								const ptr = rangeOffsOff + s * 2 + rangeOff + (c - startCode) * 2
-								const rawGlyph =
-									rangeOff !== 0 && ptr + 2 <= sfnt.length ? dv.getUint16(ptr, false) : 0
-								const gid =
-									rangeOff === 0
-										? (c + idDelta) & 0xffff
-										: rawGlyph === 0
-											? 0
-											: (rawGlyph + idDelta) & 0xffff
-								if (gid !== 0 && !target.has(c)) target.set(c, gid)
-							}
-						}
-					}
-				} else if (fmt === 6 && subOff + 10 <= sfnt.length) {
-					const firstCode = dv.getUint16(subOff + 6, false)
-					const entryCount = dv.getUint16(subOff + 8, false)
-					for (let k = 0; k < entryCount && subOff + 10 + k * 2 + 2 <= sfnt.length; k += 1) {
-						const gid = dv.getUint16(subOff + 10 + k * 2, false)
-						if (gid !== 0 && !target.has(firstCode + k)) target.set(firstCode + k, gid)
-					}
-				} else if (fmt === 12 && subOff + 16 <= sfnt.length) {
-					const numGroups = dv.getUint32(subOff + 12, false)
-					for (let g = 0; g < numGroups && subOff + 16 + (g + 1) * 12 <= sfnt.length; g += 1) {
-						const base = subOff + 16 + g * 12
-						const startChar = dv.getUint32(base, false)
-						const endChar = dv.getUint32(base + 4, false)
-						const startGid = dv.getUint32(base + 8, false)
-						const span = Math.min(65_536, endChar - startChar)
-						for (let k = 0; k <= span; k += 1) {
-							if (!target.has(startChar + k)) target.set(startChar + k, startGid + k)
-						}
-					}
-				}
-			}
-		}
-		const cffTable = tables.get('CFF ')
-		const cff =
-			cffTable !== undefined
-				? this.#parseCFFFont(sfnt.subarray(cffTable[0], cffTable[0] + cffTable[1]))
-				: undefined
-
-		return {
-			sfnt: new Uint8Array(sfnt),
-			unitsPerEm,
-			indexToLocFormat,
-			glyfOffset,
-			locaOffset,
-			numGlyphs,
-			hmtxOffset,
-			numberOfHMetrics,
-			unicodeToGid,
-			codeToGid,
-			...(cff !== undefined ? { cff } : {}),
-		}
 	}
 }

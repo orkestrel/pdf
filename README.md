@@ -40,6 +40,9 @@ const raster = await renderer.render()
 const png = await raster.png() // a complete PNG byte buffer
 ```
 
+The `preset` option sizes the raster on a vision token grid and takes `'sparse'`, `'balanced'`, or
+`'dense'`; `width`, `height`, and `dpi` size it in pixels instead.
+
 Read a document from a browser `File` without loading it whole:
 
 ```ts

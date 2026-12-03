@@ -1,4 +1,9 @@
-import { createPDFDocument, createPDFPageRenderer, PDFPageRenderer } from '@src/core'
+import {
+	createPDFDocument,
+	createPDFPageRenderer,
+	PDF_MAX_GRAPHICS_DEPTH,
+	PDFPageRenderer,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	buildClassicPDF,
@@ -12,6 +17,12 @@ import {
 	deflateZlibWeb,
 	encodeASCIIBytes,
 } from '../../../setup.js'
+
+// A PFA Type 1 program whose glyph `A` calls a subroutine; the eexec section is hex encoded.
+const TYPE1_HEAD =
+	'%!PS-AdobeFont-1.0: Minimal\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\ndup 65 /A put\ncurrentfile eexec\n'
+const TYPE1_EEXEC =
+	'd9d66f6370c127631d461395c0f5a29fb936938b631100c8c7e3d246e91fa6931d012bc2ca2115e64198b841d7824ee75dcee48408b4f9610f20a7e9d98864e232193d3e2265d2b189295afe7cf3989bedc916ad4751a403df282e780b9b0833fd671de59115ba569edaca7a58df61f676b80bae5f2f'
 
 // One document whose pages each draw the shared 8 by 8 JPEG `/Im1` differently, for the scan cases.
 const SCAN_JPEG = buildMinimalGrayJPEG()
@@ -338,5 +349,99 @@ describe('PDFPageRenderer', () => {
 		const renderer = createPDFPageRenderer(page)
 		await expect(renderer.scan(AbortSignal.abort())).rejects.toMatchObject({ code: 'ABORT' })
 		expect((await renderer.scan())?.encoding).toBe('jpeg')
+	})
+
+	it('renders an embedded Type 1 FontFile glyph that calls a subroutine', async () => {
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>',
+					),
+				},
+				{
+					id: 4,
+					body: encodeASCIIBytes(
+						'<< /Type /Font /Subtype /Type1 /BaseFont /Minimal /Encoding /WinAnsiEncoding /FontDescriptor 5 0 R >>',
+					),
+				},
+				{
+					id: 5,
+					body: encodeASCIIBytes('<< /Type /FontDescriptor /FontName /Minimal /FontFile 7 0 R >>'),
+				},
+				buildPDFStreamObject(6, '', encodeASCIIBytes('BT\n/F1 100 Tf\n0 20 Td\n(A) Tj\nET\n')),
+				buildPDFStreamObject(7, '', encodeASCIIBytes(`${TYPE1_HEAD}${TYPE1_EEXEC}`)),
+			],
+			1,
+		)
+		const page = await (await createPDFDocument(pdf)).page(0)
+		const raster = await createPDFPageRenderer(page, { width: 100, height: 100 }).render()
+		expect(raster.pixels[(78 * 100 + 18) * 3]).toBe(0)
+		expect(raster.pixels[(71 * 100 + 11) * 3]).toBe(255)
+	})
+
+	it('refuses a page that nests q operators past the graphics depth cap with LIMIT', async () => {
+		const [atCap, pastCap] = await Promise.all(
+			[PDF_MAX_GRAPHICS_DEPTH, PDF_MAX_GRAPHICS_DEPTH + 1].map(async (saves) => {
+				const document = await createPDFDocument(
+					buildClassicPDF(
+						[
+							{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+							{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+							{
+								id: 3,
+								body: encodeASCIIBytes(
+									'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Contents 4 0 R >>',
+								),
+							},
+							buildPDFStreamObject(4, '', encodeASCIIBytes(`${'q\n'.repeat(saves)}0 0 4 4 re f\n`)),
+						],
+						1,
+					),
+				)
+				return createPDFPageRenderer(await document.page(0), { width: 8, height: 8 })
+			}),
+		)
+		expect((await atCap?.render())?.pixels.length).toBe(8 * 8 * 3)
+		await expect(pastCap?.render()).rejects.toMatchObject({ code: 'LIMIT' })
+	})
+
+	it('paints a form XObject drawn twice from the same resources', async () => {
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 8] /Resources << /XObject << /Fm1 5 0 R >> >> /Contents 4 0 R >>',
+					),
+				},
+				buildPDFStreamObject(4, '', encodeASCIIBytes('/Fm1 Do\nq 1 0 0 1 8 0 cm /Fm1 Do Q\n')),
+				buildPDFStreamObject(
+					5,
+					'/Type /XObject /Subtype /Form /BBox [0 0 16 8]',
+					encodeASCIIBytes('1 0 0 rg\n0 0 4 4 re f\n'),
+				),
+			],
+			1,
+		)
+		const page = await (await createPDFDocument(pdf)).page(0)
+		const raster = await createPDFPageRenderer(page, { width: 16, height: 8 }).render()
+		const sampled = [
+			[1, 6],
+			[9, 6],
+			[6, 6],
+		].map(([x = 0, y = 0]) =>
+			Array.from(raster.pixels.slice((y * 16 + x) * 3, (y * 16 + x) * 3 + 3)),
+		)
+		expect(sampled).toStrictEqual([
+			[255, 0, 0],
+			[255, 0, 0],
+			[255, 255, 255],
+		])
 	})
 })

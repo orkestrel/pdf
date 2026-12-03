@@ -1,13 +1,19 @@
 import type {
 	PDFBox,
+	PDFClipRegion,
+	PDFCMapToken,
+	PDFColorSpace,
 	PDFContentStep,
 	PDFContentToken,
 	PDFContour,
 	PDFDashStart,
 	PDFDashedContour,
+	PDFDecodedImage,
 	PDFDecodeParms,
+	PDFFillRule,
 	PDFGrid,
 	PDFGridOptions,
+	PDFImageMask,
 	PDFJPEGHuffmanTable,
 	PDFLimits,
 	PDFLimitsInput,
@@ -21,11 +27,13 @@ import type {
 import { decodeLatin1, decodeUTF8 } from '@orkestrel/codec'
 import { isFiniteNumber, isRecord, isString } from '@orkestrel/contract'
 import {
+	PDF_CMAP_TOKEN,
 	PDF_CRC32_TABLE,
 	PDF_DEFAULT_GRID_ALIGN,
 	PDF_DEFAULT_LIMITS,
 	PDF_DEFAULT_STRIP_ROWS,
 	PDF_GRID_PRESET_TOKENS,
+	PDF_MAX_CMAP_ENTRIES,
 	PDF_PIECE_LIMIT,
 } from './constants.js'
 import { PDFError, isPDFError } from './errors.js'
@@ -2059,4 +2067,653 @@ export function computePDFChromaRowPair(
 	}
 	const row = Math.min(planeH - 1, Math.floor(y * scaleY))
 	return [row, row]
+}
+
+/**
+ * Converts a raw PDF color tuple in `0..1` under a color space to 8-bit `[r, g, b]`.
+ *
+ * @param space - Color space the components belong to
+ * @param values - Component values; a missing component reads as `0`
+ * @returns RGB channels in `0..255`
+ *
+ * @example
+ * ```ts
+ * convertPDFColorToRGB({ category: 'gray' }, [0.5]) // [128, 128, 128]
+ * ```
+ */
+export function convertPDFColorToRGB(
+	space: PDFColorSpace,
+	values: readonly number[],
+): readonly [number, number, number] {
+	if (space.category === 'gray') {
+		const v = Math.max(0, Math.min(255, Math.round((values[0] ?? 0) * 255)))
+		return [v, v, v]
+	}
+	if (space.category === 'cmyk') {
+		const c = values[0] ?? 0
+		const m = values[1] ?? 0
+		const y = values[2] ?? 0
+		const k = values[3] ?? 0
+		return [
+			Math.max(0, Math.min(255, Math.round(255 * (1 - c) * (1 - k)))),
+			Math.max(0, Math.min(255, Math.round(255 * (1 - m) * (1 - k)))),
+			Math.max(0, Math.min(255, Math.round(255 * (1 - y) * (1 - k)))),
+		]
+	}
+	if (space.category === 'indexed') {
+		const idx = Math.max(0, Math.min(space.hival, Math.round(values[0] ?? 0)))
+		const compCount = space.base.category === 'gray' ? 1 : space.base.category === 'cmyk' ? 4 : 3
+		const baseOffset = idx * compCount
+		const baseValues: number[] = []
+		for (let c = 0; c < compCount; c += 1) {
+			baseValues.push((space.lookup[baseOffset + c] ?? 0) / 255)
+		}
+		return convertPDFColorToRGB(space.base, baseValues)
+	}
+	return [
+		Math.max(0, Math.min(255, Math.round((values[0] ?? 0) * 255))),
+		Math.max(0, Math.min(255, Math.round((values[1] ?? 0) * 255))),
+		Math.max(0, Math.min(255, Math.round((values[2] ?? 0) * 255))),
+	]
+}
+
+/**
+ * Builds a clip region with its pixel bounds and, for an axis-aligned rectangle, its exact rectangle.
+ *
+ * @param contours - Clip contours in pixel coordinates
+ * @param rule - Fill rule the clip path applies
+ * @returns The region, or `undefined` when the contours are empty
+ *
+ * @example
+ * ```ts
+ * buildPDFClipRegion([[[0, 0], [10, 0], [10, 5], [0, 5]]], 'nonzero')?.rect // [0, 0, 10, 5]
+ * ```
+ */
+export function buildPDFClipRegion(
+	contours: readonly PDFContour[],
+	rule: PDFFillRule,
+): PDFClipRegion | undefined {
+	const bounds = measurePDFContours(contours)
+	if (bounds === undefined) return undefined
+	const first = contours[0]
+	const isAxisRect =
+		contours.length === 1 &&
+		first !== undefined &&
+		first.length === 4 &&
+		((Math.abs((first[0]?.[0] ?? 0) - (first[1]?.[0] ?? 0)) < 1e-4 &&
+			Math.abs((first[2]?.[0] ?? 0) - (first[3]?.[0] ?? 0)) < 1e-4 &&
+			Math.abs((first[1]?.[1] ?? 0) - (first[2]?.[1] ?? 0)) < 1e-4 &&
+			Math.abs((first[3]?.[1] ?? 0) - (first[0]?.[1] ?? 0)) < 1e-4) ||
+			(Math.abs((first[0]?.[1] ?? 0) - (first[1]?.[1] ?? 0)) < 1e-4 &&
+				Math.abs((first[2]?.[1] ?? 0) - (first[3]?.[1] ?? 0)) < 1e-4 &&
+				Math.abs((first[1]?.[0] ?? 0) - (first[2]?.[0] ?? 0)) < 1e-4 &&
+				Math.abs((first[3]?.[0] ?? 0) - (first[0]?.[0] ?? 0)) < 1e-4))
+	return { contours, rule, bounds, ...(isAxisRect ? { rect: bounds } : {}) }
+}
+
+/**
+ * Decodes raw image samples under a color space into RGB24 with an optional alpha channel.
+ *
+ * @param rawSamples - Filter-decoded sample bytes, one row per `ceil(width * components * bpc / 8)` bytes
+ * @param width - Image width in pixels
+ * @param height - Image height in pixels
+ * @param space - Color space of the samples
+ * @param bpc - Bits per component: 1, 2, 4, 8, or 16
+ * @param decode - Optional `/Decode` array mapping sample ranges
+ * @param isMask - If `true`, treats the samples as a stencil mask painted with `maskFillRgb`; if `false`, as color samples
+ * @param maskFillRgb - Fill color of a stencil mask
+ * @param maskColorRange - Optional color-key `/Mask` ranges whose matching pixels become transparent
+ * @param smask - Optional soft mask scaled onto the alpha channel
+ * @returns The decoded image
+ *
+ * @example
+ * ```ts
+ * buildPDFDecodedImage(Uint8Array.of(255), 1, 1, { category: 'gray' }, 8).rgb // Uint8Array [255, 255, 255]
+ * ```
+ */
+export function buildPDFDecodedImage(
+	rawSamples: Uint8Array,
+	width: number,
+	height: number,
+	space: PDFColorSpace,
+	bpc: number,
+	decode?: readonly number[],
+	isMask = false,
+	maskFillRgb: readonly [number, number, number] = [0, 0, 0],
+	maskColorRange?: readonly number[],
+	smask?: PDFImageMask,
+): PDFDecodedImage {
+	const compCount = isMask
+		? 1
+		: space.category === 'gray' || space.category === 'indexed'
+			? 1
+			: space.category === 'cmyk'
+				? 4
+				: 3
+	const pixelCount = width * height
+	const rgb = new Uint8Array(pixelCount * 3)
+	const needsAlpha = isMask || maskColorRange !== undefined || smask !== undefined
+	const alpha = needsAlpha ? new Uint8Array(pixelCount).fill(255) : undefined
+	const rowBits = width * compCount * bpc
+	const rowBytes = Math.ceil(rowBits / 8)
+	const maxSampleVal = bpc === 16 ? 65_535 : (1 << bpc) - 1
+	const sampleMask = (1 << bpc) - 1
+	const perByte = bpc < 8 ? 8 / bpc : 1
+
+	for (let y = 0; y < height; y += 1) {
+		const rowStart = y * rowBytes
+		for (let x = 0; x < width; x += 1) {
+			const pixIdx = y * width + x
+			const rawComps: number[] = []
+			const normComps: number[] = []
+			for (let c = 0; c < compCount; c += 1) {
+				const sampleIdx = x * compCount + c
+				const rawVal =
+					bpc === 8
+						? (rawSamples[rowStart + sampleIdx] ?? 0)
+						: bpc === 16
+							? ((rawSamples[rowStart + sampleIdx * 2] ?? 0) << 8) |
+								(rawSamples[rowStart + sampleIdx * 2 + 1] ?? 0)
+							: ((rawSamples[rowStart + Math.floor(sampleIdx / perByte)] ?? 0) >>>
+									((perByte - 1 - (sampleIdx % perByte)) * bpc)) &
+								sampleMask
+				rawComps.push(rawVal)
+				const dMin = decode?.[c * 2] ?? 0
+				const dMax = decode?.[c * 2 + 1] ?? (space.category === 'indexed' ? (1 << bpc) - 1 : 1)
+				const mapped =
+					space.category === 'indexed'
+						? dMin + (rawVal / maxSampleVal) * (dMax - dMin)
+						: dMin + (rawVal / maxSampleVal) * (dMax - dMin)
+				normComps.push(mapped)
+			}
+			if (isMask) {
+				const painted = (normComps[0] ?? 0) < 0.5
+				rgb[pixIdx * 3] = maskFillRgb[0]
+				rgb[pixIdx * 3 + 1] = maskFillRgb[1]
+				rgb[pixIdx * 3 + 2] = maskFillRgb[2]
+				if (alpha !== undefined) alpha[pixIdx] = painted ? 255 : 0
+			} else {
+				const [r, g, b] = convertPDFColorToRGB(space, normComps)
+				rgb[pixIdx * 3] = r
+				rgb[pixIdx * 3 + 1] = g
+				rgb[pixIdx * 3 + 2] = b
+				if (alpha !== undefined && maskColorRange !== undefined) {
+					const masked = rawComps.every((val, idx) => {
+						const lo = maskColorRange[idx * 2] ?? 0
+						const hi = maskColorRange[idx * 2 + 1] ?? -1
+						return val >= lo && val <= hi
+					})
+					if (masked) alpha[pixIdx] = 0
+				}
+			}
+		}
+	}
+	if (alpha !== undefined && smask !== undefined) {
+		for (let y = 0; y < height; y += 1) {
+			const sy = Math.min(smask.height - 1, Math.floor((y * smask.height) / height))
+			for (let x = 0; x < width; x += 1) {
+				const sx = Math.min(smask.width - 1, Math.floor((x * smask.width) / width))
+				const maskVal = smask.samples[sy * smask.width + sx] ?? 255
+				const effAlpha = smask.binaryMask === true ? (maskVal > 0 ? 255 : 0) : maskVal
+				const idx = y * width + x
+				alpha[idx] = Math.round(((alpha[idx] ?? 255) * effAlpha) / 255)
+			}
+		}
+	}
+	return {
+		width,
+		height,
+		rgb,
+		...(alpha !== undefined ? { alpha } : {}),
+	}
+}
+
+/**
+ * Expands open or closed polylines into filled polygon contours covering their stroke with caps, joins, and dashes.
+ *
+ * @param contours - Polylines in pixel coordinates
+ * @param lineWidth - Stroke width in pixels
+ * @param lineCap - Cap style: `0` butt, `1` round, `2` square
+ * @param lineJoin - Join style: `0` miter, `1` round, `2` bevel
+ * @param miterLimit - Miter length ratio past which a miter join falls back to a bevel
+ * @param dashArray - Dash lengths in pixels; empty for a solid stroke
+ * @param dashPhase - Distance into the dash pattern where the stroke starts
+ * @param closed - If `true`, joins each polyline end to its start; if `false`, leaves its ends open
+ * @returns Filled contours covering the stroke
+ *
+ * @example
+ * ```ts
+ * strokePDFContours([[[0, 0], [10, 0]]], 2, 0, 0, 10, [], 0, false).length // 1
+ * ```
+ */
+export function strokePDFContours(
+	contours: readonly PDFContour[],
+	lineWidth: number,
+	lineCap: number,
+	lineJoin: number,
+	miterLimit: number,
+	dashArray: readonly number[],
+	dashPhase: number,
+	closed: boolean,
+): readonly PDFContour[] {
+	const halfW = Math.max(0.35, lineWidth * 0.5)
+	const out: PDFContour[] = []
+	const dashedContours =
+		dashArray.length > 0 && dashArray.some((d) => d > 0)
+			? dashPDFContours(contours, dashArray, dashPhase, closed)
+			: contours.map((poly) => ({ poly, closed }))
+
+	for (const { poly, closed: isClosed } of dashedContours) {
+		if (poly.length < 2) continue
+		const segCount = isClosed ? poly.length : poly.length - 1
+		for (let i = 0; i < segCount; i += 1) {
+			const p0 = poly[i]
+			const p1 = poly[(i + 1) % poly.length]
+			if (p0 === undefined || p1 === undefined) continue
+			const dx = p1[0] - p0[0]
+			const dy = p1[1] - p0[1]
+			const len = Math.hypot(dx, dy)
+			if (len < 1e-4) continue
+			const ux = dx / len
+			const uy = dy / len
+			const nx = -uy * halfW
+			const ny = ux * halfW
+			const extendStart = !isClosed && i === 0 && lineCap === 2 ? halfW : 0
+			const extendEnd = !isClosed && i === segCount - 1 && lineCap === 2 ? halfW : 0
+			const sx = p0[0] - ux * extendStart
+			const sy = p0[1] - uy * extendStart
+			const ex = p1[0] + ux * extendEnd
+			const ey = p1[1] + uy * extendEnd
+			out.push([
+				[sx - nx, sy - ny],
+				[ex - nx, ey - ny],
+				[ex + nx, ey + ny],
+				[sx + nx, sy + ny],
+			])
+			if (!isClosed && lineCap === 1) {
+				if (i === 0) out.push(buildPDFCircleContour(p0[0], p0[1], halfW, 8))
+				if (i === segCount - 1) out.push(buildPDFCircleContour(p1[0], p1[1], halfW, 8))
+			}
+			// Corner join between segment i and next segment
+			const hasNext = isClosed || i + 1 < segCount
+			if (hasNext && lineWidth > 0.75) {
+				const p2 = poly[(i + 2) % poly.length]
+				if (p2 !== undefined) {
+					const dx2 = p2[0] - p1[0]
+					const dy2 = p2[1] - p1[1]
+					const len2 = Math.hypot(dx2, dy2)
+					if (len2 >= 1e-4) {
+						const ux2 = dx2 / len2
+						const uy2 = dy2 / len2
+						const nx2 = -uy2 * halfW
+						const ny2 = ux2 * halfW
+						const cross = ux * uy2 - uy * ux2
+						if (Math.abs(cross) > 1e-3) {
+							if (lineJoin === 1) {
+								out.push(buildPDFCircleContour(p1[0], p1[1], halfW, 8))
+							} else {
+								const sign = cross > 0 ? -1 : 1
+								const ax = p1[0] + sign * nx
+								const ay = p1[1] + sign * ny
+								const bx = p1[0] + sign * nx2
+								const by = p1[1] + sign * ny2
+								const dot = ux * ux2 + uy * uy2
+								const sinHalf = Math.sqrt(Math.max(0, (1 - dot) * 0.5))
+								if (lineJoin === 0 && sinHalf > 1e-4 && 1 / sinHalf <= miterLimit) {
+									const mx = ax + bx - p1[0]
+									const my = ay + by - p1[1]
+									const denom = (ax - p1[0]) * (mx - p1[0]) + (ay - p1[1]) * (my - p1[1])
+									const t = denom !== 0 ? (halfW * halfW) / denom : 1
+									out.push([
+										p1,
+										[ax, ay],
+										[p1[0] + (mx - p1[0]) * t, p1[1] + (my - p1[1]) * t],
+										[bx, by],
+									])
+								} else {
+									out.push([p1, [ax, ay], [bx, by]])
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+/**
+ * Rasterizes filled polygon contours into an RGB24 strip with 4x sub-scanline analytic coverage antialiasing.
+ *
+ * @param contours - Polygons in pixel coordinates
+ * @param rgb - Fill color
+ * @param alpha - Fill opacity in `0..1`
+ * @param evenOdd - If `true`, fills by the even-odd rule; if `false`, by the nonzero rule
+ * @param clips - Clip regions intersected with the fill
+ * @param width - Strip width in pixels
+ * @param y0 - Raster row of the strip top
+ * @param rows - Strip height in rows
+ * @param strip - RGB24 buffer the fill composites into
+ * @param coverage - Scratch coverage buffer of `width` entries
+ * @param clipCoverage - Scratch clip coverage buffer of `width` entries
+ *
+ * @example
+ * ```ts
+ * const strip = new Uint8Array(4 * 2 * 3).fill(255)
+ * rasterizePDFContoursIntoStrip([[[0, 0], [4, 0], [4, 2], [0, 2]]], [255, 0, 0], 1, false, [], 4, 0, 2, strip, new Float32Array(4), new Float32Array(4))
+ * strip.slice(0, 3) // Uint8Array [255, 0, 0]
+ * ```
+ */
+export function rasterizePDFContoursIntoStrip(
+	contours: readonly PDFContour[],
+	rgb: readonly [number, number, number],
+	alpha: number,
+	evenOdd: boolean,
+	clips: readonly PDFClipRegion[],
+	width: number,
+	y0: number,
+	rows: number,
+	strip: Uint8Array,
+	coverage: Float32Array,
+	clipCoverage: Float32Array,
+): void {
+	if (contours.length === 0 || alpha <= 0) return
+	const clipBounds = clips.reduce(
+		(acc, clip) => ({
+			minX: Math.max(acc.minX, clip.bounds[0]),
+			minY: Math.max(acc.minY, clip.bounds[1]),
+			maxX: Math.min(acc.maxX, clip.bounds[2]),
+			maxY: Math.min(acc.maxY, clip.bounds[3]),
+		}),
+		{ minX: 0, minY: y0, maxX: width, maxY: y0 + rows },
+	)
+	const startY = Math.max(0, Math.floor(clipBounds.minY) - y0)
+	const endY = Math.min(rows - 1, Math.ceil(clipBounds.maxY) - 1 - y0)
+	const startX = Math.max(0, Math.floor(clipBounds.minX))
+	const endX = Math.min(width - 1, Math.ceil(clipBounds.maxX) - 1)
+	if (startY > endY || startX > endX) return
+
+	const hasPolyClips = clips.some((clip) => clip.rect === undefined)
+	const singleRect = clips.length === 1 && clips[0]?.rect !== undefined ? clips[0].rect : undefined
+	const polyClips = hasPolyClips ? clips.filter((clip) => clip.rect === undefined) : []
+	const rectClips =
+		singleRect === undefined && clips.length > 0
+			? clips.filter((clip) => clip.rect !== undefined)
+			: []
+	const [r, g, b] = rgb
+
+	for (let row = startY; row <= endY; row += 1) {
+		const py = y0 + row
+		coverage.fill(0, startX, endX + 1)
+		for (let sub = 0; sub < 4; sub += 1) {
+			accumulatePDFScanlineCoverage(
+				contours,
+				py + (sub + 0.5) * 0.25,
+				0.25,
+				evenOdd,
+				width,
+				coverage,
+			)
+		}
+		if (hasPolyClips) {
+			for (const clip of polyClips) {
+				clipCoverage.fill(0, startX, endX + 1)
+				for (let sub = 0; sub < 4; sub += 1) {
+					accumulatePDFScanlineCoverage(
+						clip.contours,
+						py + (sub + 0.5) * 0.25,
+						0.25,
+						clip.rule === 'evenodd',
+						width,
+						clipCoverage,
+					)
+				}
+				for (let px = startX; px <= endX; px += 1) {
+					coverage[px] = (coverage[px] ?? 0) * Math.min(1, clipCoverage[px] ?? 0)
+				}
+			}
+		}
+		const rowClipFactor =
+			singleRect !== undefined
+				? Math.max(0, Math.min(py + 1, singleRect[3]) - Math.max(py, singleRect[1]))
+				: rectClips.length === 0
+					? 1
+					: rectClips.reduce((acc, clip) => {
+							const rect = clip.rect
+							if (rect === undefined) return acc
+							return acc * Math.max(0, Math.min(py + 1, rect[3]) - Math.max(py, rect[1]))
+						}, 1)
+		if (rowClipFactor <= 0) continue
+		const rowOffset = row * width * 3
+		for (let px = startX; px <= endX; px += 1) {
+			const rawCov = coverage[px] ?? 0
+			if (rawCov <= 0) continue
+			const pxClipFactor =
+				singleRect !== undefined
+					? px >= singleRect[0] && px + 1 <= singleRect[2]
+						? rowClipFactor
+						: rowClipFactor *
+							Math.max(0, Math.min(px + 1, singleRect[2]) - Math.max(px, singleRect[0]))
+					: rectClips.length === 0
+						? rowClipFactor
+						: rectClips.reduce((acc, clip) => {
+								const rect = clip.rect
+								if (rect === undefined || (px >= rect[0] && px + 1 <= rect[2])) return acc
+								return acc * Math.max(0, Math.min(px + 1, rect[2]) - Math.max(px, rect[0]))
+							}, rowClipFactor)
+			const effAlpha = Math.min(1, rawCov) * pxClipFactor * alpha
+			if (effAlpha <= 0) continue
+			const dstIdx = rowOffset + px * 3
+			if (effAlpha >= 0.999) {
+				strip[dstIdx] = r
+				strip[dstIdx + 1] = g
+				strip[dstIdx + 2] = b
+			} else {
+				const inv = 1 - effAlpha
+				strip[dstIdx] = Math.round((strip[dstIdx] ?? 255) * inv + r * effAlpha)
+				strip[dstIdx + 1] = Math.round((strip[dstIdx + 1] ?? 255) * inv + g * effAlpha)
+				strip[dstIdx + 2] = Math.round((strip[dstIdx + 2] ?? 255) * inv + b * effAlpha)
+			}
+		}
+	}
+}
+
+/**
+ * Composites an image into an RGB24 strip through its affine pixel matrix and clip regions.
+ *
+ * @param matrix - Matrix mapping the unit square onto the image placement in pixels
+ * @param image - Decoded image samples
+ * @param alpha - Opacity in `0..1`
+ * @param clips - Clip regions intersected with the image
+ * @param width - Strip width in pixels
+ * @param y0 - Raster row of the strip top
+ * @param rows - Strip height in rows
+ * @param strip - RGB24 buffer the image composites into
+ *
+ * @example
+ * ```ts
+ * const strip = new Uint8Array(2 * 2 * 3).fill(255)
+ * const image = { width: 1, height: 1, rgb: Uint8Array.of(255, 0, 0) }
+ * compositePDFImageIntoStrip([2, 0, 0, 2, 0, 0], image, 1, [], 2, 0, 2, strip)
+ * strip.slice(0, 3) // Uint8Array [255, 0, 0]
+ * ```
+ */
+export function compositePDFImageIntoStrip(
+	matrix: PDFMatrix,
+	image: PDFDecodedImage,
+	alpha: number,
+	clips: readonly PDFClipRegion[],
+	width: number,
+	y0: number,
+	rows: number,
+	strip: Uint8Array,
+): void {
+	const inv = invertPDFMatrix(matrix)
+	if (inv === undefined || image.width <= 0 || image.height <= 0 || alpha <= 0) return
+	const corners = [
+		transformPDFPoint(matrix, 0, 0),
+		transformPDFPoint(matrix, 1, 0),
+		transformPDFPoint(matrix, 1, 1),
+		transformPDFPoint(matrix, 0, 1),
+	]
+	const minX = Math.min(...corners.map((c) => c[0]))
+	const maxX = Math.max(...corners.map((c) => c[0]))
+	const minY = Math.min(...corners.map((c) => c[1]))
+	const maxY = Math.max(...corners.map((c) => c[1]))
+	const clipBounds = clips.reduce(
+		(acc, clip) => ({
+			minX: Math.max(acc.minX, clip.bounds[0]),
+			minY: Math.max(acc.minY, clip.bounds[1]),
+			maxX: Math.min(acc.maxX, clip.bounds[2]),
+			maxY: Math.min(acc.maxY, clip.bounds[3]),
+		}),
+		{ minX, minY, maxX, maxY },
+	)
+	const startY = Math.max(0, Math.floor(clipBounds.minY) - y0)
+	const endY = Math.min(rows - 1, Math.ceil(clipBounds.maxY) - 1 - y0)
+	const startX = Math.max(0, Math.floor(clipBounds.minX))
+	const endX = Math.min(width - 1, Math.ceil(clipBounds.maxX) - 1)
+	if (startY > endY || startX > endX) return
+
+	for (let row = startY; row <= endY; row += 1) {
+		const py = y0 + row + 0.5
+		const rowOffset = row * width * 3
+		for (let px = startX; px <= endX; px += 1) {
+			const [u, v] = transformPDFPoint(inv, px + 0.5, py)
+			if (u < 0 || u >= 1 || v < 0 || v >= 1) continue
+			const ix = Math.min(image.width - 1, Math.floor(u * image.width))
+			const iy = Math.min(image.height - 1, Math.floor((1 - v) * image.height))
+			const srcIdx = iy * image.width + ix
+			const imgAlpha = image.alpha !== undefined ? (image.alpha[srcIdx] ?? 255) / 255 : 1
+			const effAlpha = imgAlpha * alpha
+			if (effAlpha <= 0) continue
+			const sr = image.rgb[srcIdx * 3] ?? 0
+			const sg = image.rgb[srcIdx * 3 + 1] ?? 0
+			const sb = image.rgb[srcIdx * 3 + 2] ?? 0
+			const dstIdx = rowOffset + px * 3
+			if (effAlpha >= 0.999) {
+				strip[dstIdx] = sr
+				strip[dstIdx + 1] = sg
+				strip[dstIdx + 2] = sb
+			} else {
+				const invA = 1 - effAlpha
+				strip[dstIdx] = Math.round((strip[dstIdx] ?? 255) * invA + sr * effAlpha)
+				strip[dstIdx + 1] = Math.round((strip[dstIdx + 1] ?? 255) * invA + sg * effAlpha)
+				strip[dstIdx + 2] = Math.round((strip[dstIdx + 2] ?? 255) * invA + sb * effAlpha)
+			}
+		}
+	}
+}
+
+/**
+ * Reads LSB-first bits from a deflate stream, refusing a read past the stream end.
+ *
+ * @param bytes - Deflate stream bytes
+ * @param position - Bit offset of the first bit
+ * @param count - Number of bits to read
+ * @returns The bits as an unsigned integer
+ * @throws {@link PDFError} With `FORMAT` when the read passes the end of the stream
+ *
+ * @example
+ * ```ts
+ * readPDFInflateBits(Uint8Array.of(0b101), 0, 3) // 5
+ * ```
+ */
+export function readPDFInflateBits(bytes: Uint8Array, position: number, count: number): number {
+	if (position + count > bytes.length * 8) {
+		throw new PDFError(
+			`Deflate stream truncated at bit ${position} reading ${count} bits of ${bytes.length * 8}.`,
+			{ code: 'FORMAT', context: { position, count, length: bytes.length } },
+		)
+	}
+	return peekPDFInflateBits(bytes, position, count)
+}
+
+/**
+ * Reads the next Huffman table entry `(symbol << 4) | bitLength` at a bit offset.
+ *
+ * @param bytes - Deflate stream bytes
+ * @param position - Bit offset of the code
+ * @param table - Lookup table indexed by the next `log2(table.length)` bits
+ * @returns The table entry for the code at `position`
+ * @throws {@link PDFError} With `FORMAT` when the code is undefined or runs past the end of the stream
+ *
+ * @example
+ * ```ts
+ * readPDFInflateSymbol(Uint8Array.of(0), 0, Int32Array.of((7 << 4) | 1, (9 << 4) | 1)) // 113
+ * ```
+ */
+export function readPDFInflateSymbol(
+	bytes: Uint8Array,
+	position: number,
+	table: Int32Array,
+): number {
+	const entry = table[peekPDFInflateBits(bytes, position, 31 - Math.clz32(table.length))] ?? 0
+	if ((entry & 15) === 0) {
+		throw new PDFError(`Deflate stream holds undefined Huffman code at bit ${position}.`, {
+			code: 'FORMAT',
+			context: { position },
+		})
+	}
+	if (position + (entry & 15) > bytes.length * 8) {
+		throw new PDFError(`Deflate stream truncated inside Huffman code at bit ${position}.`, {
+			code: 'FORMAT',
+			context: { position, length: bytes.length },
+		})
+	}
+	return entry
+}
+
+/**
+ * Scans `/ToUnicode` CMap text into hex-string, bracket, and keyword tokens in one linear pass.
+ *
+ * @param text - Latin-1 decoded CMap text
+ * @param limit - Most tokens to return; default: three per CMap entry the cap permits
+ * @returns Tokens in source order, with whitespace removed from each hex string
+ * @throws {@link PDFError} With `LIMIT` when the text holds more tokens than `limit`
+ *
+ * @example
+ * ```ts
+ * scanPDFCMapTokens('<01> [ <0041> ]').map((token) => token.value) // ['01', '[', '0041', ']']
+ * ```
+ */
+export function scanPDFCMapTokens(
+	text: string,
+	limit: number = PDF_MAX_CMAP_ENTRIES * 3,
+): readonly PDFCMapToken[] {
+	const tokens: PDFCMapToken[] = []
+	for (const [, hex, bracket, word] of text.matchAll(PDF_CMAP_TOKEN)) {
+		if (tokens.length >= limit) {
+			throw new PDFError(`A CMap holds more than ${limit} tokens.`, {
+				code: 'LIMIT',
+				context: { limit },
+			})
+		}
+		if (hex !== undefined) tokens.push({ category: 'hex', value: hex.replace(/\s+/gu, '') })
+		else if (bracket === '[' || bracket === ']')
+			tokens.push({ category: 'bracket', value: bracket })
+		else if (word !== undefined) tokens.push({ category: 'keyword', value: word })
+	}
+	return tokens
+}
+
+/**
+ * Finds the index after the run of hex-string tokens that starts at an index.
+ *
+ * @param tokens - Tokens from {@link scanPDFCMapTokens}
+ * @param from - Index of the first token to test
+ * @returns `from` when the token there is not a hex string; otherwise the index after the last consecutive hex string
+ *
+ * @example
+ * ```ts
+ * findPDFCMapRunEnd(scanPDFCMapTokens('<41> <42> ]'), 0) // 2
+ * ```
+ */
+export function findPDFCMapRunEnd(tokens: readonly PDFCMapToken[], from: number): number {
+	let end = from
+	for (let index = from; index < tokens.length && tokens[index]?.category === 'hex'; index += 1) {
+		end = index + 1
+	}
+	return end
 }

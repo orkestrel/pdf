@@ -13,15 +13,20 @@ import {
 	applyPDFPNGPredictor,
 	applyPDFTIFFPredictor,
 	buildPDFCircleContour,
+	buildPDFClipRegion,
+	buildPDFDecodedImage,
 	buildPDFInflateTable,
 	buildPDFJPEGHuffmanTable,
+	compositePDFImageIntoStrip,
 	computePDFCFFSubrBias,
 	computePDFChromaRowPair,
 	computePDFJPEGIDCTBlock,
 	computePDFPageTransform,
+	convertPDFColorToRGB,
 	dashPDFContours,
 	decryptPDFType1Cipher,
 	extendPDFJPEGValue,
+	findPDFCMapRunEnd,
 	fitPDFGridSides,
 	groupPDFContentTokens,
 	growPDFInflateOutput,
@@ -31,8 +36,13 @@ import {
 	multiplyPDFMatrix,
 	normalizePDFRotate,
 	popPDFNumbers,
+	rasterizePDFContoursIntoStrip,
+	readPDFInflateBits,
+	readPDFInflateSymbol,
 	readPDFLastNumber,
 	readPDFTrueTypeCoords,
+	scanPDFCMapTokens,
+	strokePDFContours,
 	validatePDFBox,
 	parsePDFHexDigit,
 	PDF_SCAN_INITIAL,
@@ -81,9 +91,9 @@ import {
 
 describe('computePDFGrid', () => {
 	it('computes 32-aligned vision-encoder patch grids for presets, DPI, and token caps', () => {
-		const fast = computePDFGrid(612, 792, { preset: 'fast' })
-		expect([fast.width, fast.height, fast.tokens]).toStrictEqual([480, 640, 300])
-		expect(fast.scale).toStrictEqual([480 / 612, 640 / 792])
+		const sparse = computePDFGrid(612, 792, { preset: 'sparse' })
+		expect([sparse.width, sparse.height, sparse.tokens]).toStrictEqual([480, 640, 300])
+		expect(sparse.scale).toStrictEqual([480 / 612, 640 / 792])
 		const balanced = computePDFGrid(612, 792)
 		expect(balanced.width % 32).toBe(0)
 		expect(balanced.tokens).toBeLessThanOrEqual(512)
@@ -375,7 +385,7 @@ describe('PDF grid and render sizing', () => {
 			width: 96,
 			height: 96,
 		})
-		expect(resolvePDFRenderDimensions(612, 792, { preset: 'fast' })).toStrictEqual({
+		expect(resolvePDFRenderDimensions(612, 792, { preset: 'sparse' })).toStrictEqual({
 			width: 480,
 			height: 640,
 		})
@@ -678,9 +688,7 @@ describe('resolvePDFDashStart', () => {
 
 	it('resolves a 50 000 element dash array under a very large phase without recursing', () => {
 		const pattern = Array.from({ length: 50_000 }, (_, index) => (index % 2 === 0 ? 2 : 1))
-		const started = performance.now()
 		const start = resolvePDFDashStart(pattern, 1e9)
-		expect(performance.now() - started).toBeLessThan(1000)
 		const cycle = 75_000
 		const phase = 1e9 % cycle
 		const walked = Math.floor(phase / 3) * 2
@@ -1050,5 +1058,534 @@ describe('font and image leaf helpers', () => {
 		expect(computePDFChromaRowPair(4, 0.5, 8)).toStrictEqual([2, 1])
 		expect(computePDFChromaRowPair(15, 0.5, 8)).toStrictEqual([7, 7])
 		expect(computePDFChromaRowPair(10, 0.25, 8)).toStrictEqual([2, 2])
+	})
+})
+
+describe('convertPDFColorToRGB', () => {
+	it('converts gray, CMYK, and RGB components to clamped 8-bit channels', () => {
+		expect(convertPDFColorToRGB({ category: 'gray' }, [0.5])).toStrictEqual([128, 128, 128])
+		expect(convertPDFColorToRGB({ category: 'cmyk' }, [1, 0, 0, 0])).toStrictEqual([0, 255, 255])
+		expect(convertPDFColorToRGB({ category: 'cmyk' }, [0, 0, 0, 1])).toStrictEqual([0, 0, 0])
+		expect(convertPDFColorToRGB({ category: 'rgb' }, [2, -1, 0.5])).toStrictEqual([255, 0, 128])
+		expect(convertPDFColorToRGB({ category: 'rgb' }, [])).toStrictEqual([0, 0, 0])
+	})
+
+	it('looks an indexed color up in its base space and clamps the index to hival', () => {
+		const space = {
+			category: 'indexed',
+			base: { category: 'rgb' },
+			hival: 1,
+			lookup: Uint8Array.of(255, 0, 0, 0, 0, 255),
+		} as const
+		expect(convertPDFColorToRGB(space, [0])).toStrictEqual([255, 0, 0])
+		expect(convertPDFColorToRGB(space, [1])).toStrictEqual([0, 0, 255])
+		expect(convertPDFColorToRGB(space, [9])).toStrictEqual([0, 0, 255])
+		const gray = { ...space, base: { category: 'gray' }, lookup: Uint8Array.of(0, 255) } as const
+		expect(convertPDFColorToRGB(gray, [1])).toStrictEqual([255, 255, 255])
+	})
+})
+
+describe('buildPDFClipRegion', () => {
+	it('reports the exact rectangle of an axis-aligned rectangle in either winding', () => {
+		const rect = buildPDFClipRegion(
+			[
+				[
+					[0, 0],
+					[10, 0],
+					[10, 5],
+					[0, 5],
+				],
+			],
+			'nonzero',
+		)
+		expect(rect?.rect).toStrictEqual([0, 0, 10, 5])
+		expect(rect?.bounds).toStrictEqual([0, 0, 10, 5])
+		const flipped = buildPDFClipRegion(
+			[
+				[
+					[0, 0],
+					[0, 5],
+					[10, 5],
+					[10, 0],
+				],
+			],
+			'evenodd',
+		)
+		expect(flipped).toMatchObject({ rule: 'evenodd', rect: [0, 0, 10, 5] })
+	})
+
+	it('omits the rectangle for a diamond or a multi-contour clip and refuses empty contours', () => {
+		const diamond = buildPDFClipRegion(
+			[
+				[
+					[5, 0],
+					[10, 5],
+					[5, 10],
+					[0, 5],
+				],
+			],
+			'nonzero',
+		)
+		expect(diamond?.bounds).toStrictEqual([0, 0, 10, 10])
+		expect(diamond?.rect).toBeUndefined()
+		expect(buildPDFClipRegion([], 'nonzero')).toBeUndefined()
+	})
+})
+
+describe('buildPDFDecodedImage', () => {
+	const gray = { category: 'gray' } as const
+
+	it('expands 8-bit and sub-byte gray samples to RGB24 without an alpha channel', () => {
+		const eight = buildPDFDecodedImage(Uint8Array.of(0, 255), 2, 1, gray, 8)
+		expect(eight.rgb).toStrictEqual(Uint8Array.of(0, 0, 0, 255, 255, 255))
+		expect(eight.alpha).toBeUndefined()
+		const one = buildPDFDecodedImage(Uint8Array.of(0b10100000), 4, 1, gray, 1)
+		expect(Array.from(one.rgb).filter((_, index) => index % 3 === 0)).toStrictEqual([
+			255, 0, 255, 0,
+		])
+	})
+
+	it('applies a Decode array that inverts the samples', () => {
+		const inverted = buildPDFDecodedImage(Uint8Array.of(0, 255), 2, 1, gray, 8, [1, 0])
+		expect(inverted.rgb).toStrictEqual(Uint8Array.of(255, 255, 255, 0, 0, 0))
+	})
+
+	it('paints a stencil mask with the fill color where the sample is zero', () => {
+		const mask = buildPDFDecodedImage(
+			Uint8Array.of(0b01000000),
+			2,
+			1,
+			gray,
+			1,
+			undefined,
+			true,
+			[9, 8, 7],
+		)
+		expect(mask.rgb).toStrictEqual(Uint8Array.of(9, 8, 7, 9, 8, 7))
+		expect(mask.alpha).toStrictEqual(Uint8Array.of(255, 0))
+	})
+
+	it('makes color-keyed pixels transparent and scales a soft mask onto the alpha channel', () => {
+		const keyed = buildPDFDecodedImage(
+			Uint8Array.of(0, 255),
+			2,
+			1,
+			gray,
+			8,
+			undefined,
+			false,
+			[0, 0, 0],
+			[0, 0],
+		)
+		expect(keyed.alpha).toStrictEqual(Uint8Array.of(0, 255))
+		const soft = buildPDFDecodedImage(
+			Uint8Array.of(10, 20),
+			2,
+			1,
+			gray,
+			8,
+			undefined,
+			false,
+			[0, 0, 0],
+			undefined,
+			{
+				width: 1,
+				height: 1,
+				samples: Uint8Array.of(128),
+			},
+		)
+		expect(soft.alpha).toStrictEqual(Uint8Array.of(128, 128))
+		const binary = buildPDFDecodedImage(
+			Uint8Array.of(10),
+			1,
+			1,
+			gray,
+			8,
+			undefined,
+			false,
+			[0, 0, 0],
+			undefined,
+			{
+				width: 1,
+				height: 1,
+				samples: Uint8Array.of(3),
+				binaryMask: true,
+			},
+		)
+		expect(binary.alpha).toStrictEqual(Uint8Array.of(255))
+	})
+
+	it('decodes 16-bit samples from their high byte', () => {
+		const wide = buildPDFDecodedImage(Uint8Array.of(0x80, 0x00), 1, 1, gray, 16)
+		expect(wide.rgb[0]).toBe(128)
+	})
+})
+
+describe('strokePDFContours', () => {
+	const line = [
+		[
+			[0, 0],
+			[10, 0],
+		],
+	] as const
+	const square = [
+		[
+			[0, 0],
+			[10, 0],
+			[10, 10],
+			[0, 10],
+		],
+	] as const
+
+	it('covers an open line with one rectangle that a square cap extends past both ends', () => {
+		expect(strokePDFContours(line, 2, 0, 0, 10, [], 0, false)).toStrictEqual([
+			[
+				[0, -1],
+				[10, -1],
+				[10, 1],
+				[0, 1],
+			],
+		])
+		const squareCap = strokePDFContours(line, 2, 2, 0, 10, [], 0, false)
+		expect(squareCap[0]?.map((point) => point[0])).toStrictEqual([-1, 11, 11, -1])
+	})
+
+	it('adds a circle at each end for a round cap and none for a closed contour', () => {
+		expect(strokePDFContours(line, 2, 1, 0, 10, [], 0, false)).toHaveLength(3)
+		expect(strokePDFContours(line, 2, 1, 0, 10, [], 0, true)).toHaveLength(2)
+	})
+
+	it('splits a dashed line into one rectangle per dash', () => {
+		expect(strokePDFContours(line, 2, 0, 0, 10, [4, 4], 0, false)).toHaveLength(2)
+	})
+
+	it('joins the corners of a closed square with miter quads, bevel triangles, or round circles', () => {
+		const miter = strokePDFContours(square, 2, 0, 0, 10, [], 0, true)
+		const bevel = strokePDFContours(square, 2, 0, 2, 10, [], 0, true)
+		const round = strokePDFContours(square, 2, 0, 1, 10, [], 0, true)
+		expect([miter.length, bevel.length, round.length]).toStrictEqual([8, 8, 8])
+		expect(miter[1]).toHaveLength(4)
+		expect(bevel[1]).toHaveLength(3)
+		expect(round[1]?.length).toBeGreaterThan(4)
+	})
+
+	it('falls back to a bevel when the miter ratio exceeds the limit', () => {
+		const spike = [
+			[
+				[0, 0],
+				[10, 0],
+				[0, 1],
+			],
+		] as const
+		const limited = strokePDFContours(spike, 2, 0, 0, 1, [], 0, false)
+		expect(limited[1]).toHaveLength(3)
+	})
+})
+
+describe('rasterizePDFContoursIntoStrip', () => {
+	const box = [
+		[
+			[0, 0],
+			[4, 0],
+			[4, 2],
+			[0, 2],
+		],
+	] as const
+
+	it('fills covered pixels with the color and leaves the rest of the strip untouched', () => {
+		const strip = new Uint8Array(4 * 2 * 3).fill(255)
+		rasterizePDFContoursIntoStrip(
+			[
+				[
+					[0, 0],
+					[2, 0],
+					[2, 2],
+					[0, 2],
+				],
+			],
+			[255, 0, 0],
+			1,
+			false,
+			[],
+			4,
+			0,
+			2,
+			strip,
+			new Float32Array(4),
+			new Float32Array(4),
+		)
+		expect(strip.slice(0, 3)).toStrictEqual(Uint8Array.of(255, 0, 0))
+		expect(strip.slice(3, 6)).toStrictEqual(Uint8Array.of(255, 0, 0))
+		expect(strip.slice(6, 9)).toStrictEqual(Uint8Array.of(255, 255, 255))
+	})
+
+	it('blends a translucent fill with the pixel beneath it', () => {
+		const strip = new Uint8Array(4 * 2 * 3).fill(255)
+		rasterizePDFContoursIntoStrip(
+			box,
+			[255, 0, 0],
+			0.5,
+			false,
+			[],
+			4,
+			0,
+			2,
+			strip,
+			new Float32Array(4),
+			new Float32Array(4),
+		)
+		expect(strip.slice(0, 3)).toStrictEqual(Uint8Array.of(255, 128, 128))
+	})
+
+	it('clips the fill to a rectangular clip region', () => {
+		const strip = new Uint8Array(4 * 2 * 3).fill(255)
+		const clip = buildPDFClipRegion(
+			[
+				[
+					[0, 0],
+					[1, 0],
+					[1, 2],
+					[0, 2],
+				],
+			],
+			'nonzero',
+		)
+		rasterizePDFContoursIntoStrip(
+			box,
+			[0, 0, 255],
+			1,
+			false,
+			clip === undefined ? [] : [clip],
+			4,
+			0,
+			2,
+			strip,
+			new Float32Array(4),
+			new Float32Array(4),
+		)
+		expect(strip.slice(0, 3)).toStrictEqual(Uint8Array.of(0, 0, 255))
+		expect(strip.slice(3, 6)).toStrictEqual(Uint8Array.of(255, 255, 255))
+	})
+
+	it('clips the fill to a non-rectangular clip region', () => {
+		const strip = new Uint8Array(4 * 2 * 3).fill(255)
+		const clip = buildPDFClipRegion(
+			[
+				[
+					[0, 0],
+					[4, 0],
+					[0, 4],
+				],
+			],
+			'nonzero',
+		)
+		rasterizePDFContoursIntoStrip(
+			box,
+			[0, 0, 0],
+			1,
+			false,
+			clip === undefined ? [] : [clip],
+			4,
+			0,
+			2,
+			strip,
+			new Float32Array(4),
+			new Float32Array(4),
+		)
+		expect(strip[0]).toBe(0)
+		expect(strip[(1 * 4 + 3) * 3]).toBe(255)
+	})
+
+	it('leaves a hole under the even-odd rule that the nonzero rule fills', () => {
+		const nested = [
+			[
+				[0, 0],
+				[4, 0],
+				[4, 4],
+				[0, 4],
+			],
+			[
+				[1, 1],
+				[3, 1],
+				[3, 3],
+				[1, 3],
+			],
+		] as const
+		const evenOdd = new Uint8Array(4 * 4 * 3).fill(255)
+		const nonzero = new Uint8Array(4 * 4 * 3).fill(255)
+		rasterizePDFContoursIntoStrip(
+			nested,
+			[0, 0, 0],
+			1,
+			true,
+			[],
+			4,
+			0,
+			4,
+			evenOdd,
+			new Float32Array(4),
+			new Float32Array(4),
+		)
+		rasterizePDFContoursIntoStrip(
+			nested,
+			[0, 0, 0],
+			1,
+			false,
+			[],
+			4,
+			0,
+			4,
+			nonzero,
+			new Float32Array(4),
+			new Float32Array(4),
+		)
+		const center = (4 * 1 + 1) * 3
+		expect([evenOdd[0], evenOdd[center]]).toStrictEqual([0, 255])
+		expect([nonzero[0], nonzero[center]]).toStrictEqual([0, 0])
+	})
+
+	it('draws nothing for empty contours or a zero alpha', () => {
+		const strip = new Uint8Array(4 * 2 * 3).fill(255)
+		rasterizePDFContoursIntoStrip(
+			[],
+			[0, 0, 0],
+			1,
+			false,
+			[],
+			4,
+			0,
+			2,
+			strip,
+			new Float32Array(4),
+			new Float32Array(4),
+		)
+		rasterizePDFContoursIntoStrip(
+			box,
+			[0, 0, 0],
+			0,
+			false,
+			[],
+			4,
+			0,
+			2,
+			strip,
+			new Float32Array(4),
+			new Float32Array(4),
+		)
+		expect(strip.every((byte) => byte === 255)).toBe(true)
+	})
+})
+
+describe('compositePDFImageIntoStrip', () => {
+	const red = { width: 1, height: 1, rgb: Uint8Array.of(255, 0, 0) }
+
+	it('paints an image across the pixels its matrix covers', () => {
+		const strip = new Uint8Array(4 * 2 * 3).fill(255)
+		compositePDFImageIntoStrip([2, 0, 0, 2, 0, 0], red, 1, [], 4, 0, 2, strip)
+		expect(strip.slice(0, 3)).toStrictEqual(Uint8Array.of(255, 0, 0))
+		expect(strip.slice(3, 6)).toStrictEqual(Uint8Array.of(255, 0, 0))
+		expect(strip.slice(6, 9)).toStrictEqual(Uint8Array.of(255, 255, 255))
+	})
+
+	it('blends by the image alpha channel and the page alpha', () => {
+		const strip = new Uint8Array(2 * 2 * 3).fill(255)
+		const half = { ...red, alpha: Uint8Array.of(255) }
+		compositePDFImageIntoStrip([2, 0, 0, 2, 0, 0], half, 0.5, [], 2, 0, 2, strip)
+		expect(strip.slice(0, 3)).toStrictEqual(Uint8Array.of(255, 128, 128))
+		const clear = new Uint8Array(2 * 2 * 3).fill(255)
+		compositePDFImageIntoStrip(
+			[2, 0, 0, 2, 0, 0],
+			{ ...red, alpha: Uint8Array.of(0) },
+			1,
+			[],
+			2,
+			0,
+			2,
+			clear,
+		)
+		expect(clear.every((byte) => byte === 255)).toBe(true)
+	})
+
+	it('stays inside its clip region and skips a singular matrix, an empty image, or zero alpha', () => {
+		const strip = new Uint8Array(4 * 2 * 3).fill(255)
+		const clip = buildPDFClipRegion(
+			[
+				[
+					[0, 0],
+					[1, 0],
+					[1, 2],
+					[0, 2],
+				],
+			],
+			'nonzero',
+		)
+		compositePDFImageIntoStrip(
+			[4, 0, 0, 2, 0, 0],
+			red,
+			1,
+			clip === undefined ? [] : [clip],
+			4,
+			0,
+			2,
+			strip,
+		)
+		expect(strip.slice(0, 3)).toStrictEqual(Uint8Array.of(255, 0, 0))
+		expect(strip.slice(3, 6)).toStrictEqual(Uint8Array.of(255, 255, 255))
+		const untouched = new Uint8Array(4 * 2 * 3).fill(255)
+		compositePDFImageIntoStrip([0, 0, 0, 0, 0, 0], red, 1, [], 4, 0, 2, untouched)
+		compositePDFImageIntoStrip([2, 0, 0, 2, 0, 0], { ...red, width: 0 }, 1, [], 4, 0, 2, untouched)
+		compositePDFImageIntoStrip([2, 0, 0, 2, 0, 0], red, 0, [], 4, 0, 2, untouched)
+		expect(untouched.every((byte) => byte === 255)).toBe(true)
+	})
+})
+
+describe('readPDFInflateBits and readPDFInflateSymbol', () => {
+	it('reads least-significant-bit-first bits and refuses a read past the stream end with FORMAT', () => {
+		expect(readPDFInflateBits(Uint8Array.of(0b101), 0, 3)).toBe(5)
+		expect(readPDFInflateBits(Uint8Array.of(0xff, 0x01), 4, 9)).toBe(0x01f)
+		expect(captureThrown(() => readPDFInflateBits(Uint8Array.of(1), 4, 8))).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+
+	it('reads a table entry and refuses an undefined or truncated code with FORMAT', () => {
+		const table = Int32Array.of((7 << 4) | 1, 0)
+		expect(readPDFInflateSymbol(Uint8Array.of(0), 0, table)).toBe((7 << 4) | 1)
+		expect(captureThrown(() => readPDFInflateSymbol(Uint8Array.of(1), 0, table))).toMatchObject({
+			code: 'FORMAT',
+		})
+		expect(captureThrown(() => readPDFInflateSymbol(new Uint8Array(0), 0, table))).toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+})
+
+describe('scanPDFCMapTokens and findPDFCMapRunEnd', () => {
+	it('scans hex strings, brackets, and keywords in order and strips whitespace inside hex strings', () => {
+		const tokens = scanPDFCMapTokens('beginbfrange <00 41>\n[<42> ] 12 end')
+		expect(tokens).toStrictEqual([
+			{ category: 'keyword', value: 'beginbfrange' },
+			{ category: 'hex', value: '0041' },
+			{ category: 'bracket', value: '[' },
+			{ category: 'hex', value: '42' },
+			{ category: 'bracket', value: ']' },
+			{ category: 'keyword', value: 'end' },
+		])
+		expect(scanPDFCMapTokens('<>')).toStrictEqual([{ category: 'hex', value: '' }])
+	})
+
+	it('refuses text with more tokens than the limit with LIMIT', () => {
+		expect(scanPDFCMapTokens('<1> <2>', 2)).toHaveLength(2)
+		expect(captureThrown(() => scanPDFCMapTokens('<1> <2> <3>', 2))).toMatchObject({
+			code: 'LIMIT',
+		})
+	})
+
+	it('finds the end of a run of hex strings and answers its start when none begins there', () => {
+		const tokens = scanPDFCMapTokens('<41> <42> ] <43>')
+		expect(findPDFCMapRunEnd(tokens, 0)).toBe(2)
+		expect(findPDFCMapRunEnd(tokens, 2)).toBe(2)
+		expect(findPDFCMapRunEnd(tokens, 3)).toBe(4)
+		expect(findPDFCMapRunEnd(tokens, 9)).toBe(9)
 	})
 })

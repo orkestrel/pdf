@@ -19,8 +19,9 @@ import {
 	buildPDFInflateTable,
 	growPDFInflateOutput,
 	parsePDFHexDigit,
-	peekPDFInflateBits,
 	readPDFBigEndianBits,
+	readPDFInflateBits,
+	readPDFInflateSymbol,
 } from '../helpers.js'
 import { parsePDFDecodeParms } from '../parsers.js'
 import { isPDFName } from '../validators.js'
@@ -120,35 +121,6 @@ export class PDFInflater implements PDFInflaterInterface {
 		return Math.min(this.#limits.bytes, ratioCap)
 	}
 
-	// Reads `count` LSB-first bits from a deflate stream, refusing reads past the stream end.
-	#readInflateBits(bytes: Uint8Array, position: number, count: number): number {
-		if (position + count > bytes.length * 8) {
-			throw new PDFError(
-				`Deflate stream truncated at bit ${position} reading ${count} bits of ${bytes.length * 8}.`,
-				{ code: 'FORMAT', context: { position, count, length: bytes.length } },
-			)
-		}
-		return peekPDFInflateBits(bytes, position, count)
-	}
-
-	// Decodes the next Huffman symbol entry `(symbol << 4) | bitLength` at bit offset `position`.
-	#readInflateSymbol(bytes: Uint8Array, position: number, table: Int32Array): number {
-		const entry = table[peekPDFInflateBits(bytes, position, 31 - Math.clz32(table.length))] ?? 0
-		if ((entry & 15) === 0) {
-			throw new PDFError(`Deflate stream holds undefined Huffman code at bit ${position}.`, {
-				code: 'FORMAT',
-				context: { position },
-			})
-		}
-		if (position + (entry & 15) > bytes.length * 8) {
-			throw new PDFError(`Deflate stream truncated inside Huffman code at bit ${position}.`, {
-				code: 'FORMAT',
-				context: { position, length: bytes.length },
-			})
-		}
-		return entry
-	}
-
 	// Inflates one uncompressed RFC 1951 stored deflate block while enforcing `limit` before allocation.
 	#inflateStored(
 		bytes: Uint8Array,
@@ -157,8 +129,8 @@ export class PDFInflater implements PDFInflaterInterface {
 		limit: number,
 	): readonly [position: number, output: Uint8Array<ArrayBuffer>] {
 		const start = Math.ceil(position / 8)
-		const size = this.#readInflateBits(bytes, start * 8, 16)
-		const check = this.#readInflateBits(bytes, start * 8 + 16, 16)
+		const size = readPDFInflateBits(bytes, start * 8, 16)
+		const check = readPDFInflateBits(bytes, start * 8 + 16, 16)
 		if (check !== (size ^ 0xffff)) {
 			throw new PDFError(`Deflate stored block length ${size} and complement ${check} mismatch.`, {
 				code: 'FORMAT',
@@ -189,13 +161,13 @@ export class PDFInflater implements PDFInflaterInterface {
 		bytes: Uint8Array,
 		position: number,
 	): readonly [position: number, literals: Int32Array, distances: Int32Array] {
-		const literalCount = this.#readInflateBits(bytes, position, 5) + 257
-		const distanceCount = this.#readInflateBits(bytes, position + 5, 5) + 1
-		const codeCount = this.#readInflateBits(bytes, position + 10, 4) + 4
+		const literalCount = readPDFInflateBits(bytes, position, 5) + 257
+		const distanceCount = readPDFInflateBits(bytes, position + 5, 5) + 1
+		const codeCount = readPDFInflateBits(bytes, position + 10, 4) + 4
 		const codes = buildPDFInflateTable(
 			Array.from({ length: 19 }, (_, symbol) => {
 				const rank = PDF_CODE_ORDER.findIndex((entry) => entry === symbol)
-				return rank < codeCount ? this.#readInflateBits(bytes, position + 14 + rank * 3, 3) : 0
+				return rank < codeCount ? readPDFInflateBits(bytes, position + 14 + rank * 3, 3) : 0
 			}),
 		)
 		const total = literalCount + distanceCount
@@ -204,7 +176,7 @@ export class PDFInflater implements PDFInflaterInterface {
 		let cursor = tableStart
 		let filled = 0
 		for (let at = tableStart; at < bytes.length * 8; at = cursor) {
-			const entry = this.#readInflateSymbol(bytes, at, codes)
+			const entry = readPDFInflateSymbol(bytes, at, codes)
 			const symbol = entry >>> 4
 			cursor = at + (entry & 15)
 			if (symbol < 16) {
@@ -212,7 +184,7 @@ export class PDFInflater implements PDFInflaterInterface {
 				filled += 1
 			} else {
 				const extra = symbol === 16 ? 2 : symbol === 17 ? 3 : 7
-				const repeat = (symbol === 18 ? 11 : 3) + this.#readInflateBits(bytes, cursor, extra)
+				const repeat = (symbol === 18 ? 11 : 3) + readPDFInflateBits(bytes, cursor, extra)
 				cursor += extra
 				if ((symbol === 16 && filled === 0) || filled + repeat > total) {
 					throw new PDFError(
@@ -262,7 +234,7 @@ export class PDFInflater implements PDFInflaterInterface {
 		let output: Uint8Array<ArrayBuffer> = initialOutput
 		let end = history.length
 		for (let at = position; at < bytes.length * 8; at = cursor) {
-			const entry = this.#readInflateSymbol(bytes, at, literals)
+			const entry = readPDFInflateSymbol(bytes, at, literals)
 			const symbol = entry >>> 4
 			cursor = at + (entry & 15)
 			if (symbol === 256) return [cursor, output.slice(0, end)]
@@ -284,9 +256,9 @@ export class PDFInflater implements PDFInflaterInterface {
 						context: { symbol, position: cursor },
 					})
 				}
-				const size = base + this.#readInflateBits(bytes, cursor, extra)
+				const size = base + readPDFInflateBits(bytes, cursor, extra)
 				cursor += extra
-				const code = this.#readInflateSymbol(bytes, cursor, distances)
+				const code = readPDFInflateSymbol(bytes, cursor, distances)
 				cursor += code & 15
 				const [start, more] = PDF_DISTANCE_CODES[code >>> 4] ?? [0, -1]
 				if (start === undefined || more === undefined || more < 0) {
@@ -295,7 +267,7 @@ export class PDFInflater implements PDFInflaterInterface {
 						context: { symbol: code >>> 4, position: cursor },
 					})
 				}
-				const distance = start + this.#readInflateBits(bytes, cursor, more)
+				const distance = start + readPDFInflateBits(bytes, cursor, more)
 				cursor += more
 				if (distance > end) {
 					throw new PDFError(
@@ -329,8 +301,8 @@ export class PDFInflater implements PDFInflaterInterface {
 		let position = 0
 		let output: Uint8Array<ArrayBuffer> = new Uint8Array(0)
 		for (let at = 0; at < bytes.length * 8; at = position) {
-			const final = this.#readInflateBits(bytes, at, 1)
-			const encoding = this.#readInflateBits(bytes, at + 1, 2)
+			const final = readPDFInflateBits(bytes, at, 1)
+			const encoding = readPDFInflateBits(bytes, at + 1, 2)
 			if (encoding === 3) {
 				throw new PDFError(`Deflate stream holds reserved block type 3 at bit ${at}.`, {
 					code: 'FORMAT',

@@ -357,6 +357,8 @@ await new GuideCommand({
 			expect(grid.tokens).toBe(1008)
 
 			expect(createPDFPageRenderer(page, { preset: 'dense' }).width).toBe(896)
+			expect(computePDFGrid(612, 792, { preset: 'sparse' }).tokens).toBe(300)
+			expect(computePDFGrid(612, 792, { preset: 'balanced' }).tokens).toBeLessThanOrEqual(512)
 		})
 
 		it('scans content tokens and maps page space to pixels in the scan fence', () => {

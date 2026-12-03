@@ -1,10 +1,13 @@
 import type { PDFObject } from '@src/core'
 import {
+	PDF_MAX_CMAP_ENTRIES,
 	parsePDFBox,
 	parsePDFCFFDict,
+	parsePDFCFFFont,
 	parsePDFCFFIndex,
 	parsePDFCFFReal,
 	parsePDFCFFString,
+	parsePDFColorSpace,
 	parsePDFContentArray,
 	parsePDFContentRange,
 	parsePDFContentTokens,
@@ -21,12 +24,27 @@ import {
 	parsePDFToken,
 	parsePDFToUnicodeCMap,
 	parsePDFToUnicodeHex,
+	parsePDFToUnicodeOffset,
+	parsePDFTrueTypeFont,
+	parsePDFType1Font,
 	parsePDFValue,
 	parsePDFXRefStreamEntries,
 	parsePDFXRefTable,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { asPDFMap, captureThrown, encodeASCIIBytes } from '../../setup.js'
+import {
+	asPDFMap,
+	buildMinimalCFFFont,
+	buildMinimalTrueTypeSFNT,
+	captureThrown,
+	encodeASCIIBytes,
+} from '../../setup.js'
+
+// A PFA Type 1 program: glyph `A` calls a subroutine, and the eexec section is hex encoded.
+const TYPE1_HEAD =
+	'%!PS-AdobeFont-1.0: Minimal\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\ndup 65 /A put\ncurrentfile eexec\n'
+const TYPE1_EEXEC =
+	'd9d66f6370c127631d461395c0f5a29fb936938b631100c8c7e3d246e91fa6931d012bc2ca2115e64198b841d7824ee75dcee48408b4f9610f20a7e9d98864e232193d3e2265d2b189295afe7cf3989bedc916ad4751a403df282e780b9b0833fd671de59115ba569edaca7a58df61f676b80bae5f2f'
 
 describe('parsePDFContentRange', () => {
 	it('parses a byte span and refuses inverted, absent, and out-of-size spans', () => {
@@ -502,5 +520,228 @@ describe('parsePDFValue long containers', () => {
 		expect(Array.isArray(array) ? array.length : 0).toBe(50_000)
 		const entries = Array.from({ length: 5000 }, (_, key) => `/K${key} ${key}`).join(' ')
 		expect(asPDFMap(parsePDFValue(encodeASCIIBytes(`<< ${entries} >>`))?.[0]).size).toBe(5000)
+	})
+})
+
+describe('parsePDFToUnicodeOffset', () => {
+	it('advances a single-unit destination and refuses a result past the 16-bit range', () => {
+		expect(parsePDFToUnicodeOffset('0061', 2)).toBe('c')
+		expect(parsePDFToUnicodeOffset('41', 1)).toBe('B')
+		expect(parsePDFToUnicodeOffset('FFFE', 1)).toBe('￿')
+		expect(parsePDFToUnicodeOffset('FFFF', 1)).toBeUndefined()
+		expect(parsePDFToUnicodeOffset('', 0)).toBeUndefined()
+	})
+
+	it('advances a surrogate pair as one code point and refuses a result past U+10FFFF', () => {
+		expect(parsePDFToUnicodeOffset('D83DDE00', 0)).toBe('\u{1F600}')
+		expect(parsePDFToUnicodeOffset('D83DDE00', 1)).toBe('\u{1F601}')
+		expect(parsePDFToUnicodeOffset('DBFFDFFF', 0)).toBe('\u{10FFFF}')
+		expect(parsePDFToUnicodeOffset('DBFFDFFF', 1)).toBeUndefined()
+	})
+
+	it('advances only the final unit of a multi-unit ligature destination', () => {
+		expect(parsePDFToUnicodeOffset('00660069', 0)).toBe('fi')
+		expect(parsePDFToUnicodeOffset('00660069', 1)).toBe('fj')
+		expect(parsePDFToUnicodeOffset('006600FFFFFF', 1)).toBeUndefined()
+	})
+})
+
+describe('parsePDFToUnicodeHex and parsePDFToUnicodeCMap hardening', () => {
+	it('decodes a run of units longer than any call argument limit without overflowing the stack', () => {
+		const units = 1_000_000
+		const decoded = parsePDFToUnicodeHex('0041'.repeat(units))
+		expect(decoded).toHaveLength(units)
+		expect(decoded.startsWith('AAAA')).toBe(true)
+		expect(decoded.endsWith('AAAA')).toBe(true)
+	})
+
+	it('maps a bfrange whose destination is a UTF-16BE surrogate pair', () => {
+		const map = parsePDFToUnicodeCMap(
+			encodeASCIIBytes('beginbfrange\n<0001> <0003> <D83DDE00>\nendbfrange'),
+		)
+		expect([map.get(1), map.get(2), map.get(3)]).toStrictEqual([
+			'\u{1F600}',
+			'\u{1F601}',
+			'\u{1F602}',
+		])
+	})
+
+	it('stops a bfrange at the last code point instead of throwing a RangeError', () => {
+		const map = parsePDFToUnicodeCMap(
+			encodeASCIIBytes('beginbfrange\n<01> <05> <DBFFDFFE>\nendbfrange'),
+		)
+		expect([...map.keys()]).toStrictEqual([1, 2])
+		expect(map.get(2)).toBe('\u{10FFFF}')
+	})
+
+	it('maps a bfrange whose destination is a multi-unit ligature by advancing its final unit', () => {
+		const map = parsePDFToUnicodeCMap(
+			encodeASCIIBytes('beginbfrange\n<10> <12> <00660069>\nendbfrange'),
+		)
+		expect([map.get(0x10), map.get(0x11), map.get(0x12)]).toStrictEqual(['fi', 'fj', 'fk'])
+	})
+
+	it('maps a bfrange destination array that spans several lines and several entries per line', () => {
+		const text = [
+			'beginbfrange',
+			'<20> <23> [<0058>',
+			'<0059> <005A>',
+			'<00660069>]',
+			'<30> <31> <0061> <40> <41> [<0041> <0042>]',
+			'endbfrange',
+		].join('\n')
+		const map = parsePDFToUnicodeCMap(encodeASCIIBytes(text))
+		expect([0x20, 0x21, 0x22, 0x23].map((code) => map.get(code))).toStrictEqual([
+			'X',
+			'Y',
+			'Z',
+			'fi',
+		])
+		expect([0x30, 0x31].map((code) => map.get(code))).toStrictEqual(['a', 'b'])
+		expect([0x40, 0x41].map((code) => map.get(code))).toStrictEqual(['A', 'B'])
+	})
+
+	it('maps several bfchar pairs written on one line and ignores other sections', () => {
+		const text = [
+			'begincodespacerange <00> <FF> endcodespacerange',
+			'beginbfchar <01> <0041> <02> <0042> endbfchar',
+			'<03> <0043>',
+		].join('\n')
+		const map = parsePDFToUnicodeCMap(encodeASCIIBytes(text))
+		expect([...map]).toStrictEqual([
+			[1, 'A'],
+			[2, 'B'],
+		])
+	})
+
+	it('refuses a CMap that maps more codes than the cap with LIMIT', () => {
+		const ranges = Array.from(
+			{ length: Math.ceil(PDF_MAX_CMAP_ENTRIES / 65_536) + 1 },
+			(_, index) => `<${(index + 1).toString(16)}0000> <${(index + 1).toString(16)}FFFF> <0000>`,
+		)
+		const bomb = encodeASCIIBytes(`beginbfrange\n${ranges.join('\n')}\nendbfrange`)
+		expect(captureThrown(() => parsePDFToUnicodeCMap(bomb))).toMatchObject({ code: 'LIMIT' })
+	})
+
+	it('refuses a CMap with more tokens than any legitimate map needs with LIMIT', () => {
+		const flood = encodeASCIIBytes(`beginbfchar ${'<1> '.repeat(PDF_MAX_CMAP_ENTRIES * 3 + 1)}`)
+		expect(captureThrown(() => parsePDFToUnicodeCMap(flood))).toMatchObject({ code: 'LIMIT' })
+	})
+
+	it('scans an unterminated array and unterminated hex string in linear time', () => {
+		const map = parsePDFToUnicodeCMap(
+			encodeASCIIBytes(`beginbfrange\n<1> <2> [<41> ${'<'.repeat(50_000)}`),
+		)
+		expect(map.get(1)).toBe('A')
+	})
+})
+
+describe('parsePDFColorSpace', () => {
+	const none = new Map<string, PDFObject>()
+
+	it('maps device and calibrated names and falls back to RGB for an unknown or absent value', () => {
+		expect(parsePDFColorSpace({ category: 'name', value: 'DeviceGray' })).toStrictEqual({
+			category: 'gray',
+		})
+		expect(parsePDFColorSpace({ category: 'name', value: 'G' })).toStrictEqual({ category: 'gray' })
+		expect(parsePDFColorSpace({ category: 'name', value: 'DeviceCMYK' })).toStrictEqual({
+			category: 'cmyk',
+		})
+		expect(parsePDFColorSpace({ category: 'name', value: 'DeviceRGB' })).toStrictEqual({
+			category: 'rgb',
+		})
+		expect(parsePDFColorSpace(undefined)).toStrictEqual({ category: 'rgb' })
+	})
+
+	it('reads an ICCBased component count or alternate and defaults to RGB', () => {
+		const profiles: ReadonlyArray<ReadonlyArray<readonly [string, PDFObject]>> = [
+			[['N', 1]],
+			[['N', 4]],
+			[['Alternate', { category: 'name', value: 'DeviceCMYK' }]],
+		]
+		const spaces = profiles.map((entries) =>
+			parsePDFColorSpace([
+				{ category: 'name', value: 'ICCBased' },
+				{ category: 'stream', dictionary: new Map(entries), raw: new Uint8Array(0) },
+			]),
+		)
+		expect(spaces).toStrictEqual([{ category: 'gray' }, { category: 'cmyk' }, { category: 'cmyk' }])
+		expect(parsePDFColorSpace([{ category: 'name', value: 'ICCBased' }])).toStrictEqual({
+			category: 'rgb',
+		})
+		expect(parsePDFColorSpace([{ category: 'name', value: 'CalGray' }, none])).toStrictEqual({
+			category: 'gray',
+		})
+	})
+
+	it('reads an Indexed lookup from bytes or a decoded stream and clamps hival', () => {
+		const head = { category: 'name', value: 'Indexed' } as const
+		const base = { category: 'name', value: 'DeviceRGB' } as const
+		expect(parsePDFColorSpace([head, base, 1, Uint8Array.of(1, 2, 3, 4, 5, 6)])).toStrictEqual({
+			category: 'indexed',
+			base: { category: 'rgb' },
+			hival: 1,
+			lookup: Uint8Array.of(1, 2, 3, 4, 5, 6),
+		})
+		const stream = { category: 'stream', dictionary: none, raw: Uint8Array.of(9) } as const
+		expect(
+			parsePDFColorSpace([head, base, 999, stream], () => Uint8Array.of(7, 8, 9)),
+		).toMatchObject({ hival: 255, lookup: Uint8Array.of(7, 8, 9) })
+		expect(parsePDFColorSpace([head, base, 1, stream])).toMatchObject({ lookup: new Uint8Array(0) })
+	})
+
+	it('reads a Separation or DeviceN alternate space', () => {
+		expect(
+			parsePDFColorSpace([
+				{ category: 'name', value: 'Separation' },
+				{ category: 'name', value: 'Spot' },
+				{ category: 'name', value: 'DeviceGray' },
+			]),
+		).toStrictEqual({ category: 'gray' })
+	})
+})
+
+describe('parsePDFCFFFont, parsePDFTrueTypeFont, and parsePDFType1Font', () => {
+	it('parses a CFF table into charstrings, charset names, and the default font matrix', () => {
+		const font = parsePDFCFFFont(buildMinimalCFFFont())
+		expect(font?.glyphCount).toBe(2)
+		expect(font?.charStrings).toHaveLength(2)
+		expect(font?.nameToGid.get('A')).toBe(1)
+		expect(font?.fontMatrix).toStrictEqual([0.001, 0, 0, 0.001, 0, 0])
+	})
+
+	it('refuses a CFF table that is too short or whose index is truncated', () => {
+		expect(parsePDFCFFFont(new Uint8Array(0))).toBeUndefined()
+		expect(parsePDFCFFFont(Uint8Array.of(1, 0, 4, 1, 0))).toBeUndefined()
+	})
+
+	it('parses an SFNT into its metrics and Unicode cmap', () => {
+		const font = parsePDFTrueTypeFont(buildMinimalTrueTypeSFNT())
+		expect([font?.unitsPerEm, font?.numGlyphs, font?.numberOfHMetrics]).toStrictEqual([1000, 2, 2])
+		expect(font?.unicodeToGid.get(65)).toBe(1)
+		expect(font?.cff).toBeUndefined()
+	})
+
+	it('refuses an SFNT that is too short or whose table directory runs past the end', () => {
+		expect(parsePDFTrueTypeFont(new Uint8Array(11))).toBeUndefined()
+		expect(parsePDFTrueTypeFont(Uint8Array.of(0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0))).toBeUndefined()
+	})
+
+	it('parses a hex-encoded Type 1 program into its subroutine, glyph, encoding, and matrix', () => {
+		const font = parsePDFType1Font(encodeASCIIBytes(`${TYPE1_HEAD}${TYPE1_EEXEC}`))
+		expect(font?.lenIV).toBe(4)
+		expect(font?.encoding.get(65)).toBe('A')
+		expect(font?.fontMatrix).toStrictEqual([0.001, 0, 0, 0.001, 0, 0])
+		expect(font?.subrs[0]).toStrictEqual(Uint8Array.of(239, 139, 5, 11))
+		expect(font?.charStrings.get('A')).toStrictEqual(
+			Uint8Array.of(239, 139, 21, 139, 10, 139, 239, 5, 14),
+		)
+	})
+
+	it('refuses a Type 1 program that is too short or has no eexec section', () => {
+		expect(parsePDFType1Font(encodeASCIIBytes('%!short'))).toBeUndefined()
+		expect(
+			parsePDFType1Font(encodeASCIIBytes('%!PS-AdobeFont-1.0: No Section Here\n')),
+		).toBeUndefined()
 	})
 })
