@@ -56,19 +56,24 @@ await new GuideCommand({
 	const { createScratch } = await import('@orkestrel/test/server')
 	const {
 		advancePDFScan,
+		collectPDFJobBuffers,
 		collectPDFTextBlocks,
 		computePDFGrid,
 		computePDFPageTransform,
 		createPDFDocument,
 		createPDFHTTPSource,
+		createPDFJobSource,
 		createPDFPageAnalyzer,
 		createPDFPageRenderer,
 		encodePDFPNG,
+		executePDFJob,
 		inferPDFPageCategory,
 		PDF_PAGE_THRESHOLDS,
 		renderPDFText,
 		isPDFDict,
 		isPDFError,
+		isPDFJobOutcome,
+		isPDFJobRefusal,
 		isPDFName,
 		isPDFStream,
 		parsePDFContentTokens,
@@ -84,10 +89,13 @@ await new GuideCommand({
 		PDFMeteredSource,
 		transformPDFPoint,
 	} = await import('@src/core')
-	const { createPDFBlobSource, PDFBlobSource } = await import('@src/browser')
-	const { createPDFFileSource } = await import('@src/server')
+	const { createPDFBlobSource, executePDFWebJob, PDFBlobSource, servePDFWebWorker } =
+		await import('@src/browser')
+	const { createPDFFileSource, createPDFNodeWorker, executePDFNodeJob, servePDFNodeWorker } =
+		await import('@src/server')
 	const {
 		buildClassicPDF,
+		buildEncryptedPDF,
 		buildMinimalGrayJPEG,
 		buildMinimalTrueTypeSFNT,
 		buildFilteredStream,
@@ -124,7 +132,7 @@ await new GuideCommand({
 
 	it('describes the package with the guide tagline', () => {
 		expect(manifest.description).toBe(
-			'A bounded-memory PDF reader and rasterizer: random-access byte sources, a streaming parser, and strip-by-strip RGB24 rendering with a PNG encoder, in pure TypeScript for Node and the browser.',
+			'A bounded-memory PDF reader, rasterizer, and text extractor: random-access byte sources, a streaming parser, strip-by-strip RGB24 rendering with a PNG encoder, reading-order text, and pooled worker jobs, in pure TypeScript for Node and the browser.',
 		)
 	})
 
@@ -489,6 +497,64 @@ await new GuideCommand({
 			const refusal = new PDFError('Encrypted PDF.', { code: 'ENCRYPTED' })
 			expect(isPDFError(refusal)).toBe(true)
 			expect(isPDFError(new Error('Encrypted PDF.'))).toBe(false)
+		})
+
+		it('answers a count, a PNG, and an encrypted refusal in the job fence', async () => {
+			const encryptedBytes = buildEncryptedPDF()
+			const count = await executePDFJob(
+				{ operation: 'count', source: { via: 'bytes', bytes } },
+				bytes,
+			)
+			expect(count).toEqual({ operation: 'count', count: 1, version: '1.4' })
+
+			const job = {
+				operation: 'png',
+				source: { via: 'bytes', bytes },
+				index: 0,
+				render: { width: 64, height: 64 },
+			} as const
+			const png = await executePDFJob(job, await createPDFJobSource(job.source))
+			expect(isPDFJobOutcome(png)).toBe(true)
+			expect(collectPDFJobBuffers(png).length).toBe(1)
+
+			const refused = await executePDFJob(
+				{ operation: 'text', source: { via: 'bytes', bytes: encryptedBytes }, index: 0 },
+				encryptedBytes,
+			)
+			expect(isPDFJobRefusal(refused)).toBe(true)
+			expect(refused).toEqual({
+				operation: 'text',
+				code: 'ENCRYPTED',
+				message: 'Encrypted PDF documents are not supported.',
+			})
+		})
+
+		it('creates and destroys a thread pool and runs a path job in the worker-thread fence', async () => {
+			const worker = createPDFNodeWorker({
+				script: new URL('./src/server/fixtures/pdfWorker.ts', import.meta.url),
+				concurrency: 4,
+			})
+			await worker.destroy()
+
+			const scratch = createScratch({ prefix: 'pdf-guide-job-' })
+			try {
+				const path = join(scratch.path, 'document.pdf')
+				writeFileSync(path, bytes)
+				await expect(
+					executePDFNodeJob({ operation: 'count', source: { via: 'path', path } }),
+				).resolves.toEqual({ operation: 'count', count: 1, version: '1.4' })
+			} finally {
+				scratch.destroy()
+			}
+			expect(servePDFNodeWorker()).toBeUndefined()
+		})
+
+		it('runs a blob job and leaves the main thread unserved in the Web Worker fence', async () => {
+			await expect(
+				executePDFWebJob({ operation: 'count', source: { via: 'blob', blob: new Blob([bytes]) } }),
+			).resolves.toEqual({ operation: 'count', count: 1, version: '1.4' })
+			expect(servePDFWebWorker()).toBeUndefined()
+			expect(bytes.byteLength > 0).toBe(true)
 		})
 	})
 })

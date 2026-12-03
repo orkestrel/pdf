@@ -1,4 +1,4 @@
-import type { PDF_ERROR_CODES } from './constants.js'
+import type { PDF_ERROR_CODES, PDF_JOB_OPERATIONS, PDF_JOB_REFUSAL_CODES } from './constants.js'
 
 /**
  * Names the condition a PDF failure carries, one of the {@link PDF_ERROR_CODES} members.
@@ -1586,6 +1586,149 @@ export interface PDFPageAnalyzerInterface {
 	 */
 	profile(signal?: AbortSignal): Promise<PDFPageProfile>
 }
+
+/**
+ * Names the work one {@link PDFJob} requests, one of the {@link PDF_JOB_OPERATIONS} members.
+ *
+ * @example
+ * ```ts
+ * const operation: PDFJobOperation = 'text'
+ * ```
+ */
+export type PDFJobOperation = (typeof PDF_JOB_OPERATIONS)[number]
+
+/**
+ * Names the condition a {@link PDFJobRefusal} carries, one of the {@link PDF_JOB_REFUSAL_CODES} members.
+ *
+ * @example
+ * ```ts
+ * const code: PDFJobRefusalCode = 'ENCRYPTED'
+ * ```
+ */
+export type PDFJobRefusalCode = (typeof PDF_JOB_REFUSAL_CODES)[number]
+
+/**
+ * Names where a job reads its PDF: bytes sent with the job, or a URL served with byte ranges.
+ *
+ * @remarks
+ * Both members cross a structured-clone boundary intact. The `url` member mirrors the
+ * {@link createPDFHTTPSource} `headers` and `piece` options.
+ *
+ * @example
+ * ```ts
+ * const source: PDFJobSource = { via: 'url', url: 'https://example.com/document.pdf', piece: 65_536 }
+ * ```
+ */
+export type PDFJobSource =
+	| { readonly via: 'bytes'; readonly bytes: Uint8Array<ArrayBuffer> }
+	| {
+			readonly via: 'url'
+			readonly url: string
+			readonly headers?: Readonly<Record<string, string>>
+			readonly piece?: number
+	  }
+
+/**
+ * Describes one structured-cloneable unit of PDF work: an operation, its source, and its options.
+ *
+ * @remarks
+ * Every operation but `count` names a zero-based page `index`. `render` and `png` take the
+ * {@link PDFRenderOptions} of {@link createPDFPageRenderer}, `text` takes the
+ * {@link PDFTextLayoutOptions} of {@link createPDFPageAnalyzer}, and every operation takes the
+ * document `limits`. `TSource` widens the source a host face accepts. Default: {@link PDFJobSource}.
+ *
+ * @example
+ * ```ts
+ * const job: PDFJob = { operation: 'png', source: { via: 'bytes', bytes }, index: 0, render: { width: 64, height: 64 } }
+ * ```
+ */
+export type PDFJob<TSource = PDFJobSource> =
+	| { readonly operation: 'count'; readonly source: TSource; readonly limits?: PDFLimitsInput }
+	| {
+			readonly operation: 'render' | 'png'
+			readonly source: TSource
+			readonly index: number
+			readonly render?: PDFRenderOptions
+			readonly limits?: PDFLimitsInput
+	  }
+	| {
+			readonly operation: 'scan' | 'profile'
+			readonly source: TSource
+			readonly index: number
+			readonly limits?: PDFLimitsInput
+	  }
+	| {
+			readonly operation: 'text'
+			readonly source: TSource
+			readonly index: number
+			readonly layout?: PDFTextLayoutOptions
+			readonly limits?: PDFLimitsInput
+	  }
+
+/**
+ * Holds the structured-cloneable answer to one {@link PDFJob}, discriminated by its `operation`.
+ *
+ * @remarks
+ * Every byte array it carries owns its whole backing `ArrayBuffer`, so a reply can transfer it.
+ *
+ * @example
+ * ```ts
+ * const result: PDFJobResult = { operation: 'count', count: 1, version: '1.4' }
+ * ```
+ */
+export type PDFJobResult =
+	| { readonly operation: 'count'; readonly count: number; readonly version: string }
+	| {
+			readonly operation: 'render'
+			readonly index: number
+			readonly width: number
+			readonly height: number
+			readonly channels: number
+			readonly pixels: Uint8Array<ArrayBuffer>
+			readonly peak: number
+	  }
+	| {
+			readonly operation: 'png'
+			readonly index: number
+			readonly width: number
+			readonly height: number
+			readonly png: Uint8Array<ArrayBuffer>
+	  }
+	| {
+			readonly operation: 'scan'
+			readonly index: number
+			readonly image: PDFScannedImage | undefined
+	  }
+	| { readonly operation: 'text'; readonly text: PDFTextPage }
+	| { readonly operation: 'profile'; readonly index: number; readonly profile: PDFPageProfile }
+
+/**
+ * Holds a job's deterministic refusal: the document or page cannot answer, and a retry would not change that.
+ *
+ * @example
+ * ```ts
+ * const refusal: PDFJobRefusal = { operation: 'text', code: 'ENCRYPTED', message: 'Encrypted PDF documents are not supported.' }
+ * ```
+ */
+export interface PDFJobRefusal {
+	/** Holds the operation the refused job requested. */
+	readonly operation: PDFJobOperation
+	/** Holds the refusal condition, mirroring the {@link PDFError} `code`. */
+	readonly code: PDFJobRefusalCode
+	/** Holds the {@link PDFError} message. */
+	readonly message: string
+}
+
+/**
+ * Holds what one {@link PDFJob} settles with: a {@link PDFJobResult} or a {@link PDFJobRefusal}.
+ *
+ * @example
+ * ```ts
+ * const outcome: PDFJobOutcome = await executePDFJob(job, bytes)
+ * if ('code' in outcome) console.log(outcome.code)
+ * ```
+ */
+export type PDFJobOutcome = PDFJobResult | PDFJobRefusal
 
 /**
  * Describes one component channel inside a parsed JPEG frame header.

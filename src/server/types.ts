@@ -1,4 +1,5 @@
-import type { PDFSourceInterface } from '@src/core'
+import type { PDFJob, PDFJobOutcome, PDFJobSource, PDFSourceInterface } from '@src/core'
+import type { NodeWorkerOptions } from '@orkestrel/worker/server'
 import type { FileHandle, open } from 'node:fs/promises'
 
 /**
@@ -58,3 +59,42 @@ export interface PDFFileSourceInput {
 	/** Cancels opening the file handle when aborted. */
 	readonly signal?: AbortSignal
 }
+
+/**
+ * Names where a Node job reads its PDF: a core {@link PDFJobSource}, or a local file read by position.
+ *
+ * @example
+ * ```ts
+ * const source: PDFNodeJobSource = { via: 'path', path: 'document.pdf', piece: 65_536 }
+ * ```
+ */
+export type PDFNodeJobSource =
+	| PDFJobSource
+	| { readonly via: 'path'; readonly path: string; readonly piece?: number }
+
+/**
+ * Describes one PDF job a Node worker thread runs, its source a {@link PDFNodeJobSource}.
+ *
+ * @example
+ * ```ts
+ * const job: PDFNodeJob = { operation: 'text', source: { via: 'path', path: 'document.pdf' }, index: 0 }
+ * ```
+ */
+export type PDFNodeJob = PDFJob<PDFNodeJobSource>
+
+/**
+ * Configures {@link createPDFNodeWorker}: every `createNodeWorker` option but the guards it fixes.
+ *
+ * @remarks
+ * `script` names a module that calls {@link servePDFNodeWorker}. `grace` defaults to
+ * {@link PDF_NODE_WORKER_GRACE}.
+ *
+ * @example
+ * ```ts
+ * const options: PDFNodeWorkerOptions = { script: new URL('./pdf.worker.js', import.meta.url), concurrency: 4 }
+ * ```
+ */
+export type PDFNodeWorkerOptions = Omit<
+	NodeWorkerOptions<PDFNodeJob, PDFJobOutcome>,
+	'input' | 'result'
+>

@@ -118,6 +118,13 @@ import {
 	resolvePDFTextLayout,
 	showPDFText,
 } from '@src/core'
+import {
+	collectPDFJobBuffers,
+	compactPDFBytes,
+	PDF_ERROR_CODES,
+	PDF_JOB_REFUSAL_CODES,
+	toPDFJobRefusal,
+} from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	captureThrown,
@@ -2349,5 +2356,158 @@ describe('inferPDFPageCategory', () => {
 		expect(inferPDFPageCategory({ ...PROFILE, glyphs: 1 }, thresholds)).toBe('digital')
 		expect(inferPDFPageCategory({ ...PROFILE, coverage: 0.8 }, thresholds)).toBe('blank')
 		expect(PDF_PAGE_THRESHOLDS).toStrictEqual({ glyphs: 16, coverage: 0.5, paths: 8 })
+	})
+})
+
+describe('compactPDFBytes', () => {
+	it('returns the same array when it spans its whole buffer from offset zero', () => {
+		const bytes = Uint8Array.of(1, 2, 3)
+		expect(compactPDFBytes(bytes)).toBe(bytes)
+	})
+
+	it('copies a subarray view into a buffer of its own length', () => {
+		const whole = Uint8Array.of(1, 2, 3, 4, 5)
+		const compact = compactPDFBytes(whole.subarray(1, 3))
+		expect(compact).toEqual(Uint8Array.of(2, 3))
+		expect(compact.byteOffset).toBe(0)
+		expect(compact.buffer.byteLength).toBe(2)
+		expect(compact.buffer).not.toBe(whole.buffer)
+	})
+
+	it('copies a view that starts at zero but ends before its buffer does', () => {
+		const whole = Uint8Array.of(1, 2, 3, 4)
+		const compact = compactPDFBytes(whole.subarray(0, 2))
+		expect(compact.buffer.byteLength).toBe(2)
+		expect(compact.buffer).not.toBe(whole.buffer)
+	})
+
+	it('copies a view over a SharedArrayBuffer into a plain ArrayBuffer', () => {
+		const shared = new Uint8Array(new SharedArrayBuffer(3))
+		shared.set([7, 8, 9])
+		const compact = compactPDFBytes(shared)
+		expect(compact).toEqual(Uint8Array.of(7, 8, 9))
+		expect(compact.buffer).toBeInstanceOf(ArrayBuffer)
+	})
+})
+
+describe('collectPDFJobBuffers', () => {
+	it('collects the pixel buffer of a render result and the PNG buffer of a png result', () => {
+		const pixels = new Uint8Array(12)
+		const png = new Uint8Array(4)
+		expect(
+			collectPDFJobBuffers({
+				operation: 'render',
+				index: 0,
+				width: 2,
+				height: 2,
+				channels: 3,
+				pixels,
+				peak: 12,
+			}),
+		).toEqual([pixels.buffer])
+		expect(collectPDFJobBuffers({ operation: 'png', index: 0, width: 1, height: 1, png })).toEqual([
+			png.buffer,
+		])
+	})
+
+	it('collects both scan buffers once each and none for an undefined image', () => {
+		const pixels = new Uint8Array(3)
+		const jpeg = new Uint8Array(2)
+		const buffers = collectPDFJobBuffers({
+			operation: 'scan',
+			index: 0,
+			image: { encoding: 'jpeg', width: 1, height: 1, pixels, jpeg },
+		})
+		expect(buffers).toEqual([pixels.buffer, jpeg.buffer])
+		expect(buffers[0]).toBe(pixels.buffer)
+		expect(buffers[1]).toBe(jpeg.buffer)
+		expect(collectPDFJobBuffers({ operation: 'scan', index: 0, image: undefined })).toEqual([])
+		expect(
+			collectPDFJobBuffers({
+				operation: 'scan',
+				index: 0,
+				image: { encoding: 'decoded', width: 1, height: 1, pixels },
+			}),
+		).toEqual([pixels.buffer])
+	})
+
+	it('lists a buffer two arrays share only once', () => {
+		const pixels = new Uint8Array(3)
+		const buffers = collectPDFJobBuffers({
+			operation: 'scan',
+			index: 0,
+			image: { encoding: 'jpeg', width: 1, height: 1, pixels, jpeg: pixels },
+		})
+		expect(buffers.length).toBe(1)
+		expect(buffers[0]).toBe(pixels.buffer)
+	})
+
+	it('skips a view that does not span its whole buffer from offset zero', () => {
+		const whole = new Uint8Array(8)
+		expect(
+			collectPDFJobBuffers({
+				operation: 'png',
+				index: 0,
+				width: 1,
+				height: 1,
+				png: whole.subarray(2),
+			}),
+		).toEqual([])
+		expect(
+			collectPDFJobBuffers({
+				operation: 'png',
+				index: 0,
+				width: 1,
+				height: 1,
+				png: whole.subarray(0, 4),
+			}),
+		).toEqual([])
+	})
+
+	it('collects nothing from a count, text, or profile result or a refusal', () => {
+		expect(collectPDFJobBuffers({ operation: 'count', count: 1, version: '1.4' })).toEqual([])
+		expect(
+			collectPDFJobBuffers({
+				operation: 'text',
+				text: { index: 0, width: 1, height: 1, blocks: [], glyphs: 0, unmapped: 0 },
+			}),
+		).toEqual([])
+		expect(
+			collectPDFJobBuffers({
+				operation: 'profile',
+				index: 0,
+				profile: { glyphs: 0, unmapped: 0, hidden: 0, images: 0, paths: 0, coverage: 0 },
+			}),
+		).toEqual([])
+		expect(collectPDFJobBuffers({ operation: 'png', code: 'FORMAT', message: 'Bad.' })).toEqual([])
+	})
+})
+
+describe('toPDFJobRefusal', () => {
+	it.for(PDF_JOB_REFUSAL_CODES)('projects a %s error onto a refusal', (code) => {
+		expect(toPDFJobRefusal('text', new PDFError(`Refused with ${code}.`, { code }))).toEqual({
+			operation: 'text',
+			code,
+			message: `Refused with ${code}.`,
+		})
+	})
+
+	it('answers undefined for ABORT and SOURCE errors, which the caller rethrows', () => {
+		expect(toPDFJobRefusal('count', new PDFError('Aborted.', { code: 'ABORT' }))).toBeUndefined()
+		expect(toPDFJobRefusal('count', new PDFError('Gone.', { code: 'SOURCE' }))).toBeUndefined()
+		expect(
+			PDF_ERROR_CODES.filter(
+				(code) => toPDFJobRefusal('count', new PDFError('x', { code })) === undefined,
+			),
+		).toEqual(['ABORT', 'SOURCE'])
+	})
+
+	it('answers undefined for a plain error, a look-alike, and a non-error', () => {
+		expect(toPDFJobRefusal('count', new Error('Encrypted.'))).toBeUndefined()
+		expect(
+			toPDFJobRefusal('count', { name: 'PDFError', code: 'ENCRYPTED', message: 'Encrypted.' }),
+		).toBeUndefined()
+		expect(toPDFJobRefusal('count', 'ENCRYPTED')).toBeUndefined()
+		expect(toPDFJobRefusal('count', undefined)).toBeUndefined()
 	})
 })

@@ -14,6 +14,9 @@ import type {
 	PDFGrid,
 	PDFGridOptions,
 	PDFImageMask,
+	PDFJobOperation,
+	PDFJobOutcome,
+	PDFJobRefusal,
 	PDFJPEGHuffmanTable,
 	PDFLimits,
 	PDFLimitsInput,
@@ -46,6 +49,7 @@ import {
 	PDF_DEFAULT_LIMITS,
 	PDF_DEFAULT_STRIP_ROWS,
 	PDF_GRID_PRESET_TOKENS,
+	PDF_JOB_REFUSAL_CODES,
 	PDF_MAX_CMAP_ENTRIES,
 	PDF_MAX_GRAPHICS_DEPTH,
 	PDF_PAGE_THRESHOLDS,
@@ -58,6 +62,7 @@ import {
 } from './constants.js'
 import { PDFError, isPDFError } from './errors.js'
 import {
+	isPDFByteArray,
 	isPDFName,
 	isPDFNonNegativeInteger,
 	isPDFPositiveInteger,
@@ -3682,4 +3687,100 @@ export function inferPDFPageCategory(
 	if (profile.glyphs - profile.hidden >= thresholds.glyphs) return scan ? 'mixed' : 'digital'
 	if (scan) return 'scanned'
 	return profile.paths >= thresholds.paths ? 'mixed' : 'blank'
+}
+
+/**
+ * Compacts a byte array so that it owns its whole backing `ArrayBuffer`, copying only when it must.
+ *
+ * @remarks
+ * Returns `bytes` itself when it already spans its whole `ArrayBuffer` from offset `0`, and a copy
+ * otherwise, so a view into a larger buffer or a `SharedArrayBuffer` never leaves with a job result.
+ *
+ * @param bytes - Byte array to compact
+ * @returns The same byte array, or a copy that owns its buffer
+ *
+ * @example
+ * ```ts
+ * const bytes = new Uint8Array(8)
+ * compactPDFBytes(bytes) === bytes // true
+ * compactPDFBytes(bytes.subarray(2)).buffer.byteLength // 6
+ * ```
+ */
+export function compactPDFBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+	if (
+		isPDFByteArray(bytes) &&
+		bytes.byteOffset === 0 &&
+		bytes.byteLength === bytes.buffer.byteLength
+	) {
+		return bytes
+	}
+	return bytes.slice()
+}
+
+/**
+ * Collects the distinct `ArrayBuffer`s a job outcome's byte arrays own whole, the buffers a reply can transfer.
+ *
+ * @remarks
+ * Reads a `render` result's `pixels`, a `png` result's `png`, and a `scan` result's image `pixels`
+ * and `jpeg`. A byte array that views part of its buffer contributes nothing, so a transfer never
+ * detaches bytes the array does not show.
+ *
+ * @param outcome - Job result or refusal
+ * @returns The transferable buffers, each listed once
+ *
+ * @example
+ * ```ts
+ * const png = new Uint8Array(4)
+ * collectPDFJobBuffers({ operation: 'png', index: 0, width: 1, height: 1, png }) // [png.buffer]
+ * collectPDFJobBuffers({ operation: 'count', count: 1, version: '1.4' }) // []
+ * ```
+ */
+export function collectPDFJobBuffers(outcome: PDFJobOutcome): readonly ArrayBuffer[] {
+	const views: readonly Uint8Array[] =
+		'code' in outcome
+			? []
+			: outcome.operation === 'render'
+				? [outcome.pixels]
+				: outcome.operation === 'png'
+					? [outcome.png]
+					: outcome.operation === 'scan' && outcome.image !== undefined
+						? outcome.image.encoding === 'jpeg'
+							? [outcome.image.pixels, outcome.image.jpeg]
+							: [outcome.image.pixels]
+						: []
+	return [
+		...new Set(
+			views.flatMap((view) =>
+				isPDFByteArray(view) && view.byteOffset === 0 && view.byteLength === view.buffer.byteLength
+					? [view.buffer]
+					: [],
+			),
+		),
+	]
+}
+
+/**
+ * Projects a caught failure onto a {@link PDFJobRefusal} when it is a deterministic {@link PDFError}.
+ *
+ * @remarks
+ * Answers a `PDFError` whose `code` is one of {@link PDF_JOB_REFUSAL_CODES}. An `ABORT` or `SOURCE`
+ * error, any other error, and any non-error answer `undefined`, so the caller rethrows them.
+ *
+ * @param operation - Operation the failed job requested
+ * @param error - Caught failure
+ * @returns The refusal, or `undefined` when the failure is not a deterministic refusal
+ *
+ * @example
+ * ```ts
+ * toPDFJobRefusal('count', new PDFError('Encrypted.', { code: 'ENCRYPTED' })) // { operation: 'count', code: 'ENCRYPTED', message: 'Encrypted.' }
+ * toPDFJobRefusal('count', new PDFError('Aborted.', { code: 'ABORT' })) // undefined
+ * ```
+ */
+export function toPDFJobRefusal(
+	operation: PDFJobOperation,
+	error: unknown,
+): PDFJobRefusal | undefined {
+	if (!isPDFError(error)) return undefined
+	const code = PDF_JOB_REFUSAL_CODES.find((declared) => declared === error.code)
+	return code === undefined ? undefined : { operation, code, message: error.message }
 }

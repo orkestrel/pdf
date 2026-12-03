@@ -9,8 +9,11 @@ import {
 	buildMinimalGrayJPEG,
 	buildMinimalTrueTypeSFNT,
 	buildObjStmPDF,
+	buildScannedPDF,
 	buildSimpleBlankPDF,
+	buildUnsupportedFilterPDF,
 	buildXRefStreamPDF,
+	createFailingSource,
 	createRangeFetchStub,
 	decodeRGB24PNGForTest,
 	deflateZlibWeb,
@@ -52,6 +55,20 @@ describe('shared PDF test setup builders', () => {
 		const stub = createRangeFetchStub({ bytes: raw })
 		const resp = await stub('https://example.com/a.pdf', { headers: { range: 'bytes=0-3' } })
 		expect(resp.status).toBe(206)
+	})
+
+	it('builds a scanned, an unsupported-filter, and a failing-source fixture', async () => {
+		const scanned = new TextDecoder().decode(buildScannedPDF())
+		expect(scanned).toContain('/Filter /DCTDecode')
+		expect(scanned).toContain('/Count 2')
+		expect(new TextDecoder().decode(buildScannedPDF('CCITTFaxDecode', Uint8Array.of(0)))).toContain(
+			'/Filter /CCITTFaxDecode',
+		)
+		expect(new TextDecoder().decode(buildUnsupportedFilterPDF())).toContain('/Filter /JBIG2Decode')
+		const reason = new Error('refused read')
+		const source = createFailingSource(reason, 64)
+		expect(source.size).toBe(64)
+		await expect(source.read(0, 1)).rejects.toBe(reason)
 	})
 
 	it('builds minimal TrueType, CFF, JPEG, and decodes RGB24 PNG test fixtures', async () => {

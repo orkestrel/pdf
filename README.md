@@ -1,6 +1,6 @@
 # @orkestrel/pdf
 
-> A bounded-memory PDF reader and rasterizer: random-access byte sources, a streaming parser, and strip-by-strip RGB24 rendering with a PNG encoder, in pure TypeScript for Node and the browser.
+> A bounded-memory PDF reader, rasterizer, and text extractor: random-access byte sources, a streaming parser, strip-by-strip RGB24 rendering with a PNG encoder, reading-order text, and pooled worker jobs, in pure TypeScript for Node and the browser.
 
 Open a PDF through a random-access byte source with the `createPDFDocument` function, resolve a
 page with `document.page`, and rasterize it with `createPDFPageRenderer`. The renderer yields
@@ -11,8 +11,10 @@ extracts a page's text in geometric reading order and profiles what the page dra
 `inferPDFPageCategory` can tell a blank, scanned, digital, or mixed page apart. The document reads only the
 bytes a request needs, over a byte array, an HTTP server that honours `Range` requests, a browser
 `Blob`, or a local file. Every refusal is a `PDFError` with a machine-readable `code`, and every
-safety cap is a limit the caller can tighten. Source: [`src/core`](src/core). Part of the
-`@orkestrel` line.
+safety cap is a limit the caller can tighten. A `PDFJob` names one operation as plain data, and
+`createPDFWebWorker` and `createPDFNodeWorker` run jobs on pooled Web Workers or worker threads.
+Source: [`src/core`](src/core), [`src/browser`](src/browser), and [`src/server`](src/server). Part
+of the `@orkestrel` line.
 
 ## Install
 
@@ -24,8 +26,8 @@ npm install @orkestrel/pdf
 
 The package runs under these conditions:
 
-- Node.js >= 22.18.0
-- Runtime dependencies: `@orkestrel/codec` and `@orkestrel/contract`
+- Node.js ^22.18.0 || >= 24.4.0
+- Runtime dependencies: `@orkestrel/codec`, `@orkestrel/contract`, `@orkestrel/queue`, and `@orkestrel/worker`
 - ESM and CommonJS builds ship for the core (`.`) and server (`./server`) entry points; an ESM build ships for the browser (`./browser`) entry point
 
 ## Usage
@@ -83,12 +85,41 @@ const page = await document.page(0)
 await source.destroy()
 ```
 
+Render pages on a pool of worker threads. The thread script registers the job handler:
+
+```ts
+// pdf.worker.ts
+import { servePDFNodeWorker } from '@orkestrel/pdf/server'
+
+servePDFNodeWorker()
+```
+
+```ts
+import { createPDFNodeWorker } from '@orkestrel/pdf/server'
+
+const worker = createPDFNodeWorker({
+	script: new URL('./pdf.worker.ts', import.meta.url),
+	concurrency: 4,
+})
+const outcome = await worker.enqueue({
+	operation: 'png',
+	source: { via: 'path', path: 'document.pdf' },
+	index: 0,
+})
+if ('code' in outcome) console.log(outcome.code) // a refusal such as 'ENCRYPTED', never retried
+await worker.destroy()
+```
+
+In the browser, `createPDFWebWorker` and `servePDFWebWorker` from `@orkestrel/pdf/browser` do the
+same over module Web Workers, accept a `Blob` or `File` source, and transfer each reply's pixel and
+PNG buffers back instead of copying them.
+
 ## Guide
 
 For the full surface — the byte sources, `createPDFDocument` and the page handle, the strip-streaming
 `PDFPageRenderer` with its `strips`, `render`, and `scan` methods, the `PDFPageAnalyzer` with its
-`text` and `profile` methods, `computePDFGrid`, `encodePDFPNG`,
-the `PDFError` refusals, and usage patterns — see [`guides/pdf.md`](guides/pdf.md).
+`text` and `profile` methods, `computePDFGrid`, `encodePDFPNG`, the worker jobs and their
+support matrix, the `PDFError` refusals, and usage patterns — see [`guides/pdf.md`](guides/pdf.md).
 
 ## Package
 

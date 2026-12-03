@@ -28,6 +28,41 @@ export const PDF_ERROR_CODES = Object.freeze([
 ] as const)
 
 /**
+ * Lists the operations a {@link PDFJob} can request: page count, raster, PNG, scan, text, and profile.
+ *
+ * @example
+ * ```ts
+ * PDF_JOB_OPERATIONS.includes('png') // true
+ * ```
+ */
+export const PDF_JOB_OPERATIONS = Object.freeze([
+	'count',
+	'render',
+	'png',
+	'scan',
+	'text',
+	'profile',
+] as const)
+
+/**
+ * Lists the {@link PDF_ERROR_CODES} members a job answers as a {@link PDFJobRefusal} value instead of throwing.
+ *
+ * @example
+ * ```ts
+ * PDF_JOB_REFUSAL_CODES.includes('ENCRYPTED') // true
+ * PDF_JOB_REFUSAL_CODES.some((code) => code === 'ABORT') // false
+ * ```
+ */
+export const PDF_JOB_REFUSAL_CODES = Object.freeze([
+	'FORMAT',
+	'LIMIT',
+	'CYCLE',
+	'ENCRYPTED',
+	'UNSUPPORTED',
+	'STATE',
+] as const)
+
+/**
  * Keys the global brand symbol attached to {@link PDFError} instances for cross-copy recognition.
  *
  * @example

@@ -1,16 +1,19 @@
 {
 	"name": "@orkestrel/pdf",
 	"version": "0.0.1",
-	"description": "A bounded-memory PDF reader and rasterizer: random-access byte sources, a streaming parser, and strip-by-strip RGB24 rendering with a PNG encoder, in pure TypeScript for Node and the browser.",
+	"description": "A bounded-memory PDF reader, rasterizer, and text extractor: random-access byte sources, a streaming parser, strip-by-strip RGB24 rendering with a PNG encoder, reading-order text, and pooled worker jobs, in pure TypeScript for Node and the browser.",
 	"keywords": [
 		"browser",
+		"jpeg",
 		"node",
 		"parser",
 		"pdf",
 		"png",
 		"rasterizer",
 		"streaming",
-		"typescript"
+		"text",
+		"typescript",
+		"worker"
 	],
 	"homepage": "https://github.com/orkestrel/pdf#readme",
 	"bugs": "https://github.com/orkestrel/pdf/issues",
@@ -93,7 +96,9 @@
 	},
 	"dependencies": {
 		"@orkestrel/codec": "^0.0.14",
-		"@orkestrel/contract": "^0.0.28"
+		"@orkestrel/contract": "^0.0.28",
+		"@orkestrel/queue": "^0.0.27",
+		"@orkestrel/worker": "^0.0.29"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.60.2",
@@ -119,6 +124,6 @@
 		}
 	},
 	"engines": {
-		"node": ">=22.18.0"
+		"node": "^22.18.0 || >=24.4.0"
 	}
 }

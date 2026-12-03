@@ -86,6 +86,22 @@ describe('src core entry', () => {
 				'PDF_PAINT_OPERATORS',
 				'PDF_MAX_FORM_DEPTH',
 				'PDF_GLYPH_UNICODES',
+				'PDF_JOB_OPERATIONS',
+				'PDF_JOB_REFUSAL_CODES',
+				'isPDFByteArray',
+				'isPDFScannedImage',
+				'isPDFTextPage',
+				'isPDFPageProfile',
+				'isPDFJobSource',
+				'isPDFJob',
+				'isPDFJobRefusal',
+				'isPDFJobResult',
+				'isPDFJobOutcome',
+				'compactPDFBytes',
+				'collectPDFJobBuffers',
+				'toPDFJobRefusal',
+				'createPDFJobSource',
+				'executePDFJob',
 			]),
 		)
 	})
@@ -103,6 +119,10 @@ describe('src core entry', () => {
 			'decodeLZW',
 			'parseXRefTable',
 			'DEFAULT_PDF_LIMITS',
+			'createPDFWebWorker',
+			'createPDFNodeWorker',
+			'servePDFWebWorker',
+			'servePDFNodeWorker',
 		]) {
 			expect(names).not.toContain(removed)
 		}

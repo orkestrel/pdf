@@ -1,11 +1,13 @@
 import type {
 	PDFDocumentOptions,
 	PDFHTTPSourceInput,
+	PDFJobSource,
 	PDFPageAnalyzerInterface,
 	PDFPageAnalyzerOptions,
 	PDFPageInterface,
 	PDFRenderOptions,
 	PDFSourceInput,
+	PDFSourceInterface,
 } from './types.js'
 import { PDFPageAnalyzer } from './analyzers/PDFPageAnalyzer.js'
 import { PDF_DEFAULT_STRIP_ROWS } from './constants.js'
@@ -170,4 +172,30 @@ export function createPDFPageAnalyzer(
 	options?: PDFPageAnalyzerOptions,
 ): PDFPageAnalyzerInterface {
 	return new PDFPageAnalyzer(page, options)
+}
+
+/**
+ * Creates the byte source a {@link PDFJobSource} names: a memory source over its bytes, or a probed HTTP range source.
+ *
+ * @param source - Job source to open
+ * @param signal - Optional abort signal cancelling the HTTP range probe
+ * @returns A random-access byte source over the job's PDF
+ * @throws {@link PDFError} With `SOURCE` when a URL server lacks byte ranges, or `ABORT` when aborted
+ *
+ * @example
+ * ```ts
+ * const source = await createPDFJobSource({ via: 'bytes', bytes: new Uint8Array([37, 80, 68, 70]) })
+ * source.size // 4
+ * ```
+ */
+export async function createPDFJobSource(
+	source: PDFJobSource,
+	signal?: AbortSignal,
+): Promise<PDFSourceInterface> {
+	if (source.via === 'bytes') return createPDFMemorySource(source.bytes)
+	return createPDFHTTPSource(source.url, {
+		...(source.headers === undefined ? {} : { headers: source.headers }),
+		...(source.piece === undefined ? {} : { piece: source.piece }),
+		...(signal === undefined ? {} : { signal }),
+	})
 }

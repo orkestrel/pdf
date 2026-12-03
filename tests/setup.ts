@@ -1,4 +1,4 @@
-import type { PDFObject, PDFSourceInput, PDFStream } from '@src/core'
+import type { PDFObject, PDFSourceInput, PDFSourceInterface, PDFStream } from '@src/core'
 import { encodeUTF8 } from '@orkestrel/codec'
 import { createPDFDocument, PDF_DEFAULT_LIMITS, PDFInflater } from '@src/core'
 
@@ -141,6 +141,65 @@ export function buildJavaScriptPDF(): Uint8Array<ArrayBuffer> {
 		buildPDFStreamObject(4, '', encodeASCIIBytes('BT\n(SAFE-BODY-OK) Tj\nET\n')),
 	]
 	return buildClassicPDF(objects, 1)
+}
+
+/**
+ * Builds a two-page 8 by 8 point PDF: page `0` draws one image stream under `filter` over the whole
+ * page, and page `1` fills a vector rectangle. Default image: the minimal gray `DCTDecode` JPEG.
+ */
+export function buildScannedPDF(
+	filter = 'DCTDecode',
+	payload: Uint8Array = buildMinimalGrayJPEG(),
+): Uint8Array<ArrayBuffer> {
+	return buildClassicPDF(
+		[
+			{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+			{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>') },
+			{
+				id: 3,
+				body: encodeASCIIBytes(
+					'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>',
+				),
+			},
+			buildPDFStreamObject(
+				4,
+				`/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /${filter}`,
+				payload,
+			),
+			buildPDFStreamObject(5, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im1 Do Q')),
+			{
+				id: 6,
+				body: encodeASCIIBytes(
+					'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Contents 7 0 R >>',
+				),
+			},
+			buildPDFStreamObject(7, '', encodeASCIIBytes('0 0 8 8 re f')),
+		],
+		1,
+	)
+}
+
+/** Builds a one-page PDF whose content stream is encoded under a filter no decoder reads. */
+export function buildUnsupportedFilterPDF(filter = 'JBIG2Decode'): Uint8Array<ArrayBuffer> {
+	return buildClassicPDF(
+		[
+			{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+			{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+			{
+				id: 3,
+				body: encodeASCIIBytes(
+					'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>',
+				),
+			},
+			buildPDFStreamObject(4, `/Filter /${filter}`, encodeASCIIBytes('BT (X) Tj ET')),
+		],
+		1,
+	)
+}
+
+/** Creates a byte source of `size` bytes whose every read rejects with `error`. */
+export function createFailingSource(error: unknown, size = 1024): PDFSourceInterface {
+	return { size, read: () => Promise.reject(error) }
 }
 
 export async function deflateZlibWeb(input: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {

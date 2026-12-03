@@ -1,7 +1,18 @@
-import type { PDFFileSourceInput } from './types.js'
-import { buildPDFSourceError, checkPDFSignal, PDFError, quotePDFFaultText } from '@src/core'
+import type { PDFJobOutcome } from '@src/core'
+import type { QueueInterface } from '@orkestrel/queue'
+import type { PDFFileSourceInput, PDFNodeJob, PDFNodeWorkerOptions } from './types.js'
+import {
+	buildPDFSourceError,
+	checkPDFSignal,
+	isPDFJobOutcome,
+	PDFError,
+	quotePDFFaultText,
+} from '@src/core'
+import { createNodeWorker } from '@orkestrel/worker/server'
 import { open } from 'node:fs/promises'
+import { PDF_NODE_WORKER_GRACE } from './constants.js'
 import { PDFFileSource } from './sources/PDFFileSource.js'
+import { isPDFNodeJob } from './validators.js'
 
 /**
  * Opens a local PDF file handle for random-access positioned reads without loading the file into memory.
@@ -56,4 +67,33 @@ export async function createPDFFileSource(
 		await handle.close().catch(() => undefined)
 		throw error
 	}
+}
+
+/**
+ * Creates a queued pool of `node:worker_threads` threads that run {@link PDFNodeJob}s off the main thread.
+ *
+ * @remarks
+ * Each job and each reply crosses the thread boundary through the {@link isPDFNodeJob} and
+ * {@link isPDFJobOutcome} guards. An aborted or timed-out job terminates its thread when it does
+ * not answer within `grace`. Default `grace`: {@link PDF_NODE_WORKER_GRACE}.
+ *
+ * @param options - Worker script, concurrency, retries, timeout, grace, and queue hooks
+ * @returns A queue whose `enqueue` resolves each job's result or refusal
+ *
+ * @example
+ * ```ts
+ * const worker = createPDFNodeWorker({ script: new URL('./pdf.worker.js', import.meta.url), concurrency: 4 })
+ * const outcome = await worker.enqueue({ operation: 'text', source: { via: 'path', path: 'document.pdf' }, index: 0 })
+ * await worker.destroy()
+ * ```
+ */
+export function createPDFNodeWorker(
+	options: PDFNodeWorkerOptions,
+): QueueInterface<PDFNodeJob, PDFJobOutcome> {
+	return createNodeWorker<PDFNodeJob, PDFJobOutcome>({
+		...options,
+		input: isPDFNodeJob,
+		result: isPDFJobOutcome,
+		grace: options.grace ?? PDF_NODE_WORKER_GRACE,
+	})
 }
