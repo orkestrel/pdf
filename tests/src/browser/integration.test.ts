@@ -1,4 +1,4 @@
-import { openPDF, renderPDFPage, streamPDFStrips } from '@src/core'
+import { createPDFDocument, createPDFPageRenderer } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildClassicPDF, buildPDFStreamObject, encodeASCIIBytes } from '../../setup.js'
 
@@ -25,16 +25,17 @@ describe('browser PDF rendering integration', () => {
 			],
 			1,
 		)
-		const doc = await openPDF(pdf)
+		const doc = await createPDFDocument(pdf)
 		const page = await doc.page(0)
+		const renderer = createPDFPageRenderer(page, { width: 128, height: 128 })
 		const strips = []
-		for await (const strip of streamPDFStrips(page, { width: 128, height: 128 })) {
+		for await (const strip of renderer.strips()) {
 			strips.push(strip)
 		}
 		expect(strips.length).toBe(2)
 
-		const raster = await renderPDFPage(page, { width: 128, height: 128 })
-		expect(raster.peakStripBytes).toBe(128 * 64 * 3)
+		const raster = await renderer.render()
+		expect(raster.peak).toBe(128 * 64 * 3)
 		const png = await raster.png()
 		const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }))
 		expect(bitmap.width).toBe(128)

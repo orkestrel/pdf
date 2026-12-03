@@ -1,7 +1,6 @@
 import type { PDFDecodedImage, PDFJPEGComponent, PDFJPEGHuffmanTable } from '../types.js'
 import { PDF_JPEG_ZIGZAG } from '../constants.js'
 import { PDFError } from '../errors.js'
-import { buildPDFJPEGHuffmanTable, computePDFJPEGIDCTBlock } from '../helpers.js'
 
 /**
  * Decodes baseline, extended sequential, and progressive JPEG byte streams into RGB24 pixels.
@@ -115,7 +114,7 @@ export class PDFJPEGDecoder {
 			for (let by = 0; by < dims[1]; by += 1) {
 				for (let bx = 0; bx < dims[0]; bx += 1) {
 					const blockIdx = (by * dims[0] + bx) * 64
-					computePDFJPEGIDCTBlock(
+					this.#computeJPEGIDCTBlock(
 						coeffs.subarray(blockIdx, blockIdx + 64),
 						quant,
 						plane,
@@ -221,7 +220,7 @@ export class PDFJPEGDecoder {
 			if (this.#pos + total > end) break
 			const values = this.#bytes.subarray(this.#pos, this.#pos + total)
 			this.#pos += total
-			const table = buildPDFJPEGHuffmanTable(counts, values)
+			const table = this.#buildJPEGHuffmanTable(counts, values)
 			if (tableClass === 0 && tableId < 4) this.#dcTables[tableId] = table
 			else if (tableClass === 1 && tableId < 4) this.#acTables[tableId] = table
 		}
@@ -745,5 +744,112 @@ export class PDFJPEGDecoder {
 		const fn = plane[farRow * planeW + nearCol] ?? 0
 		const ff = plane[farRow * planeW + farCol] ?? 0
 		return (9 * nn + 3 * nf + 3 * fn + ff + 8) >> 4
+	}
+
+	// Builds a JPEG canonical Huffman lookup table from 16-bit-length counts and symbol values.
+	#buildJPEGHuffmanTable(counts: Uint8Array, values: Uint8Array): PDFJPEGHuffmanTable {
+		const fast = new Int32Array(256)
+		fast.fill(-1)
+		const maxCode = new Int32Array(17)
+		maxCode.fill(-1)
+		const valOffset = new Int32Array(17)
+		const codes: number[] = []
+		let code = 0
+		let valIdx = 0
+		for (let bits = 1; bits <= 16; bits += 1) {
+			const cnt = counts[bits - 1] ?? 0
+			valOffset[bits] = valIdx - code
+			if (cnt > 0) {
+				maxCode[bits] = code + cnt - 1
+				for (let k = 0; k < cnt; k += 1) {
+					const sym = values[valIdx] ?? 0
+					codes.push(code)
+					if (bits <= 8) {
+						const pad = 8 - bits
+						const base = code << pad
+						const span = 1 << pad
+						for (let s = 0; s < span; s += 1) {
+							fast[base | s] = (sym << 4) | bits
+						}
+					}
+					code += 1
+					valIdx += 1
+				}
+			}
+			code <<= 1
+		}
+		return {
+			fast,
+			codes,
+			values: new Uint8Array(values),
+			maxCode,
+			valOffset,
+		}
+	}
+
+	// Runs an 8x8 JPEG inverse discrete cosine transform over dequantized DCT coefficients into `out`.
+	#computeJPEGIDCTBlock(
+		coeffs: Int16Array,
+		quant: Int32Array,
+		out: Uint8Array,
+		outOffset: number,
+		stride: number,
+	): void {
+		const tmp = new Float64Array(64)
+		for (let x = 0; x < 8; x += 1) {
+			const s0 = (coeffs[x] ?? 0) * (quant[x] ?? 1)
+			const s1 = (coeffs[8 + x] ?? 0) * (quant[8 + x] ?? 1)
+			const s2 = (coeffs[16 + x] ?? 0) * (quant[16 + x] ?? 1)
+			const s3 = (coeffs[24 + x] ?? 0) * (quant[24 + x] ?? 1)
+			const s4 = (coeffs[32 + x] ?? 0) * (quant[32 + x] ?? 1)
+			const s5 = (coeffs[40 + x] ?? 0) * (quant[40 + x] ?? 1)
+			const s6 = (coeffs[48 + x] ?? 0) * (quant[48 + x] ?? 1)
+			const s7 = (coeffs[56 + x] ?? 0) * (quant[56 + x] ?? 1)
+			if (s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0) {
+				const dc = s0 * 0.3535533905932738
+				for (let y = 0; y < 8; y += 1) tmp[y * 8 + x] = dc
+				continue
+			}
+			for (let y = 0; y < 8; y += 1) {
+				const angleBase = ((2 * y + 1) * Math.PI) / 16
+				tmp[y * 8 + x] =
+					s0 * 0.3535533905932738 +
+					0.5 *
+						(s1 * Math.cos(angleBase) +
+							s2 * Math.cos(2 * angleBase) +
+							s3 * Math.cos(3 * angleBase) +
+							s4 * Math.cos(4 * angleBase) +
+							s5 * Math.cos(5 * angleBase) +
+							s6 * Math.cos(6 * angleBase) +
+							s7 * Math.cos(7 * angleBase))
+			}
+		}
+		for (let y = 0; y < 8; y += 1) {
+			const rowOff = y * 8
+			const dstOff = outOffset + y * stride
+			const t0 = tmp[rowOff] ?? 0
+			const t1 = tmp[rowOff + 1] ?? 0
+			const t2 = tmp[rowOff + 2] ?? 0
+			const t3 = tmp[rowOff + 3] ?? 0
+			const t4 = tmp[rowOff + 4] ?? 0
+			const t5 = tmp[rowOff + 5] ?? 0
+			const t6 = tmp[rowOff + 6] ?? 0
+			const t7 = tmp[rowOff + 7] ?? 0
+			for (let x = 0; x < 8; x += 1) {
+				const angleBase = ((2 * x + 1) * Math.PI) / 16
+				const val =
+					t0 * 0.3535533905932738 +
+					0.5 *
+						(t1 * Math.cos(angleBase) +
+							t2 * Math.cos(2 * angleBase) +
+							t3 * Math.cos(3 * angleBase) +
+							t4 * Math.cos(4 * angleBase) +
+							t5 * Math.cos(5 * angleBase) +
+							t6 * Math.cos(6 * angleBase) +
+							t7 * Math.cos(7 * angleBase))
+				const clamped = Math.max(0, Math.min(255, Math.round(val + 128)))
+				out[dstOff + x] = clamped
+			}
+		}
 	}
 }

@@ -1,4 +1,5 @@
 import type { PDFHTTPSourceOptions, PDFSourceInterface } from '../types.js'
+import { isFunction } from '@orkestrel/contract'
 import { PDF_PIECE_LIMIT } from '../constants.js'
 import { PDFError } from '../errors.js'
 import {
@@ -11,9 +12,11 @@ import {
 	quotePDFFaultText,
 	readPDFResponseBytes,
 	renderPDFRangeResponse,
+	renderPDFReceivedValue,
 	requestPDFRange,
 } from '../helpers.js'
 import { parsePDFRangeResponse } from '../parsers.js'
+import { isPDFHeaderRecord } from '../validators.js'
 
 /**
  * Reads a remote PDF over HTTP using bounded `Range` byte requests.
@@ -46,11 +49,24 @@ export class PDFHTTPSource implements PDFSourceInterface {
 		const { size, piece = PDF_PIECE_LIMIT } = options
 		checkPDFSourceSize(size, 'An HTTP source')
 		checkPDFSourcePiece(piece, 'An HTTP source')
+		const { headers, fetch = globalThis.fetch } = options
+		if (headers !== undefined && !isPDFHeaderRecord(headers)) {
+			throw new PDFError(
+				`An HTTP source needs headers to be a plain record of string values; it received ${renderPDFReceivedValue(headers)}.`,
+				{ code: 'SOURCE', context: { key: 'headers' } },
+			)
+		}
+		if (!isFunction(fetch)) {
+			throw new PDFError(
+				`An HTTP source needs fetch to be a function; it received ${renderPDFReceivedValue(fetch)}.`,
+				{ code: 'SOURCE', context: { key: 'fetch' } },
+			)
+		}
 		this.#url = String(url)
 		this.#size = size
 		this.#piece = piece
-		this.#headers = options.headers
-		this.#fetch = options.fetch ?? globalThis.fetch
+		this.#headers = headers === undefined ? undefined : Object.freeze({ ...headers })
+		this.#fetch = fetch
 	}
 
 	/** Holds the total byte length of the remote PDF. */

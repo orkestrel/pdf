@@ -1,4 +1,4 @@
-import { openPDF, PDFPage } from '@src/core'
+import { createPDFDocument, PDFPage } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildClassicPDF, buildPDFStreamObject, encodeASCIIBytes } from '../../../setup.js'
 
@@ -19,7 +19,7 @@ describe('PDFPage', () => {
 			],
 			1,
 		)
-		const doc = await openPDF(pdf)
+		const doc = await createPDFDocument(pdf)
 		const page = await doc.page(0)
 		expect(page).toBeInstanceOf(PDFPage)
 		expect(page.document).toBe(doc)
@@ -29,7 +29,7 @@ describe('PDFPage', () => {
 		expect(new TextDecoder().decode(await page.contents())).toBe('q\nQ')
 	})
 
-	it('rejects pages exceeding maxObjectsPerPage', async () => {
+	it('rejects pages exceeding the per-page content stream cap', async () => {
 		const pdf = buildClassicPDF(
 			[
 				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
@@ -45,7 +45,7 @@ describe('PDFPage', () => {
 			],
 			1,
 		)
-		const doc = await openPDF(pdf, { limits: { maxObjectsPerPage: 1 } })
+		const doc = await createPDFDocument(pdf, { limits: { objects: 1 } })
 		const page = await doc.page(0)
 		await expect(page.contents()).rejects.toMatchObject({ code: 'LIMIT' })
 	})

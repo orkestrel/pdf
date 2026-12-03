@@ -1,6 +1,6 @@
-import type { PDFSourceInput } from '@src/core'
+import type { PDFObject, PDFSourceInput, PDFStream } from '@src/core'
 import { encodeUTF8 } from '@orkestrel/codec'
-import { inflateZlib, openPDF } from '@src/core'
+import { createPDFDocument, PDF_DEFAULT_LIMITS, PDFInflater } from '@src/core'
 
 export interface PDFFixtureObject {
 	readonly id: number
@@ -321,8 +321,24 @@ export function createRangeFetchStub(options: RangeFetchStubOptions): typeof fet
 	}
 }
 
+/** Builds a stream whose `/Filter` is the named filter and whose `/DecodeParms` holds `parms`. */
+export function buildFilteredStream(
+	filter: string,
+	raw: Uint8Array,
+	parms?: ReadonlyMap<string, PDFObject>,
+): PDFStream {
+	return {
+		category: 'stream',
+		dictionary: new Map<string, PDFObject>([
+			['Filter', { category: 'name', value: filter }],
+			...(parms !== undefined ? [['DecodeParms', parms] as const] : []),
+		]),
+		raw: new Uint8Array(raw),
+	}
+}
+
 export async function readPDFTextSample(source: PDFSourceInput): Promise<string> {
-	const doc = await openPDF(source)
+	const doc = await createPDFDocument(source)
 	const page = await doc.page(0)
 	return new TextDecoder().decode(await page.contents())
 }
@@ -652,7 +668,11 @@ export function decodeRGB24PNGForTest(png: Uint8Array): {
 		pos += 12 + len
 		if (tag === 'IEND') break
 	}
-	const raw = inflateZlib(joinPDFBytes(idatParts), { maxRatio: 10_000 })
+	const raw = new PDFInflater({ ...PDF_DEFAULT_LIMITS.stream, ratio: 10_000 }).decode({
+		category: 'stream',
+		dictionary: new Map([['Filter', { category: 'name', value: 'FlateDecode' }]]),
+		raw: new Uint8Array(joinPDFBytes(idatParts)),
+	})
 	const stride = width * 3
 	const pixels = new Uint8Array(height * stride)
 	for (let y = 0; y < height; y += 1) {

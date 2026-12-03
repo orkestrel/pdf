@@ -1,4 +1,4 @@
-import { decodePDFJPEG, PDFJPEGDecoder } from '@src/core'
+import { PDFJPEGDecoder } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildMinimalGrayJPEG, captureThrown } from '../../../setup.js'
 
@@ -11,7 +11,6 @@ describe('PDFJPEGDecoder', () => {
 		expect(decoded.height).toBe(8)
 		expect(decoded.rgb.length).toBe(8 * 8 * 3)
 		expect(decoded.rgb[0]).toBe(128)
-		expect(decodePDFJPEG(jpeg)).toStrictEqual(decoded)
 	})
 
 	it('throws FORMAT when SOI marker or frame header is missing', () => {

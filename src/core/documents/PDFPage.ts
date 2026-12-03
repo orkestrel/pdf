@@ -5,7 +5,7 @@ import type {
 	PDFLimits,
 	PDFObject,
 	PDFPageInterface,
-	PDFPageState,
+	PDFPageOptions,
 	PDFRef,
 	PDFStream,
 } from '../types.js'
@@ -34,22 +34,21 @@ export class PDFPage implements PDFPageInterface {
 	readonly #limits: PDFLimits
 
 	/**
-	 * Creates a page handle from resolved page-tree metadata and its owning document.
+	 * Creates a page handle over its owning document and resolved page-tree metadata.
 	 *
-	 * @param state - Resolved page geometry, reference, and dictionary
 	 * @param document - Owning document used to lazily resolve indirect resources and streams
-	 * @param limits - Document safety limits enforced during content resolution
+	 * @param options - Resolved page geometry, reference, dictionary, inherited resources, and safety caps
 	 */
-	constructor(state: PDFPageState, document: PDFDocumentInterface, limits: PDFLimits) {
-		this.#index = state.index
-		this.#reference = state.reference
-		this.#mediaBox = state.mediaBox
-		this.#cropBox = state.cropBox
-		this.#rotate = state.rotate
-		this.#dictionary = state.dictionary
-		this.#inheritedResources = state.inheritedResources
+	constructor(document: PDFDocumentInterface, options: PDFPageOptions) {
+		this.#index = options.index
+		this.#reference = options.reference
+		this.#mediaBox = options.mediaBox
+		this.#cropBox = options.cropBox
+		this.#rotate = options.rotate
+		this.#dictionary = options.dictionary
+		this.#inheritedResources = options.resources
 		this.#document = document
-		this.#limits = limits
+		this.#limits = options.limits
 	}
 
 	/** Holds the zero-based page index. */
@@ -142,9 +141,9 @@ export class PDFPage implements PDFPageInterface {
 		const items: readonly PDFObject[] = Array.isArray(resolvedEntry)
 			? resolvedEntry
 			: [resolvedEntry]
-		if (items.length > this.#limits.maxObjectsPerPage) {
+		if (items.length > this.#limits.objects) {
 			throw new PDFError(
-				`Page ${this.number} references ${items.length} /Contents objects, exceeding limit ${this.#limits.maxObjectsPerPage}.`,
+				`Page ${this.number} references ${items.length} /Contents objects, exceeding limit ${this.#limits.objects}.`,
 				{ code: 'LIMIT', context: { page: this.number, count: items.length } },
 			)
 		}
@@ -154,9 +153,9 @@ export class PDFPage implements PDFPageInterface {
 			if (stream === undefined) continue
 			decodedParts.push(this.#document.decode(stream))
 			const runningBytes = decodedParts.reduce((sum, part) => sum + part.length, 0)
-			if (runningBytes > this.#limits.maxStreamBytes) {
+			if (runningBytes > this.#limits.stream.bytes) {
 				throw new PDFError(
-					`Page ${this.number} decoded /Contents exceeded ${this.#limits.maxStreamBytes} bytes.`,
+					`Page ${this.number} decoded /Contents exceeded ${this.#limits.stream.bytes} bytes.`,
 					{ code: 'LIMIT', context: { page: this.number, bytes: runningBytes } },
 				)
 			}
@@ -164,9 +163,9 @@ export class PDFPage implements PDFPageInterface {
 		if (decodedParts.length === 0) return new Uint8Array(0)
 		if (decodedParts.length === 1) return decodedParts[0] ?? new Uint8Array(0)
 		const total = decodedParts.reduce((sum, part) => sum + part.length + 1, -1)
-		if (total > this.#limits.maxStreamBytes) {
+		if (total > this.#limits.stream.bytes) {
 			throw new PDFError(
-				`Page ${this.number} concatenated /Contents exceeded ${this.#limits.maxStreamBytes} bytes.`,
+				`Page ${this.number} concatenated /Contents exceeded ${this.#limits.stream.bytes} bytes.`,
 				{ code: 'LIMIT', context: { page: this.number, bytes: total } },
 			)
 		}

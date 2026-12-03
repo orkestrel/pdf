@@ -1,5 +1,8 @@
-import type { PDFSourceInterface } from '@src/core'
-import type { PDFFileHandleInterface, PDFFileSourceOptions } from '../types.js'
+import type {
+	PDFFileHandleInterface,
+	PDFFileSourceInterface,
+	PDFFileSourceOptions,
+} from '../types.js'
 import {
 	buildPDFSourceError,
 	checkPDFRead,
@@ -15,8 +18,9 @@ import {
  * Reads a local PDF file in Node using positioned `FileHandle.read` calls without loading the whole file.
  *
  * @remarks
- * Holds an open `FileHandle` across reads for low-overhead random access and exposes {@link close}
- * to release the descriptor. Construct through {@link createPDFFileSource}.
+ * Holds an open `FileHandle` across reads for low-overhead random access and exposes
+ * {@link PDFFileSource.destroy} to release the descriptor. Construct through
+ * {@link createPDFFileSource}.
  *
  * @example
  * ```ts
@@ -24,15 +28,15 @@ import {
  * try {
  *   const header = await source.read(0, 8)
  * } finally {
- *   await source.close()
+ *   await source.destroy()
  * }
  * ```
  */
-export class PDFFileSource implements PDFSourceInterface {
+export class PDFFileSource implements PDFFileSourceInterface {
 	readonly #handle: PDFFileHandleInterface
 	readonly #size: number
 	readonly #piece: number
-	#closed = false
+	#destroyed = false
 
 	/**
 	 * Creates a positioned file source over an opened `FileHandle`.
@@ -54,9 +58,9 @@ export class PDFFileSource implements PDFSourceInterface {
 		return this.#size
 	}
 
-	/** Reports whether {@link close} has been called on this source. */
-	get closed(): boolean {
-		return this.#closed
+	/** Indicates whether {@link PDFFileSource.destroy} released the file handle. */
+	get destroyed(): boolean {
+		return this.#destroyed
 	}
 
 	/**
@@ -72,8 +76,8 @@ export class PDFFileSource implements PDFSourceInterface {
 		length: number,
 		signal?: AbortSignal,
 	): Promise<Uint8Array<ArrayBuffer>> {
-		if (this.#closed) {
-			throw new PDFError('Cannot read from a closed PDF file source.', { code: 'SOURCE' })
+		if (this.#destroyed) {
+			throw new PDFError('Cannot read from a destroyed PDF file source.', { code: 'STATE' })
 		}
 		checkPDFRead(offset, length, this.#size)
 		checkPDFSignal(signal, 'The read')
@@ -103,11 +107,11 @@ export class PDFFileSource implements PDFSourceInterface {
 	}
 
 	/**
-	 * Closes the underlying `FileHandle`. Calling `close` more than once is a no-op.
+	 * Releases the underlying `FileHandle`; repeated calls do nothing.
 	 */
-	async close(): Promise<void> {
-		if (this.#closed) return
-		this.#closed = true
+	async destroy(): Promise<void> {
+		if (this.#destroyed) return
+		this.#destroyed = true
 		await this.#handle.close()
 	}
 }

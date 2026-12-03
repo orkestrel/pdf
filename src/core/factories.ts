@@ -1,15 +1,27 @@
-import type { PDFHTTPSourceInput } from './types.js'
+import type {
+	PDFDocumentOptions,
+	PDFHTTPSourceInput,
+	PDFPageInterface,
+	PDFRenderOptions,
+	PDFSourceInput,
+} from './types.js'
+import { PDF_DEFAULT_STRIP_ROWS } from './constants.js'
+import { PDFDocument } from './documents/PDFDocument.js'
 import { PDFError } from './errors.js'
 import {
 	buildPDFRangeHeaders,
 	checkPDFSignal,
 	quotePDFFaultText,
 	renderPDFRangeResponse,
+	renderPDFReceivedValue,
 	requestPDFRange,
+	resolvePDFRenderDimensions,
 } from './helpers.js'
 import { parsePDFRangeResponse } from './parsers.js'
+import { PDFPageRenderer } from './renderers/PDFPageRenderer.js'
 import { PDFHTTPSource } from './sources/PDFHTTPSource.js'
 import { PDFMemorySource } from './sources/PDFMemorySource.js'
+import { isPDFPositiveInteger } from './validators.js'
 
 /**
  * Creates a random-access {@link PDFMemorySource} over an in-memory PDF byte array.
@@ -69,4 +81,69 @@ export async function createPDFHTTPSource(
 		)
 	}
 	return new PDFHTTPSource(url, { ...request, size: range[2] })
+}
+
+/**
+ * Creates and opens a random-access PDF document over bytes or a {@link PDFSourceInterface}.
+ *
+ * @remarks
+ * Validates the `%PDF-` header, scans the trailing 64 KiB for `startxref`, walks `/Prev` chains with
+ * cycle and hop-cap protection, refuses `/Encrypt` dictionaries with `ENCRYPTED`, and reads `/Root`
+ * and the `/Pages` count without loading unrelated pages or streams.
+ *
+ * @param source - PDF byte array or random-access byte source
+ * @param options - Optional safety cap overrides and abort signal
+ * @returns The opened document, ready for lazy page and object reads
+ * @throws {@link PDFError} With `FORMAT`, `LIMIT`, `CYCLE`, `ENCRYPTED`, `ABORT`, or `SOURCE` on failure
+ *
+ * @example
+ * ```ts
+ * const document = await createPDFDocument(bytes)
+ * const page = await document.page(0)
+ * ```
+ */
+export async function createPDFDocument(
+	source: PDFSourceInput,
+	options?: PDFDocumentOptions,
+): Promise<PDFDocument> {
+	const document = new PDFDocument(
+		source instanceof Uint8Array ? new PDFMemorySource(source) : source,
+		options,
+	)
+	await document.open()
+	return document
+}
+
+/**
+ * Creates a page renderer sized by the grid, DPI, or explicit pixel options.
+ *
+ * @remarks
+ * Without `align`, explicit `width` and `height` keep their exact pixel size and `dpi` scales the
+ * page; otherwise {@link computePDFGrid} aligns the raster to the vision token grid. `rows` sets the
+ * strip height. Default: `64`.
+ *
+ * @param page - Resolved page to render
+ * @param options - Optional sizing and strip height
+ * @returns A renderer whose `strips`, `render`, and `scan` read the page
+ * @throws {@link PDFError} With `FORMAT` when a size option or `rows` is invalid
+ *
+ * @example
+ * ```ts
+ * const renderer = createPDFPageRenderer(page, { preset: 'dense' })
+ * const raster = await renderer.render()
+ * ```
+ */
+export function createPDFPageRenderer(
+	page: PDFPageInterface,
+	options?: PDFRenderOptions,
+): PDFPageRenderer {
+	const rows = options?.rows ?? PDF_DEFAULT_STRIP_ROWS
+	if (!isPDFPositiveInteger(rows)) {
+		throw new PDFError(
+			`A page renderer needs rows to be a positive integer; it received ${renderPDFReceivedValue(rows)}.`,
+			{ code: 'FORMAT', context: { rows } },
+		)
+	}
+	const { width, height } = resolvePDFRenderDimensions(page.width, page.height, options)
+	return new PDFPageRenderer(page, { width, height, rows })
 }

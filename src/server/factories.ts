@@ -8,14 +8,14 @@ import { PDFFileSource } from './sources/PDFFileSource.js'
  *
  * @param path - Local filesystem path or `file:` URL
  * @param options - Optional piece size, custom `open` function, and abort signal
- * @returns Opened {@link PDFFileSource} whose {@link PDFFileSource.close} releases the descriptor
+ * @returns Opened {@link PDFFileSource} whose {@link PDFFileSource.destroy} releases the descriptor
  * @throws {@link PDFError} With `SOURCE` when the path is unreadable or not a regular file, or `ABORT` when aborted
  *
  * @example
  * ```ts
  * const source = await createPDFFileSource('document.pdf')
- * const doc = await openPDF(source)
- * await source.close()
+ * const document = await createPDFDocument(source)
+ * await source.destroy()
  * ```
  */
 export async function createPDFFileSource(

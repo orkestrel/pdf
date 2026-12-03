@@ -1,4 +1,4 @@
-import { createPDFHTTPSource, openPDF, PDFHTTPSource } from '@src/core'
+import { createPDFDocument, createPDFHTTPSource, PDFHTTPSource } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildSimpleBlankPDF, createRangeFetchStub } from '../../../setup.js'
 
@@ -11,7 +11,7 @@ describe('PDFHTTPSource', () => {
 		})
 		expect(source).toBeInstanceOf(PDFHTTPSource)
 		expect(source.size).toBe(pdf.length)
-		const doc = await openPDF(source)
+		const doc = await createPDFDocument(source)
 		expect(doc.count).toBe(1)
 		const page = await doc.page(0)
 		expect(new TextDecoder().decode(await page.contents())).toContain('HELLO-PDF')
@@ -42,5 +42,37 @@ describe('PDFHTTPSource', () => {
 			fetch: createRangeFetchStub({ bytes: pdf }),
 		})
 		await expect(ok.read(0, 8, AbortSignal.abort())).rejects.toMatchObject({ code: 'ABORT' })
+	})
+
+	it('refuses non-string headers and a non-function fetch, and owns a copy of the headers', async () => {
+		const pdf = buildSimpleBlankPDF()
+		expect(
+			() =>
+				new PDFHTTPSource('https://example.com/a.pdf', {
+					size: pdf.length,
+					headers: JSON.parse('{"retries":3}'),
+				}),
+		).toThrow(/headers/)
+		expect(
+			() =>
+				new PDFHTTPSource('https://example.com/a.pdf', {
+					size: pdf.length,
+					fetch: JSON.parse('"not a function"'),
+				}),
+		).toThrow(/fetch/)
+		const headers: Record<string, string> = { authorization: 'Bearer one' }
+		const seen: string[] = []
+		const stub = createRangeFetchStub({ bytes: pdf })
+		const source = new PDFHTTPSource('https://example.com/a.pdf', {
+			size: pdf.length,
+			headers,
+			fetch: (input, init) => {
+				seen.push(new Headers(init?.headers).get('authorization') ?? '')
+				return stub(input, init)
+			},
+		})
+		headers.authorization = 'Bearer two'
+		await source.read(0, 4)
+		expect(seen).toStrictEqual(['Bearer one'])
 	})
 })

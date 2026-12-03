@@ -2,40 +2,50 @@ import * as entry from '@src/core'
 import { describe, expect, it } from 'vitest'
 
 describe('src core entry', () => {
-	it('exports the core PDF sources, decoders, errors, and openPDF API', () => {
+	it('exports the core sources, document, renderer, decoders, errors, and factories', () => {
 		expect(Object.keys(entry)).toEqual(
 			expect.arrayContaining([
-				'DEFAULT_PDF_LIMITS',
+				'PDF_DEFAULT_LIMITS',
 				'PDF_ERROR_CODES',
 				'PDFError',
 				'isPDFError',
 				'PDFMemorySource',
 				'PDFHTTPSource',
 				'PDFMeteredSource',
+				'PDFInflater',
+				'PDFFontProgram',
 				'PDFDocument',
 				'PDFPage',
 				'PDFJPEGDecoder',
 				'PDFPageRenderer',
 				'createPDFMemorySource',
 				'createPDFHTTPSource',
-				'openPDF',
-				'inflateZlib',
-				'inflatePDFRaw',
-				'decodeASCIIHex',
-				'decodeASCII85',
-				'decodeLZW',
-				'applyPNGPredictor',
-				'applyTIFFPredictor',
-				'decodePDFStream',
+				'createPDFDocument',
+				'createPDFPageRenderer',
 				'computePDFGrid',
-				'computePDFPageTransform',
-				'computePDFCRC32',
 				'encodePDFPNG',
-				'decodePDFJPEG',
-				'extractPDFScannedImage',
-				'streamPDFStrips',
-				'renderPDFPage',
+				'resolvePDFLimits',
 			]),
 		)
+	})
+
+	it('keeps engine internals and removed wrappers off the barrel', () => {
+		const names = Object.keys(entry)
+		for (const removed of [
+			'openPDF',
+			'renderPDFPage',
+			'streamPDFStrips',
+			'extractPDFScannedImage',
+			'decodePDFJPEG',
+			'decodePDFStream',
+			'inflateZlib',
+			'decodeLZW',
+			'parseXRefTable',
+			'parsePDFTrueTypeFont',
+			'strokePDFContours',
+			'DEFAULT_PDF_LIMITS',
+		]) {
+			expect(names).not.toContain(removed)
+		}
 	})
 })

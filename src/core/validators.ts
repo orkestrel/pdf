@@ -14,6 +14,8 @@ import {
 	isFunction,
 	isNull,
 	isObject,
+	isRecord,
+	isSafeInteger,
 	isString,
 	isUint8Array,
 } from '@orkestrel/contract'
@@ -31,7 +33,7 @@ import {
  * ```
  */
 export function isPDFNonNegativeInteger(value: unknown): value is number {
-	return isFiniteNumber(value) && Number.isSafeInteger(value) && value >= 0
+	return isSafeInteger(value) && value >= 0
 }
 
 /**
@@ -47,7 +49,39 @@ export function isPDFNonNegativeInteger(value: unknown): value is number {
  * ```
  */
 export function isPDFPositiveInteger(value: unknown): value is number {
-	return isFiniteNumber(value) && Number.isSafeInteger(value) && value > 0
+	return isSafeInteger(value) && value > 0
+}
+
+/**
+ * Checks whether an unknown value is a positive finite number.
+ *
+ * @param value - Value to inspect
+ * @returns True if the value is a finite number above zero; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPDFPositiveNumber(0.5) // true
+ * isPDFPositiveNumber(Number.POSITIVE_INFINITY) // false
+ * ```
+ */
+export function isPDFPositiveNumber(value: unknown): value is number {
+	return isFiniteNumber(value) && value > 0
+}
+
+/**
+ * Checks whether an unknown value is a plain record whose every value is a string, as HTTP headers are.
+ *
+ * @param value - Value to inspect
+ * @returns True if the value is a plain record of string values; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPDFHeaderRecord({ authorization: 'Bearer token' }) // true
+ * isPDFHeaderRecord({ retries: 3 }) // false
+ * ```
+ */
+export function isPDFHeaderRecord(value: unknown): value is Readonly<Record<string, string>> {
+	return holds(() => isRecord(value) && Object.values(value).every((entry) => isString(entry)))
 }
 
 /**
@@ -148,7 +182,7 @@ export function isPDFDict(value: unknown): value is PDFDict {
  *
  * @example
  * ```ts
- * isPDFStream({ category: 'stream', dict: new Map(), raw: new Uint8Array(0) }) // true
+ * isPDFStream({ category: 'stream', dictionary: new Map(), raw: new Uint8Array(0) }) // true
  * isPDFStream(new Map()) // false
  * ```
  */
@@ -158,8 +192,8 @@ export function isPDFStream(value: unknown): value is PDFStream {
 			isObject(value) &&
 			'category' in value &&
 			value.category === 'stream' &&
-			'dict' in value &&
-			isPDFDict(value.dict) &&
+			'dictionary' in value &&
+			isPDFDict(value.dictionary) &&
 			'raw' in value &&
 			isUint8Array(value.raw),
 	)
@@ -226,7 +260,7 @@ export function isPDFObject(value: unknown, depth = 0): value is PDFObject {
 		}
 		if (isPDFName(value) || isPDFRef(value)) return true
 		if (isPDFStream(value)) {
-			for (const entry of value.dict.values()) {
+			for (const entry of value.dictionary.values()) {
 				if (!isPDFObject(entry, depth + 1)) return false
 			}
 			return true

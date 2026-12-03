@@ -1,4 +1,4 @@
-import { createPDFHTTPSource, openPDF } from '@src/core'
+import { createPDFDocument, createPDFHTTPSource } from '@src/core'
 import { createPDFFileSource, PDFFileSource } from '@src/server'
 import { createScratch } from '@orkestrel/test/server'
 import { writeFileSync } from 'node:fs'
@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 import { buildLargeMultiPagePDF, startRangeFixtureServer } from '../../../setupServer.js'
 
 describe('PDFFileSource', () => {
-	it('reads positioned ranges selectively under 10% of a large multi-page PDF and closes cleanly', async () => {
+	it('reads positioned ranges selectively under 10% of a large multi-page PDF and destroys cleanly', async () => {
 		const scratch = createScratch({ prefix: 'pdf-file-source-' })
 		const pdfPath = join(scratch.path, 'large.pdf')
 		const bytes = buildLargeMultiPagePDF(50, 98_304)
@@ -16,8 +16,8 @@ describe('PDFFileSource', () => {
 		try {
 			expect(source).toBeInstanceOf(PDFFileSource)
 			expect(source.size).toBe(bytes.length)
-			expect(source.closed).toBe(false)
-			const doc = await openPDF(source)
+			expect(source.destroyed).toBe(false)
+			const doc = await createPDFDocument(source)
 			expect(doc.count).toBe(50)
 			const p1 = await doc.page(0)
 			const p1Text = new TextDecoder().decode(await p1.contents())
@@ -29,10 +29,10 @@ describe('PDFFileSource', () => {
 			expect(p50Text).toContain('PAGE-50-OF-50')
 			expect(doc.reads.fraction).toBeLessThanOrEqual(0.1)
 		} finally {
-			await source.close()
-			expect(source.closed).toBe(true)
-			await source.close()
-			await expect(source.read(0, 4)).rejects.toMatchObject({ code: 'SOURCE' })
+			await source.destroy()
+			expect(source.destroyed).toBe(true)
+			await source.destroy()
+			await expect(source.read(0, 4)).rejects.toMatchObject({ code: 'STATE' })
 			scratch.destroy()
 		}
 	})
@@ -55,7 +55,7 @@ describe('PDFFileSource', () => {
 					code: 'ABORT',
 				})
 			} finally {
-				await source.close()
+				await source.destroy()
 			}
 		} finally {
 			scratch.destroy()
@@ -67,7 +67,7 @@ describe('PDFFileSource', () => {
 		const server = await startRangeFixtureServer(pdf)
 		try {
 			const source = await createPDFHTTPSource(server.url)
-			const doc = await openPDF(source)
+			const doc = await createPDFDocument(source)
 			const last = await doc.page(29)
 			expect(new TextDecoder().decode(await last.contents())).toContain('PAGE-30-OF-30')
 			expect(doc.reads.fraction).toBeLessThanOrEqual(0.1)

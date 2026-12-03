@@ -1,5 +1,5 @@
 import { createPDFBlobSource, PDFBlobSource } from '@src/browser'
-import { openPDF } from '@src/core'
+import { createPDFDocument } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildObjStmPDF, buildSimpleBlankPDF } from '../../../setup.js'
 
@@ -12,13 +12,13 @@ describe('PDFBlobSource', () => {
 		expect(source.size).toBe(pdf.length)
 		expect(new TextDecoder().decode(await source.read(0, 8))).toBe('%PDF-1.4')
 
-		const doc = await openPDF(source)
+		const doc = await createPDFDocument(source)
 		expect(doc.count).toBe(1)
 		const page = await doc.page(0)
 		expect(new TextDecoder().decode(await page.contents())).toContain('HELLO-PDF')
 
 		const objStmBlob = new Blob([buildObjStmPDF()])
-		const objStmDoc = await openPDF(createPDFBlobSource(objStmBlob))
+		const objStmDoc = await createPDFDocument(createPDFBlobSource(objStmBlob))
 		const objStmPage = await objStmDoc.page(0)
 		expect(objStmPage.width).toBe(400)
 		expect(objStmPage.height).toBe(500)

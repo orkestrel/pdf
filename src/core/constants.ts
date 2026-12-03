@@ -1,4 +1,4 @@
-import type { PDFLimits } from './types.js'
+import type { PDFGridPreset, PDFLimits } from './types.js'
 
 /**
  * Lists the failure condition codes raised by {@link PDFError}.
@@ -16,6 +16,7 @@ export const PDF_ERROR_CODES = Object.freeze([
 	'UNSUPPORTED',
 	'ABORT',
 	'SOURCE',
+	'STATE',
 ] as const)
 
 /**
@@ -93,118 +94,26 @@ export const PDF_XREF_WINDOW_BYTES = 4096
  *
  * @example
  * ```ts
- * PDF_OBJSTM_CACHE_LIMIT // 32
+ * PDF_OBJECT_STREAM_CACHE_LIMIT // 32
  * ```
  */
-export const PDF_OBJSTM_CACHE_LIMIT = 32
+export const PDF_OBJECT_STREAM_CACHE_LIMIT = 32
 
 /**
- * Defaults the maximum decoded stream size cap to 64 MiB.
+ * Holds the default safety caps applied when opening, parsing, and decoding PDF files.
  *
  * @example
  * ```ts
- * PDF_DEFAULT_MAX_STREAM_BYTES // 67108864
+ * PDF_DEFAULT_LIMITS.stream.bytes // 67108864
  * ```
  */
-export const PDF_DEFAULT_MAX_STREAM_BYTES = 64 * 1024 * 1024
-
-/**
- * Defaults the maximum stream decompression expansion ratio above the floor allowance.
- *
- * @example
- * ```ts
- * PDF_DEFAULT_MAX_EXPANSION_RATIO // 100
- * ```
- */
-export const PDF_DEFAULT_MAX_EXPANSION_RATIO = 100
-
-/**
- * Defaults the small-stream byte floor below which expansion ratio checks do not reject.
- *
- * @example
- * ```ts
- * PDF_DEFAULT_RATIO_FLOOR // 262144
- * ```
- */
-export const PDF_DEFAULT_RATIO_FLOOR = 262_144
-
-/**
- * Defaults the maximum number of `/Prev` cross-reference hops followed while opening a document.
- *
- * @example
- * ```ts
- * PDF_DEFAULT_MAX_PREV_HOPS // 256
- * ```
- */
-export const PDF_DEFAULT_MAX_PREV_HOPS = 256
-
-/**
- * Defaults the maximum `/Pages` tree nesting depth allowed during traversal.
- *
- * @example
- * ```ts
- * PDF_DEFAULT_MAX_PAGES_DEPTH // 64
- * ```
- */
-export const PDF_DEFAULT_MAX_PAGES_DEPTH = 64
-
-/**
- * Defaults the maximum array/dictionary syntactic nesting depth allowed during parsing.
- *
- * @example
- * ```ts
- * PDF_DEFAULT_MAX_OBJECT_DEPTH // 64
- * ```
- */
-export const PDF_DEFAULT_MAX_OBJECT_DEPTH = 64
-
-/**
- * Defaults the maximum `/MediaBox` and `/CropBox` width or height in points.
- *
- * @example
- * ```ts
- * PDF_DEFAULT_MAX_BOX_EXTENT // 20000
- * ```
- */
-export const PDF_DEFAULT_MAX_BOX_EXTENT = 20_000
-
-/**
- * Defaults the maximum number of content objects/streams resolved per page.
- *
- * @example
- * ```ts
- * PDF_DEFAULT_MAX_OBJECTS_PER_PAGE // 10000
- * ```
- */
-export const PDF_DEFAULT_MAX_OBJECTS_PER_PAGE = 10_000
-
-/**
- * Defaults the maximum number of indirect objects held in the document LRU cache.
- *
- * @example
- * ```ts
- * PDF_DEFAULT_MAX_CACHE_ENTRIES // 256
- * ```
- */
-export const PDF_DEFAULT_MAX_CACHE_ENTRIES = 256
-
-/**
- * Holds the default hard safety caps applied when opening, parsing, and decoding PDF files.
- *
- * @example
- * ```ts
- * DEFAULT_PDF_LIMITS.maxStreamBytes // 67108864
- * ```
- */
-export const DEFAULT_PDF_LIMITS: PDFLimits = Object.freeze({
-	maxStreamBytes: PDF_DEFAULT_MAX_STREAM_BYTES,
-	maxExpansionRatio: PDF_DEFAULT_MAX_EXPANSION_RATIO,
-	maxPrevHops: PDF_DEFAULT_MAX_PREV_HOPS,
-	maxPagesDepth: PDF_DEFAULT_MAX_PAGES_DEPTH,
-	maxObjectDepth: PDF_DEFAULT_MAX_OBJECT_DEPTH,
-	maxBoxExtent: PDF_DEFAULT_MAX_BOX_EXTENT,
-	maxObjectsPerPage: PDF_DEFAULT_MAX_OBJECTS_PER_PAGE,
-	maxCacheEntries: PDF_DEFAULT_MAX_CACHE_ENTRIES,
+export const PDF_DEFAULT_LIMITS: PDFLimits = Object.freeze({
+	stream: Object.freeze({ bytes: 64 * 1024 * 1024, ratio: 100, floor: 262_144 }),
+	hops: 256,
+	depth: Object.freeze({ pages: 64, objects: 64 }),
+	extent: 20_000,
+	objects: 10_000,
+	cache: 256,
 })
 
 /**
@@ -336,12 +245,11 @@ export const PDF_FIXED_DISTANCE_LENGTHS: readonly number[] = Object.freeze(
  * PDF_GRID_PRESET_TOKENS.balanced // 512
  * ```
  */
-export const PDF_GRID_PRESET_TOKENS: Readonly<Record<'fast' | 'balanced' | 'dense', number>> =
-	Object.freeze({
-		fast: 300,
-		balanced: 512,
-		dense: 1008,
-	})
+export const PDF_GRID_PRESET_TOKENS: Readonly<Record<PDFGridPreset, number>> = Object.freeze({
+	fast: 300,
+	balanced: 512,
+	dense: 1008,
+})
 
 /**
  * Defaults the Qwen3.5 pixel grid alignment multiple to 32 pixels.
@@ -371,13 +279,16 @@ export const PDF_DEFAULT_STRIP_ROWS = 64
  * PDF_CRC32_TABLE.length // 256
  * ```
  */
-export const PDF_CRC32_TABLE: Uint32Array = Uint32Array.from({ length: 256 }, (_, byte) => {
-	let crc = byte
-	for (let bit = 0; bit < 8; bit += 1) {
-		crc = (crc & 1) !== 0 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1
-	}
-	return crc >>> 0
-})
+export const PDF_CRC32_TABLE: readonly number[] = Object.freeze(
+	Array.from(
+		{ length: 256 },
+		(_, byte) =>
+			Array.from({ length: 8 }).reduce<number>(
+				(crc) => ((crc & 1) !== 0 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1),
+				byte,
+			) >>> 0,
+	),
+)
 
 /**
  * Maps JPEG 8x8 zigzag indices to natural row-major 8x8 block positions.
@@ -581,370 +492,360 @@ export const PDF_MACROMAN_UNICODE: readonly number[] = Object.freeze([
  *
  * @example
  * ```ts
- * PDF_STANDARD_ENCODING_NAMES[65] // 'A'
+ * PDF_STANDARD_ENCODING_NAMES.find(([code]) => code === 65)?.[1] // 'A'
  * ```
  */
-export const PDF_STANDARD_ENCODING_NAMES: ReadonlyMap<number, string> = new Map<number, string>([
-	[32, 'space'],
-	[33, 'exclam'],
-	[34, 'quotedbl'],
-	[35, 'numbersign'],
-	[36, 'dollar'],
-	[37, 'percent'],
-	[38, 'ampersand'],
-	[39, 'quoteright'],
-	[40, 'parenleft'],
-	[41, 'parenright'],
-	[42, 'asterisk'],
-	[43, 'plus'],
-	[44, 'comma'],
-	[45, 'hyphen'],
-	[46, 'period'],
-	[47, 'slash'],
-	[48, 'zero'],
-	[49, 'one'],
-	[50, 'two'],
-	[51, 'three'],
-	[52, 'four'],
-	[53, 'five'],
-	[54, 'six'],
-	[55, 'seven'],
-	[56, 'eight'],
-	[57, 'nine'],
-	[58, 'colon'],
-	[59, 'semicolon'],
-	[60, 'less'],
-	[61, 'equal'],
-	[62, 'greater'],
-	[63, 'question'],
-	[64, 'at'],
-	[65, 'A'],
-	[66, 'B'],
-	[67, 'C'],
-	[68, 'D'],
-	[69, 'E'],
-	[70, 'F'],
-	[71, 'G'],
-	[72, 'H'],
-	[73, 'I'],
-	[74, 'J'],
-	[75, 'K'],
-	[76, 'L'],
-	[77, 'M'],
-	[78, 'N'],
-	[79, 'O'],
-	[80, 'P'],
-	[81, 'Q'],
-	[82, 'R'],
-	[83, 'S'],
-	[84, 'T'],
-	[85, 'U'],
-	[86, 'V'],
-	[87, 'W'],
-	[88, 'X'],
-	[89, 'Y'],
-	[90, 'Z'],
-	[91, 'bracketleft'],
-	[92, 'backslash'],
-	[93, 'bracketright'],
-	[94, 'asciicircum'],
-	[95, 'underscore'],
-	[96, 'quoteleft'],
-	[97, 'a'],
-	[98, 'b'],
-	[99, 'c'],
-	[100, 'd'],
-	[101, 'e'],
-	[102, 'f'],
-	[103, 'g'],
-	[104, 'h'],
-	[105, 'i'],
-	[106, 'j'],
-	[107, 'k'],
-	[108, 'l'],
-	[109, 'm'],
-	[110, 'n'],
-	[111, 'o'],
-	[112, 'p'],
-	[113, 'q'],
-	[114, 'r'],
-	[115, 's'],
-	[116, 't'],
-	[117, 'u'],
-	[118, 'v'],
-	[119, 'w'],
-	[120, 'x'],
-	[121, 'y'],
-	[122, 'z'],
-	[123, 'braceleft'],
-	[124, 'bar'],
-	[125, 'braceright'],
-	[126, 'asciitilde'],
-	[161, 'exclamdown'],
-	[162, 'cent'],
-	[163, 'sterling'],
-	[164, 'fraction'],
-	[165, 'yen'],
-	[166, 'florin'],
-	[167, 'section'],
-	[168, 'currency'],
-	[169, 'quotesingle'],
-	[170, 'quotedblleft'],
-	[171, 'guillemotleft'],
-	[172, 'guilsinglleft'],
-	[173, 'guilsinglright'],
-	[174, 'fi'],
-	[175, 'fl'],
-	[177, 'endash'],
-	[178, 'dagger'],
-	[179, 'daggerdbl'],
-	[180, 'periodcentered'],
-	[182, 'paragraph'],
-	[183, 'bullet'],
-	[184, 'quotesinglbase'],
-	[185, 'quotedblbase'],
-	[186, 'quotedblright'],
-	[187, 'guillemotright'],
-	[188, 'ellipsis'],
-	[189, 'perthousand'],
-	[191, 'questiondown'],
-	[193, 'grave'],
-	[194, 'acute'],
-	[195, 'circumflex'],
-	[196, 'tilde'],
-	[197, 'macron'],
-	[198, 'breve'],
-	[199, 'dotaccent'],
-	[200, 'dieresis'],
-	[202, 'ring'],
-	[203, 'cedilla'],
-	[205, 'hungarumlaut'],
-	[206, 'ogonek'],
-	[207, 'caron'],
-	[208, 'emdash'],
-	[225, 'AE'],
-	[227, 'ordfeminine'],
-	[232, 'Lslash'],
-	[233, 'Oslash'],
-	[234, 'OE'],
-	[235, 'ordmasculine'],
-	[241, 'ae'],
-	[245, 'dotlessi'],
-	[248, 'lslash'],
-	[249, 'oslash'],
-	[250, 'oe'],
-	[251, 'germandbls'],
-])
+export const PDF_STANDARD_ENCODING_NAMES: ReadonlyArray<readonly [code: number, name: string]> =
+	Object.freeze([
+		[32, 'space'],
+		[33, 'exclam'],
+		[34, 'quotedbl'],
+		[35, 'numbersign'],
+		[36, 'dollar'],
+		[37, 'percent'],
+		[38, 'ampersand'],
+		[39, 'quoteright'],
+		[40, 'parenleft'],
+		[41, 'parenright'],
+		[42, 'asterisk'],
+		[43, 'plus'],
+		[44, 'comma'],
+		[45, 'hyphen'],
+		[46, 'period'],
+		[47, 'slash'],
+		[48, 'zero'],
+		[49, 'one'],
+		[50, 'two'],
+		[51, 'three'],
+		[52, 'four'],
+		[53, 'five'],
+		[54, 'six'],
+		[55, 'seven'],
+		[56, 'eight'],
+		[57, 'nine'],
+		[58, 'colon'],
+		[59, 'semicolon'],
+		[60, 'less'],
+		[61, 'equal'],
+		[62, 'greater'],
+		[63, 'question'],
+		[64, 'at'],
+		[65, 'A'],
+		[66, 'B'],
+		[67, 'C'],
+		[68, 'D'],
+		[69, 'E'],
+		[70, 'F'],
+		[71, 'G'],
+		[72, 'H'],
+		[73, 'I'],
+		[74, 'J'],
+		[75, 'K'],
+		[76, 'L'],
+		[77, 'M'],
+		[78, 'N'],
+		[79, 'O'],
+		[80, 'P'],
+		[81, 'Q'],
+		[82, 'R'],
+		[83, 'S'],
+		[84, 'T'],
+		[85, 'U'],
+		[86, 'V'],
+		[87, 'W'],
+		[88, 'X'],
+		[89, 'Y'],
+		[90, 'Z'],
+		[91, 'bracketleft'],
+		[92, 'backslash'],
+		[93, 'bracketright'],
+		[94, 'asciicircum'],
+		[95, 'underscore'],
+		[96, 'quoteleft'],
+		[97, 'a'],
+		[98, 'b'],
+		[99, 'c'],
+		[100, 'd'],
+		[101, 'e'],
+		[102, 'f'],
+		[103, 'g'],
+		[104, 'h'],
+		[105, 'i'],
+		[106, 'j'],
+		[107, 'k'],
+		[108, 'l'],
+		[109, 'm'],
+		[110, 'n'],
+		[111, 'o'],
+		[112, 'p'],
+		[113, 'q'],
+		[114, 'r'],
+		[115, 's'],
+		[116, 't'],
+		[117, 'u'],
+		[118, 'v'],
+		[119, 'w'],
+		[120, 'x'],
+		[121, 'y'],
+		[122, 'z'],
+		[123, 'braceleft'],
+		[124, 'bar'],
+		[125, 'braceright'],
+		[126, 'asciitilde'],
+		[161, 'exclamdown'],
+		[162, 'cent'],
+		[163, 'sterling'],
+		[164, 'fraction'],
+		[165, 'yen'],
+		[166, 'florin'],
+		[167, 'section'],
+		[168, 'currency'],
+		[169, 'quotesingle'],
+		[170, 'quotedblleft'],
+		[171, 'guillemotleft'],
+		[172, 'guilsinglleft'],
+		[173, 'guilsinglright'],
+		[174, 'fi'],
+		[175, 'fl'],
+		[177, 'endash'],
+		[178, 'dagger'],
+		[179, 'daggerdbl'],
+		[180, 'periodcentered'],
+		[182, 'paragraph'],
+		[183, 'bullet'],
+		[184, 'quotesinglbase'],
+		[185, 'quotedblbase'],
+		[186, 'quotedblright'],
+		[187, 'guillemotright'],
+		[188, 'ellipsis'],
+		[189, 'perthousand'],
+		[191, 'questiondown'],
+		[193, 'grave'],
+		[194, 'acute'],
+		[195, 'circumflex'],
+		[196, 'tilde'],
+		[197, 'macron'],
+		[198, 'breve'],
+		[199, 'dotaccent'],
+		[200, 'dieresis'],
+		[202, 'ring'],
+		[203, 'cedilla'],
+		[205, 'hungarumlaut'],
+		[206, 'ogonek'],
+		[207, 'caron'],
+		[208, 'emdash'],
+		[225, 'AE'],
+		[227, 'ordfeminine'],
+		[232, 'Lslash'],
+		[233, 'Oslash'],
+		[234, 'OE'],
+		[235, 'ordmasculine'],
+		[241, 'ae'],
+		[245, 'dotlessi'],
+		[248, 'lslash'],
+		[249, 'oslash'],
+		[250, 'oe'],
+		[251, 'germandbls'],
+	])
 
 /**
  * Maps common PostScript and PDF Adobe Glyph List names to Unicode code points.
  *
  * @example
  * ```ts
- * PDF_GLYPH_NAME_UNICODE.get('Euro') // 0x20AC
+ * PDF_GLYPH_NAME_UNICODE.find(([name]) => name === 'Euro')?.[1] // 0x20AC
  * ```
  */
-export const PDF_GLYPH_NAME_UNICODE: ReadonlyMap<string, number> = new Map<string, number>([
-	['.notdef', 0],
-	['space', 32],
-	['exclam', 33],
-	['quotedbl', 34],
-	['numbersign', 35],
-	['dollar', 36],
-	['percent', 37],
-	['ampersand', 38],
-	['quotesingle', 39],
-	['parenleft', 40],
-	['parenright', 41],
-	['asterisk', 42],
-	['plus', 43],
-	['comma', 44],
-	['hyphen', 45],
-	['minus', 0x2212],
-	['period', 46],
-	['slash', 47],
-	['zero', 48],
-	['one', 49],
-	['two', 50],
-	['three', 51],
-	['four', 52],
-	['five', 53],
-	['six', 54],
-	['seven', 55],
-	['eight', 56],
-	['nine', 57],
-	['colon', 58],
-	['semicolon', 59],
-	['less', 60],
-	['equal', 61],
-	['greater', 62],
-	['question', 63],
-	['at', 64],
-	...Array.from({ length: 26 }, (_, i): readonly [string, number] => [
-		String.fromCharCode(65 + i),
-		65 + i,
-	]),
-	['bracketleft', 91],
-	['backslash', 92],
-	['bracketright', 93],
-	['asciicircum', 94],
-	['underscore', 95],
-	['grave', 96],
-	...Array.from({ length: 26 }, (_, i): readonly [string, number] => [
-		String.fromCharCode(97 + i),
-		97 + i,
-	]),
-	['braceleft', 123],
-	['bar', 124],
-	['braceright', 125],
-	['asciitilde', 126],
-	['nonbreakingspace', 0x00a0],
-	['exclamdown', 0x00a1],
-	['cent', 0x00a2],
-	['sterling', 0x00a3],
-	['currency', 0x00a4],
-	['yen', 0x00a5],
-	['brokenbar', 0x00a6],
-	['section', 0x00a7],
-	['dieresis', 0x00a8],
-	['copyright', 0x00a9],
-	['ordfeminine', 0x00aa],
-	['guillemotleft', 0x00ab],
-	['logicalnot', 0x00ac],
-	['registered', 0x00ae],
-	['macron', 0x00af],
-	['degree', 0x00b0],
-	['plusminus', 0x00b1],
-	['twosuperior', 0x00b2],
-	['threesuperior', 0x00b3],
-	['acute', 0x00b4],
-	['mu', 0x00b5],
-	['paragraph', 0x00b6],
-	['periodcentered', 0x00b7],
-	['cedilla', 0x00b8],
-	['onesuperior', 0x00b9],
-	['ordmasculine', 0x00ba],
-	['guillemotright', 0x00bb],
-	['onequarter', 0x00bc],
-	['onehalf', 0x00bd],
-	['threequarters', 0x00be],
-	['questiondown', 0x00bf],
-	['Agrave', 0x00c0],
-	['Aacute', 0x00c1],
-	['Acircumflex', 0x00c2],
-	['Atilde', 0x00c3],
-	['Adieresis', 0x00c4],
-	['Aring', 0x00c5],
-	['AE', 0x00c6],
-	['Ccedilla', 0x00c7],
-	['Egrave', 0x00c8],
-	['Eacute', 0x00c9],
-	['Ecircumflex', 0x00ca],
-	['Edieresis', 0x00cb],
-	['Igrave', 0x00cc],
-	['Iacute', 0x00cd],
-	['Icircumflex', 0x00ce],
-	['Idieresis', 0x00cf],
-	['Eth', 0x00d0],
-	['Ntilde', 0x00d1],
-	['Ograve', 0x00d2],
-	['Oacute', 0x00d3],
-	['Ocircumflex', 0x00d4],
-	['Otilde', 0x00d5],
-	['Odieresis', 0x00d6],
-	['multiply', 0x00d7],
-	['Oslash', 0x00d8],
-	['Ugrave', 0x00d9],
-	['Uacute', 0x00da],
-	['Ucircumflex', 0x00db],
-	['Udieresis', 0x00dc],
-	['Yacute', 0x00dd],
-	['Thorn', 0x00de],
-	['germandbls', 0x00df],
-	['agrave', 0x00e0],
-	['aacute', 0x00e1],
-	['acircumflex', 0x00e2],
-	['atilde', 0x00e3],
-	['adieresis', 0x00e4],
-	['aring', 0x00e5],
-	['ae', 0x00e6],
-	['ccedilla', 0x00e7],
-	['egrave', 0x00e8],
-	['eacute', 0x00e9],
-	['ecircumflex', 0x00ea],
-	['edieresis', 0x00eb],
-	['igrave', 0x00ec],
-	['iacute', 0x00ed],
-	['icircumflex', 0x00ee],
-	['idieresis', 0x00ef],
-	['eth', 0x00f0],
-	['ntilde', 0x00f1],
-	['ograve', 0x00f2],
-	['oacute', 0x00f3],
-	['ocircumflex', 0x00f4],
-	['otilde', 0x00f5],
-	['odieresis', 0x00f6],
-	['divide', 0x00f7],
-	['oslash', 0x00f8],
-	['ugrave', 0x00f9],
-	['uacute', 0x00fa],
-	['ucircumflex', 0x00fb],
-	['udieresis', 0x00fc],
-	['yacute', 0x00fd],
-	['thorn', 0x00fe],
-	['ydieresis', 0x00ff],
-	['dotlessi', 0x0131],
-	['Lslash', 0x0141],
-	['lslash', 0x0142],
-	['OE', 0x0152],
-	['oe', 0x0153],
-	['Scaron', 0x0160],
-	['scaron', 0x0161],
-	['Ydieresis', 0x0178],
-	['Zcaron', 0x017d],
-	['zcaron', 0x017e],
-	['florin', 0x0192],
-	['circumflex', 0x02c6],
-	['caron', 0x02c7],
-	['breve', 0x02d8],
-	['dotaccent', 0x02d9],
-	['ring', 0x02da],
-	['ogonek', 0x02db],
-	['tilde', 0x02dc],
-	['hungarumlaut', 0x02dd],
-	['endash', 0x2013],
-	['emdash', 0x2014],
-	['quoteleft', 0x2018],
-	['quoteright', 0x2019],
-	['quotesinglbase', 0x201a],
-	['quotedblleft', 0x201c],
-	['quotedblright', 0x201d],
-	['quotedblbase', 0x201e],
-	['dagger', 0x2020],
-	['daggerdbl', 0x2021],
-	['bullet', 0x2022],
-	['ellipsis', 0x2026],
-	['perthousand', 0x2030],
-	['guilsinglleft', 0x2039],
-	['guilsinglright', 0x203a],
-	['fraction', 0x2044],
-	['Euro', 0x20ac],
-	['trademark', 0x2122],
-	['fi', 0xfb01],
-	['fl', 0xfb02],
-])
-
-/**
- * Maps Unicode code points back to canonical Adobe Glyph List names.
- *
- * @example
- * ```ts
- * PDF_UNICODE_GLYPH_NAME.get(65) // 'A'
- * ```
- */
-export const PDF_UNICODE_GLYPH_NAME: ReadonlyMap<number, string> = new Map<number, string>(
-	Array.from(PDF_GLYPH_NAME_UNICODE.entries(), ([name, code]) => [code, name] as const),
-)
+export const PDF_GLYPH_NAME_UNICODE: ReadonlyArray<readonly [name: string, code: number]> =
+	Object.freeze([
+		['.notdef', 0],
+		['space', 32],
+		['exclam', 33],
+		['quotedbl', 34],
+		['numbersign', 35],
+		['dollar', 36],
+		['percent', 37],
+		['ampersand', 38],
+		['quotesingle', 39],
+		['parenleft', 40],
+		['parenright', 41],
+		['asterisk', 42],
+		['plus', 43],
+		['comma', 44],
+		['hyphen', 45],
+		['minus', 0x2212],
+		['period', 46],
+		['slash', 47],
+		['zero', 48],
+		['one', 49],
+		['two', 50],
+		['three', 51],
+		['four', 52],
+		['five', 53],
+		['six', 54],
+		['seven', 55],
+		['eight', 56],
+		['nine', 57],
+		['colon', 58],
+		['semicolon', 59],
+		['less', 60],
+		['equal', 61],
+		['greater', 62],
+		['question', 63],
+		['at', 64],
+		...Array.from({ length: 26 }, (_, i): readonly [string, number] => [
+			String.fromCharCode(65 + i),
+			65 + i,
+		]),
+		['bracketleft', 91],
+		['backslash', 92],
+		['bracketright', 93],
+		['asciicircum', 94],
+		['underscore', 95],
+		['grave', 96],
+		...Array.from({ length: 26 }, (_, i): readonly [string, number] => [
+			String.fromCharCode(97 + i),
+			97 + i,
+		]),
+		['braceleft', 123],
+		['bar', 124],
+		['braceright', 125],
+		['asciitilde', 126],
+		['nonbreakingspace', 0x00a0],
+		['exclamdown', 0x00a1],
+		['cent', 0x00a2],
+		['sterling', 0x00a3],
+		['currency', 0x00a4],
+		['yen', 0x00a5],
+		['brokenbar', 0x00a6],
+		['section', 0x00a7],
+		['dieresis', 0x00a8],
+		['copyright', 0x00a9],
+		['ordfeminine', 0x00aa],
+		['guillemotleft', 0x00ab],
+		['logicalnot', 0x00ac],
+		['registered', 0x00ae],
+		['macron', 0x00af],
+		['degree', 0x00b0],
+		['plusminus', 0x00b1],
+		['twosuperior', 0x00b2],
+		['threesuperior', 0x00b3],
+		['acute', 0x00b4],
+		['mu', 0x00b5],
+		['paragraph', 0x00b6],
+		['periodcentered', 0x00b7],
+		['cedilla', 0x00b8],
+		['onesuperior', 0x00b9],
+		['ordmasculine', 0x00ba],
+		['guillemotright', 0x00bb],
+		['onequarter', 0x00bc],
+		['onehalf', 0x00bd],
+		['threequarters', 0x00be],
+		['questiondown', 0x00bf],
+		['Agrave', 0x00c0],
+		['Aacute', 0x00c1],
+		['Acircumflex', 0x00c2],
+		['Atilde', 0x00c3],
+		['Adieresis', 0x00c4],
+		['Aring', 0x00c5],
+		['AE', 0x00c6],
+		['Ccedilla', 0x00c7],
+		['Egrave', 0x00c8],
+		['Eacute', 0x00c9],
+		['Ecircumflex', 0x00ca],
+		['Edieresis', 0x00cb],
+		['Igrave', 0x00cc],
+		['Iacute', 0x00cd],
+		['Icircumflex', 0x00ce],
+		['Idieresis', 0x00cf],
+		['Eth', 0x00d0],
+		['Ntilde', 0x00d1],
+		['Ograve', 0x00d2],
+		['Oacute', 0x00d3],
+		['Ocircumflex', 0x00d4],
+		['Otilde', 0x00d5],
+		['Odieresis', 0x00d6],
+		['multiply', 0x00d7],
+		['Oslash', 0x00d8],
+		['Ugrave', 0x00d9],
+		['Uacute', 0x00da],
+		['Ucircumflex', 0x00db],
+		['Udieresis', 0x00dc],
+		['Yacute', 0x00dd],
+		['Thorn', 0x00de],
+		['germandbls', 0x00df],
+		['agrave', 0x00e0],
+		['aacute', 0x00e1],
+		['acircumflex', 0x00e2],
+		['atilde', 0x00e3],
+		['adieresis', 0x00e4],
+		['aring', 0x00e5],
+		['ae', 0x00e6],
+		['ccedilla', 0x00e7],
+		['egrave', 0x00e8],
+		['eacute', 0x00e9],
+		['ecircumflex', 0x00ea],
+		['edieresis', 0x00eb],
+		['igrave', 0x00ec],
+		['iacute', 0x00ed],
+		['icircumflex', 0x00ee],
+		['idieresis', 0x00ef],
+		['eth', 0x00f0],
+		['ntilde', 0x00f1],
+		['ograve', 0x00f2],
+		['oacute', 0x00f3],
+		['ocircumflex', 0x00f4],
+		['otilde', 0x00f5],
+		['odieresis', 0x00f6],
+		['divide', 0x00f7],
+		['oslash', 0x00f8],
+		['ugrave', 0x00f9],
+		['uacute', 0x00fa],
+		['ucircumflex', 0x00fb],
+		['udieresis', 0x00fc],
+		['yacute', 0x00fd],
+		['thorn', 0x00fe],
+		['ydieresis', 0x00ff],
+		['dotlessi', 0x0131],
+		['Lslash', 0x0141],
+		['lslash', 0x0142],
+		['OE', 0x0152],
+		['oe', 0x0153],
+		['Scaron', 0x0160],
+		['scaron', 0x0161],
+		['Ydieresis', 0x0178],
+		['Zcaron', 0x017d],
+		['zcaron', 0x017e],
+		['florin', 0x0192],
+		['circumflex', 0x02c6],
+		['caron', 0x02c7],
+		['breve', 0x02d8],
+		['dotaccent', 0x02d9],
+		['ring', 0x02da],
+		['ogonek', 0x02db],
+		['tilde', 0x02dc],
+		['hungarumlaut', 0x02dd],
+		['endash', 0x2013],
+		['emdash', 0x2014],
+		['quoteleft', 0x2018],
+		['quoteright', 0x2019],
+		['quotesinglbase', 0x201a],
+		['quotedblleft', 0x201c],
+		['quotedblright', 0x201d],
+		['quotedblbase', 0x201e],
+		['dagger', 0x2020],
+		['daggerdbl', 0x2021],
+		['bullet', 0x2022],
+		['ellipsis', 0x2026],
+		['perthousand', 0x2030],
+		['guilsinglleft', 0x2039],
+		['guilsinglright', 0x203a],
+		['fraction', 0x2044],
+		['Euro', 0x20ac],
+		['trademark', 0x2122],
+		['fi', 0xfb01],
+		['fl', 0xfb02],
+	])
 
 /**
  * Lists the CFF standard strings indexed by SID `0..390`.
@@ -1460,13 +1361,12 @@ export const PDF_HELVETICA_WIDTHS: readonly number[] = Object.freeze([
  *
  * @example
  * ```ts
- * (PDF_STANDARD_GLYPH_STROKES.get(65)?.length ?? 0) > 0 // true
+ * PDF_STANDARD_GLYPH_STROKES.some(([code]) => code === 65) // true
  * ```
  */
-export const PDF_STANDARD_GLYPH_STROKES: ReadonlyMap<
-	number,
-	ReadonlyArray<ReadonlyArray<readonly [number, number]>>
-> = new Map<number, ReadonlyArray<ReadonlyArray<readonly [number, number]>>>([
+export const PDF_STANDARD_GLYPH_STROKES: ReadonlyArray<
+	readonly [code: number, strokes: ReadonlyArray<ReadonlyArray<readonly [number, number]>>]
+> = Object.freeze([
 	[
 		33,
 		[

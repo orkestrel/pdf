@@ -1,4 +1,21 @@
+import type { PDFSourceInterface } from '@src/core'
 import type { FileHandle, open } from 'node:fs/promises'
+
+/**
+ * Defines a local-file byte source that holds an open descriptor until destroyed.
+ *
+ * @example
+ * ```ts
+ * const source: PDFFileSourceInterface = await createPDFFileSource('document.pdf')
+ * await source.destroy()
+ * ```
+ */
+export interface PDFFileSourceInterface extends PDFSourceInterface {
+	/** Indicates whether {@link PDFFileSourceInterface.destroy} released the file handle. */
+	readonly destroyed: boolean
+	/** Releases the file handle; repeated calls do nothing. */
+	destroy(): Promise<void>
+}
 
 /**
  * Defines the minimal Node `FileHandle` operations required by {@link PDFFileSource}.

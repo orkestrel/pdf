@@ -109,64 +109,85 @@ export interface PDFHTTPSourceInput {
 }
 
 /**
- * Bounds stream decompression output size and expansion ratio.
- *
- * @example
- * ```ts
- * const limits: PDFStreamLimits = { maxStreamBytes: 1024, maxExpansionRatio: 50 }
- * ```
- */
-export interface PDFStreamLimits {
-	/** Caps decoded stream output size in bytes. */
-	readonly maxStreamBytes: number
-	/** Caps decoded-to-compressed expansion ratio above the floor allowance. */
-	readonly maxExpansionRatio: number
-	/** Sets the minimum byte floor below which expansion ratio checks do not reject small streams. */
-	readonly ratioFloor?: number
-}
-
-/**
  * Configures safety caps enforced while opening, parsing, and decoding a PDF document.
  *
+ * @remarks
+ * `stream.bytes` caps decoded stream output, `stream.ratio` caps the decoded-to-encoded expansion
+ * ratio, and `stream.floor` is the decoded size below which the ratio cap never refuses. `hops` caps
+ * followed `/Prev` cross-reference sections, `depth.pages` caps `/Pages` tree nesting,
+ * `depth.objects` caps array and dictionary nesting, `extent` caps `/MediaBox` and `/CropBox` width
+ * or height in points, `objects` caps `/Contents` streams per page, and `cache` caps cached indirect
+ * objects.
+ *
  * @example
  * ```ts
- * const limits: Partial<PDFLimits> = { maxBoxExtent: 10_000 }
+ * const limits: PDFLimits = PDF_DEFAULT_LIMITS
+ * limits.stream.bytes // 67108864
  * ```
  */
 export interface PDFLimits {
-	/** Caps decoded stream output size in bytes. */
-	readonly maxStreamBytes: number
-	/** Caps decoded-to-compressed expansion ratio above the ratio floor. */
-	readonly maxExpansionRatio: number
-	/** Caps the maximum number of `/Prev` cross-reference hops followed. */
-	readonly maxPrevHops: number
-	/** Caps the maximum nesting depth of the `/Pages` tree. */
-	readonly maxPagesDepth: number
-	/** Caps the maximum nesting depth of parsed PDF arrays and dictionaries. */
-	readonly maxObjectDepth: number
-	/** Caps the maximum width or height of `/MediaBox` and `/CropBox` in points. */
-	readonly maxBoxExtent: number
-	/** Caps the maximum number of content objects/streams resolved per page. */
-	readonly maxObjectsPerPage: number
-	/** Caps the maximum number of cached indirect objects in the document LRU cache. */
-	readonly maxCacheEntries: number
+	/** Holds the stream decompression caps. */
+	readonly stream: {
+		readonly bytes: number
+		readonly ratio: number
+		readonly floor: number
+	}
+	/** Caps the number of `/Prev` cross-reference hops followed. */
+	readonly hops: number
+	/** Holds the nesting caps of the `/Pages` tree and of parsed objects. */
+	readonly depth: {
+		readonly pages: number
+		readonly objects: number
+	}
+	/** Caps the width or height of `/MediaBox` and `/CropBox` in points. */
+	readonly extent: number
+	/** Caps the number of content streams resolved per page. */
+	readonly objects: number
+	/** Caps the number of cached indirect objects in the document cache. */
+	readonly cache: number
 }
 
 /**
- * Configures bounded zlib or raw deflate decompression.
+ * Overrides any subset of {@link PDFLimits}, nested groups included.
  *
  * @example
  * ```ts
- * const options: PDFInflateOptions = { maxBytes: 1024, maxRatio: 20 }
+ * const input: PDFLimitsInput = { stream: { bytes: 1_048_576 }, extent: 10_000 }
  * ```
  */
-export interface PDFInflateOptions {
-	/** Caps decoded output bytes. */
-	readonly maxBytes?: number
-	/** Caps expansion ratio above `ratioFloor`. */
-	readonly maxRatio?: number
-	/** Sets the small-stream byte floor before ratio rejection applies. */
-	readonly ratioFloor?: number
+export interface PDFLimitsInput {
+	/** Overrides any stream decompression cap. */
+	readonly stream?: Partial<PDFLimits['stream']>
+	/** Overrides the `/Prev` hop cap. */
+	readonly hops?: number
+	/** Overrides any nesting cap. */
+	readonly depth?: Partial<PDFLimits['depth']>
+	/** Overrides the page box extent cap. */
+	readonly extent?: number
+	/** Overrides the per-page content stream cap. */
+	readonly objects?: number
+	/** Overrides the object cache cap. */
+	readonly cache?: number
+}
+
+/**
+ * Defines a synchronous PDF stream filter decoder bound to decompression caps.
+ *
+ * @example
+ * ```ts
+ * const inflater: PDFInflaterInterface = new PDFInflater(PDF_DEFAULT_LIMITS.stream)
+ * ```
+ */
+export interface PDFInflaterInterface {
+	/** Holds the decompression caps this decoder enforces. */
+	readonly limits: PDFLimits['stream']
+	/**
+	 * Decodes a stream through its `/Filter` pipeline and `/DecodeParms` predictors.
+	 *
+	 * @param stream - Parsed PDF stream object
+	 * @returns Decoded stream bytes
+	 */
+	decode(stream: PDFStream): Uint8Array<ArrayBuffer>
 }
 
 /**
@@ -237,7 +258,7 @@ export interface PDFRef {
  *
  * @example
  * ```ts
- * const dict: PDFDict = new Map([['Count', 1]])
+ * const dictionary: PDFDict = new Map([['Count', 1]])
  * ```
  */
 export type PDFDict = ReadonlyMap<string, PDFObject>
@@ -247,14 +268,14 @@ export type PDFDict = ReadonlyMap<string, PDFObject>
  *
  * @example
  * ```ts
- * const stream: PDFStream = { category: 'stream', dict: new Map(), raw: new Uint8Array(0) }
+ * const stream: PDFStream = { category: 'stream', dictionary: new Map(), raw: new Uint8Array(0) }
  * ```
  */
 export interface PDFStream {
 	/** Discriminates PDF streams from other object variants. */
 	readonly category: 'stream'
 	/** Holds the stream dictionary. */
-	readonly dict: PDFDict
+	readonly dictionary: PDFDict
 	/** Holds the raw encoded stream payload bytes. */
 	readonly raw: Uint8Array<ArrayBuffer>
 }
@@ -298,18 +319,45 @@ export interface PDFReadMetrics {
 }
 
 /**
- * Configures opening a PDF document through {@link openPDF}.
+ * Configures a PDF document's safety caps and the signal that cancels opening it.
  *
  * @example
  * ```ts
- * const doc = await openPDF(bytes, { limits: { maxStreamBytes: 1_048_576 } })
+ * const document = await createPDFDocument(bytes, { limits: { stream: { bytes: 1_048_576 } } })
  * ```
  */
-export interface OpenPDFOptions {
-	/** Overrides any subset of {@link DEFAULT_PDF_LIMITS}. */
-	readonly limits?: Partial<PDFLimits>
-	/** Cancels opening and subsequent reads when aborted. */
+export interface PDFDocumentOptions {
+	/** Overrides any subset of {@link PDF_DEFAULT_LIMITS}. */
+	readonly limits?: PDFLimitsInput
+	/** Cancels opening when aborted. */
 	readonly signal?: AbortSignal
+}
+
+/**
+ * Configures one resolved page of an opened document.
+ *
+ * @example
+ * ```ts
+ * const options: PDFPageOptions = { index: 0, reference: { category: 'ref', id: 3, generation: 0 }, mediaBox: [0, 0, 612, 792], cropBox: [0, 0, 612, 792], rotate: 0, dictionary: new Map(), limits: PDF_DEFAULT_LIMITS }
+ * ```
+ */
+export interface PDFPageOptions {
+	/** Holds the zero-based page index. */
+	readonly index: number
+	/** Holds the indirect page reference. */
+	readonly reference: PDFRef
+	/** Holds the resolved `/MediaBox` (mirrors PDF `/MediaBox`). */
+	readonly mediaBox: PDFBox
+	/** Holds the resolved `/CropBox` clipped to `/MediaBox` (mirrors PDF `/CropBox`). */
+	readonly cropBox: PDFBox
+	/** Holds the normalized rotation in degrees. */
+	readonly rotate: number
+	/** Holds the page dictionary. */
+	readonly dictionary: PDFDict
+	/** Holds the inherited `/Resources` fallback used when the page omits `/Resources`. */
+	readonly resources?: PDFObject
+	/** Holds the document safety caps applied to the page's content streams. */
+	readonly limits: PDFLimits
 }
 
 /**
@@ -363,11 +411,17 @@ export interface PDFPageInterface {
  *
  * @example
  * ```ts
- * const doc = await openPDF(source)
- * const first = await doc.page(0)
+ * const document = await createPDFDocument(source)
+ * const first = await document.page(0)
  * ```
  */
 export interface PDFDocumentInterface {
+	/**
+	 * Reads the header, cross-reference chain, catalog, and page count; repeated calls share one read.
+	 *
+	 * @param signal - Optional abort signal cancelling the reads
+	 */
+	open(signal?: AbortSignal): Promise<void>
 	/** Holds the PDF header version string such as `'1.4'` or `'1.7'`. */
 	readonly version: string
 	/** Holds the declared page count from the `/Pages` root. */
@@ -414,7 +468,7 @@ export interface PDFDocumentInterface {
 export type PDFXRefEntry =
 	| {
 			readonly category: 'free'
-			readonly nextFree: number
+			readonly next: number
 			readonly generation: number
 	  }
 	| {
@@ -424,46 +478,50 @@ export type PDFXRefEntry =
 	  }
 	| {
 			readonly category: 'compressed'
-			readonly streamId: number
+			readonly stream: number
 			readonly index: number
 	  }
 
 /**
- * Captures the parsed initial document metadata produced by opening a PDF source.
+ * Holds the cross-reference state an opened document reads objects through.
  *
  * @example
  * ```ts
- * const state: PDFTrailerState = { version: '1.7', trailer: new Map(), xref: new Map() }
+ * const state: PDFDocumentState = { version: '1.7', trailer: new Map(), catalog: new Map(), pages: { category: 'ref', id: 2, generation: 0 }, count: 1 }
  * ```
  */
-export interface PDFTrailerState {
+export interface PDFDocumentState {
 	/** Holds the header version string. */
 	readonly version: string
 	/** Holds the primary trailer dictionary. */
 	readonly trailer: PDFDict
-	/** Holds the merged cross-reference map indexed by object number. */
-	readonly xref: ReadonlyMap<number, PDFXRefEntry>
+	/** Holds the resolved `/Root` catalog dictionary. */
+	readonly catalog: PDFDict
+	/** Holds the reference to the `/Pages` root node. */
+	readonly pages: PDFRef
+	/** Holds the declared page count. */
+	readonly count: number
 }
 
 /**
- * Captures the result of parsing a PDF indirect object definition header and body.
+ * Holds one parsed indirect object definition and where its stream data or successor begins.
  *
  * @example
  * ```ts
- * const parsed: PDFIndirectObjectParse = { id: 1, generation: 0, value: 42, streamOffset: undefined, nextOffset: 18 }
+ * const parsed: PDFIndirectObjectResult = { id: 1, generation: 0, value: 42, next: 18 }
  * ```
  */
-export interface PDFIndirectObjectParse {
+export interface PDFIndirectObjectResult {
 	/** Holds the parsed indirect object number. */
 	readonly id: number
 	/** Holds the parsed object generation number. */
 	readonly generation: number
 	/** Holds the parsed object value or stream dictionary. */
 	readonly value: PDFObject
-	/** Holds the relative byte offset where stream data begins, or `undefined` when not a stream. */
-	readonly streamOffset: number | undefined
+	/** Holds the relative byte offset where stream data begins, absent when the object is no stream. */
+	readonly stream?: number
 	/** Holds the byte offset immediately after `endobj` or after the `stream` header line break. */
-	readonly nextOffset: number
+	readonly next: number
 }
 
 /**
@@ -483,31 +541,6 @@ export interface PDFPageInherited {
 	readonly rotate?: number
 	/** Holds the nearest inherited `/Resources` object or reference. */
 	readonly resources?: PDFObject
-}
-
-/**
- * Bundles the resolved page metadata needed to construct a {@link PDFPageInterface}.
- *
- * @example
- * ```ts
- * const init: PDFPageState = { index: 0, reference: { category: 'ref', id: 3, generation: 0 }, mediaBox: [0, 0, 612, 792], cropBox: [0, 0, 612, 792], rotate: 0, dictionary: new Map() }
- * ```
- */
-export interface PDFPageState {
-	/** Holds the zero-based page index. */
-	readonly index: number
-	/** Holds the indirect page reference. */
-	readonly reference: PDFRef
-	/** Holds the resolved `/MediaBox`. */
-	readonly mediaBox: PDFBox
-	/** Holds the resolved `/CropBox` clipped to `/MediaBox`. */
-	readonly cropBox: PDFBox
-	/** Holds the normalized rotation in degrees. */
-	readonly rotate: number
-	/** Holds the page dictionary. */
-	readonly dictionary: PDFDict
-	/** Holds the inherited `/Resources` fallback when the page omits `/Resources`. */
-	readonly inheritedResources?: PDFObject
 }
 
 /**
@@ -531,8 +564,8 @@ export type PDFGridPreset = 'fast' | 'balanced' | 'dense'
 export interface PDFGridOptions {
 	/** Selects a named vision token budget preset (`'fast'` 300, `'balanced'` 512, `'dense'` 1008). */
 	readonly preset?: PDFGridPreset
-	/** Caps the maximum number of vision grid tokens (`columns * rows`). */
-	readonly maxTokens?: number
+	/** Caps the number of vision grid tokens (`columns * rows`). */
+	readonly tokens?: number
 	/** Sets the target rendering resolution in dots per inch (72 points per inch). */
 	readonly dpi?: number
 	/** Sets an explicit target width in pixels. */
@@ -548,7 +581,7 @@ export interface PDFGridOptions {
  *
  * @example
  * ```ts
- * const grid: PDFGrid = { width: 640, height: 800, columns: 20, rows: 25, tokens: 500, scaleX: 1.0458, scaleY: 1.0101 }
+ * const grid: PDFGrid = { width: 640, height: 800, columns: 20, rows: 25, tokens: 500, scale: [1.0458, 1.0101] }
  * ```
  */
 export interface PDFGrid {
@@ -562,33 +595,83 @@ export interface PDFGrid {
 	readonly rows: number
 	/** Holds the total vision token count (`columns * rows`). */
 	readonly tokens: number
-	/** Holds the horizontal scale factor from points to pixels (`width / widthPt`). */
-	readonly scaleX: number
-	/** Holds the vertical scale factor from points to pixels (`height / heightPt`). */
-	readonly scaleY: number
+	/** Holds the horizontal and vertical scale factors from points to pixels. */
+	readonly scale: PDFPoint
 }
 
 /**
- * Configures strip-streamed or full-page PDF rasterization.
+ * Configures the raster size and strip height of a page renderer created by {@link createPDFPageRenderer}.
  *
  * @example
  * ```ts
- * const options: PDFRenderOptions = { preset: 'dense', stripRows: 64 }
+ * const options: PDFRenderOptions = { preset: 'dense', rows: 64 }
  * ```
  */
 export interface PDFRenderOptions extends PDFGridOptions {
 	/** Sets the number of pixel rows rendered per strip window. Default: `64`. */
-	readonly stripRows?: number
-	/** Cancels rasterization when aborted. */
-	readonly signal?: AbortSignal
+	readonly rows?: number
 }
 
 /**
- * Represents one rendered RGB24 horizontal strip emitted by {@link streamPDFStrips}.
+ * Configures a page renderer's resolved raster size and strip height.
  *
  * @example
  * ```ts
- * const strip: PDFRasterStrip = { y: 0, width: 640, height: 64, channels: 3, pixels: new Uint8Array(640 * 64 * 3), peakStripBytes: 640 * 64 * 3 }
+ * const options: PDFPageRendererOptions = { width: 640, height: 800, rows: 64 }
+ * ```
+ */
+export interface PDFPageRendererOptions {
+	/** Holds the raster width in pixels. */
+	readonly width: number
+	/** Holds the raster height in pixels. */
+	readonly height: number
+	/** Holds the number of pixel rows rendered per strip window. */
+	readonly rows: number
+}
+
+/**
+ * Defines a page rasterizer that streams strips, assembles a full raster, or extracts a scanned image.
+ *
+ * @example
+ * ```ts
+ * const renderer: PDFPageRendererInterface = createPDFPageRenderer(page, { preset: 'dense' })
+ * const raster = await renderer.render()
+ * ```
+ */
+export interface PDFPageRendererInterface {
+	/** Holds the raster width in pixels. */
+	readonly width: number
+	/** Holds the raster height in pixels. */
+	readonly height: number
+	/** Holds the number of pixel rows per strip window. */
+	readonly rows: number
+	/**
+	 * Yields opaque white-composited RGB24 strips of at most `rows` rows, top to bottom.
+	 *
+	 * @param signal - Optional abort signal cancelling interpretation and rasterization
+	 */
+	strips(signal?: AbortSignal): AsyncGenerator<PDFRasterStrip, void, undefined>
+	/**
+	 * Assembles every strip into one RGB24 raster with a PNG encoder.
+	 *
+	 * @param signal - Optional abort signal cancelling interpretation and rasterization
+	 */
+	render(signal?: AbortSignal): Promise<PDFRasterResult>
+	/**
+	 * Extracts the one dominant image of a scanned page, keeping eligible JPEG bytes unencoded.
+	 *
+	 * @param signal - Optional abort signal cancelling reads and decoding
+	 * @returns The scanned image, or `undefined` when the page holds text, vector art, or several images
+	 */
+	scan(signal?: AbortSignal): Promise<PDFScannedImage | undefined>
+}
+
+/**
+ * Represents one rendered RGB24 horizontal strip yielded by {@link PDFPageRendererInterface.strips}.
+ *
+ * @example
+ * ```ts
+ * const strip: PDFRasterStrip = { y: 0, width: 640, height: 64, channels: 3, pixels: new Uint8Array(640 * 64 * 3), peak: 640 * 64 * 3 }
  * ```
  */
 export interface PDFRasterStrip {
@@ -603,15 +686,15 @@ export interface PDFRasterStrip {
 	/** Holds the RGB24 pixel bytes (`width * height * 3`). */
 	readonly pixels: Uint8Array<ArrayBuffer>
 	/** Holds the peak working strip framebuffer byte size allocated for streaming. */
-	readonly peakStripBytes: number
+	readonly peak: number
 }
 
 /**
- * Holds a complete RGB24 rasterized page image with memory metrics and streaming PNG encoding.
+ * Holds a complete RGB24 rasterized page image with its peak strip memory and a PNG encoder.
  *
  * @example
  * ```ts
- * const pngBytes = await raster.png()
+ * const png = await raster.png()
  * ```
  */
 export interface PDFRasterResult {
@@ -624,31 +707,37 @@ export interface PDFRasterResult {
 	/** Holds the assembled RGB24 pixel buffer (`width * height * 3`). */
 	readonly pixels: Uint8Array<ArrayBuffer>
 	/** Holds the peak strip framebuffer size in bytes used during rasterization. */
-	readonly peakStripBytes: number
+	readonly peak: number
 	/** Encodes this RGB24 raster into PNG bytes. */
 	png(): Promise<Uint8Array<ArrayBuffer>>
 }
 
 /**
- * Holds the fast-path extracted image from a single-image scanned PDF page.
+ * Holds the extracted image of a single-image scanned PDF page.
+ *
+ * @remarks
+ * The `'jpeg'` member carries the page's `DCTDecode` bytes unencoded beside their decoded pixels; the
+ * `'decoded'` member carries pixels rendered at the image's native resolution.
  *
  * @example
  * ```ts
- * if (scanned?.jpeg !== undefined) { const rawJpeg = scanned.jpeg }
+ * if (scanned?.encoding === 'jpeg') console.log(scanned.jpeg.length)
  * ```
  */
-export interface PDFScannedImage {
-	/** Indicates whether raw zero-reencode JPEG bytes are preserved or decoded pixels were transformed. */
-	readonly encoding: 'jpeg' | 'decoded'
-	/** Holds the effective rotated and cropped image width in pixels. */
-	readonly width: number
-	/** Holds the effective rotated and cropped image height in pixels. */
-	readonly height: number
-	/** Holds the decoded opaque white-composited RGB24 pixels (`width * height * 3`). */
-	readonly pixels: Uint8Array<ArrayBuffer>
-	/** Holds the raw zero-reencode `DCTDecode` JPEG bytes when passthrough is valid. */
-	readonly jpeg?: Uint8Array<ArrayBuffer>
-}
+export type PDFScannedImage =
+	| {
+			readonly encoding: 'jpeg'
+			readonly width: number
+			readonly height: number
+			readonly pixels: Uint8Array<ArrayBuffer>
+			readonly jpeg: Uint8Array<ArrayBuffer>
+	  }
+	| {
+			readonly encoding: 'decoded'
+			readonly width: number
+			readonly height: number
+			readonly pixels: Uint8Array<ArrayBuffer>
+	  }
 
 /**
  * Represents a 2D affine matrix `[a, b, c, d, e, f]` matching PDF CTM/Tm order.
@@ -762,45 +851,49 @@ export type PDFColorSpace =
  *
  * @example
  * ```ts
- * const token: PDFContentToken = { category: 'op', value: 'BT' }
+ * const token: PDFContentToken = { category: 'operator', value: 'BT' }
  * ```
  */
 export type PDFContentToken =
-	| { readonly category: 'op'; readonly value: string }
+	| { readonly category: 'operator'; readonly value: string }
 	| { readonly category: 'name'; readonly value: string }
 	| { readonly category: 'number'; readonly value: number }
 	| { readonly category: 'bytes'; readonly value: Uint8Array<ArrayBuffer> }
 	| { readonly category: 'array'; readonly value: readonly PDFContentToken[] }
-	| { readonly category: 'dict'; readonly value: PDFDict }
+	| { readonly category: 'dictionary'; readonly value: PDFDict }
 	| {
-			readonly category: 'inline-image'
-			readonly dict: PDFDict
+			readonly category: 'image'
+			readonly dictionary: PDFDict
 			readonly raw: Uint8Array<ArrayBuffer>
 	  }
+
+/**
+ * Names the PDF fill rule that decides which points a path covers.
+ *
+ * @example
+ * ```ts
+ * const rule: PDFFillRule = 'evenodd'
+ * ```
+ */
+export type PDFFillRule = 'nonzero' | 'evenodd'
 
 /**
  * Describes a single clipping region on the PDF graphics state stack.
  *
  * @example
  * ```ts
- * const clip: PDFClipRegion = { contours: [], evenOdd: false, minX: 0, minY: 0, maxX: 100, maxY: 100, rect: [0, 0, 100, 100] }
+ * const clip: PDFClipRegion = { contours: [], rule: 'nonzero', bounds: [0, 0, 100, 100], rect: [0, 0, 100, 100] }
  * ```
  */
 export interface PDFClipRegion {
 	/** Holds the flattened clipping contours in pixel coordinates. */
 	readonly contours: readonly PDFContour[]
-	/** Uses the even-odd rule when `true`; non-zero winding when `false`. */
-	readonly evenOdd: boolean
-	/** Holds the minimum pixel X coordinate of the clip bounds. */
-	readonly minX: number
-	/** Holds the minimum pixel Y coordinate of the clip bounds. */
-	readonly minY: number
-	/** Holds the maximum pixel X coordinate of the clip bounds. */
-	readonly maxX: number
-	/** Holds the maximum pixel Y coordinate of the clip bounds. */
-	readonly maxY: number
-	/** Holds exact axis-aligned bounds `[x0, y0, x1, y1]` when the clip is a simple rectangle. */
-	readonly rect?: readonly [x0: number, y0: number, x1: number, y1: number]
+	/** Holds the fill rule the clip path applies. */
+	readonly rule: PDFFillRule
+	/** Holds the pixel bounds `[x0, y0, x1, y1]` of the clip contours. */
+	readonly bounds: PDFBox
+	/** Holds exact axis-aligned bounds when the clip is a simple rectangle. */
+	readonly rect?: PDFBox
 }
 
 /**
@@ -808,21 +901,18 @@ export interface PDFClipRegion {
  *
  * @example
  * ```ts
- * const cmd: PDFDrawCommand = { category: 'fill', contours: [], rgb: [0, 0, 0], alpha: 1, evenOdd: false, clips: [], minX: 0, minY: 0, maxX: 0, maxY: 0 }
+ * const command: PDFDrawCommand = { category: 'fill', contours: [], color: [0, 0, 0], alpha: 1, rule: 'nonzero', clips: [], bounds: [0, 0, 0, 0] }
  * ```
  */
 export type PDFDrawCommand =
 	| {
 			readonly category: 'fill'
 			readonly contours: readonly PDFContour[]
-			readonly rgb: readonly [number, number, number]
+			readonly color: PDFColor
 			readonly alpha: number
-			readonly evenOdd: boolean
+			readonly rule: PDFFillRule
 			readonly clips: readonly PDFClipRegion[]
-			readonly minX: number
-			readonly minY: number
-			readonly maxX: number
-			readonly maxY: number
+			readonly bounds: PDFBox
 	  }
 	| {
 			readonly category: 'image'
@@ -830,18 +920,45 @@ export type PDFDrawCommand =
 			readonly image: PDFDecodedImage
 			readonly alpha: number
 			readonly clips: readonly PDFClipRegion[]
-			readonly minX: number
-			readonly minY: number
-			readonly maxX: number
-			readonly maxY: number
+			readonly bounds: PDFBox
 	  }
+
+/**
+ * Represents an RGB color `[r, g, b]` with channels in `0..255`.
+ *
+ * @example
+ * ```ts
+ * const black: PDFColor = [0, 0, 0]
+ * ```
+ */
+export type PDFColor = readonly [r: number, g: number, b: number]
+
+/**
+ * Defines one parsed embedded font program that extracts glyph outlines.
+ *
+ * @example
+ * ```ts
+ * const program: PDFFontProgramInterface = new PDFFontProgram(fontFileBytes)
+ * ```
+ */
+export interface PDFFontProgramInterface {
+	/** Holds the Type 1 built-in encoding mapping byte codes to glyph names, when present. */
+	readonly encoding: ReadonlyMap<number, string> | undefined
+	/**
+	 * Extracts the outline of one character code in normalized 1-em glyph space.
+	 *
+	 * @param font - Resolved font whose encoding and CID maps select the glyph
+	 * @param code - Character byte or 2-byte CID
+	 */
+	outline(font: PDFResolvedFont, code: number): PDFOutline
+}
 
 /**
  * Holds parsed TrueType/OpenType SFNT font tables needed for glyph outline and width extraction.
  *
  * @example
  * ```ts
- * typeof ({} as unknown) // metadata shape for parsed SFNT font tables
+ * const data: Partial<PDFTrueTypeFontData> = { unitsPerEm: 1000 }
  * ```
  */
 export interface PDFTrueTypeFontData {
@@ -930,93 +1047,77 @@ export interface PDFType1FontData {
 }
 
 /**
- * Bundles resolved font metrics, encoding, ToUnicode mapping, and embedded outline tables.
+ * Bundles resolved font metrics, encoding, `/ToUnicode` mapping, and the embedded font program.
  *
  * @example
  * ```ts
- * const font: Partial<PDFResolvedFont> = { isTwoByte: true, defaultWidth: 1000 }
+ * const font: Partial<PDFResolvedFont> = { composite: true, defaultWidth: 1000 }
  * ```
  */
 export interface PDFResolvedFont {
-	/** Indicates 2-byte CID encoding (`/Type0` composite fonts). */
-	readonly isTwoByte: boolean
-	/** Holds base font name (with subset tag preserved). */
+	/** Indicates 2-byte CID codes (`/Type0` composite fonts). */
+	readonly composite: boolean
+	/** Holds the base font name with its subset tag (mirrors PDF `/BaseFont`). */
 	readonly baseFont: string
-	/** Holds default glyph width in 1/1000 em units. */
+	/** Holds the default glyph width in 1/1000 em (mirrors PDF `/DW` or `/MissingWidth`). */
 	readonly defaultWidth: number
-	/** Holds explicit code/CID width overrides in 1/1000 em units. */
+	/** Holds explicit code or CID widths in 1/1000 em (mirrors PDF `/Widths` or `/W`). */
 	readonly widths: ReadonlyMap<number, number>
-	/** Holds optional `ToUnicode` CMap mapping codes to strings. */
+	/** Holds the `/ToUnicode` CMap mapping codes to text (mirrors PDF `/ToUnicode`). */
 	readonly toUnicode?: ReadonlyMap<number, string>
-	/** Holds single-byte code-to-glyph-name encoding (with `/Differences` applied). */
+	/** Holds single-byte code-to-glyph-name encoding with `/Differences` applied. */
 	readonly codeToName: ReadonlyMap<number, string>
-	/** Holds single-byte code-to-Unicode table. */
+	/** Holds the single-byte code-to-Unicode table. */
 	readonly codeToUnicode: ReadonlyMap<number, number>
-	/** Holds `/CIDToGIDMap` stream bytes when present (big-endian uint16 per CID). */
+	/** Holds `/CIDToGIDMap` stream bytes, big-endian uint16 per CID (mirrors PDF `/CIDToGIDMap`). */
 	readonly cidToGid?: Uint8Array<ArrayBuffer>
-	/** Holds parsed TrueType SFNT tables when `/FontFile2` or `/OpenType` is present. */
-	readonly trueType?: PDFTrueTypeFontData
-	/** Holds parsed CFF tables when `/FontFile3` is present. */
-	readonly cff?: PDFCFFFontData
-	/** Holds parsed Type 1 tables when `/FontFile` is present. */
-	readonly type1?: PDFType1FontData
-	/** Holds fallback Standard-14 width map when no embedded font program exists. */
+	/** Holds the parsed embedded font program, absent for a non-embedded font. */
+	readonly program?: PDFFontProgramInterface
+	/** Holds the Standard-14 fallback width table used when no embedded program exists. */
 	readonly standardWidths?: ReadonlyMap<number, number>
 }
 
 /**
- * Represents the mutable snapshot of PDF graphics state saved and restored by `q` and `Q`.
+ * Represents the PDF graphics state snapshot that `q` saves and `Q` restores.
  *
  * @example
  * ```ts
- * const alpha = 1
+ * const alpha = state.fill.alpha // 1
  * ```
  */
 export interface PDFGraphicsState {
 	/** Holds the current transformation matrix in pixel space. */
 	readonly ctm: PDFMatrix
-	/** Holds the current fill RGB color `[r, g, b]` in `0..255`. */
-	readonly fillRgb: readonly [number, number, number]
-	/** Holds the current stroke RGB color `[r, g, b]` in `0..255`. */
-	readonly strokeRgb: readonly [number, number, number]
-	/** Holds the current non-stroking alpha (`ca`). */
-	readonly fillAlpha: number
-	/** Holds the current stroking alpha (`CA`). */
-	readonly strokeAlpha: number
-	/** Holds the current stroke line width in user space units. */
-	readonly lineWidth: number
-	/** Holds the line cap style (`0` butt, `1` round, `2` square). */
-	readonly lineCap: number
-	/** Holds the line join style (`0` miter, `1` round, `2` bevel). */
-	readonly lineJoin: number
-	/** Holds the miter limit ratio. */
-	readonly miterLimit: number
-	/** Holds the stroke dash pattern array. */
-	readonly dashArray: readonly number[]
-	/** Holds the stroke dash phase offset. */
-	readonly dashPhase: number
 	/** Holds the active clipping stack. */
 	readonly clips: readonly PDFClipRegion[]
-	/** Holds the active non-stroking color space. */
-	readonly fillColorSpace: PDFColorSpace
-	/** Holds the active stroking color space. */
-	readonly strokeColorSpace: PDFColorSpace
-	/** Holds the active font resource name. */
-	readonly fontName: string
-	/** Holds the active font size in text space units. */
-	readonly fontSize: number
-	/** Holds character spacing `Tc`. */
-	readonly charSpace: number
-	/** Holds word spacing `Tw`. */
-	readonly wordSpace: number
-	/** Holds horizontal scaling `Tz` (percentage, default `100`). */
-	readonly horizScale: number
-	/** Holds text leading `TL`. */
-	readonly leading: number
-	/** Holds text rendering mode `Tr`. */
-	readonly renderMode: number
-	/** Holds text rise `Ts`. */
-	readonly rise: number
+	/** Holds the non-stroking color, alpha (`ca`), and color space. */
+	readonly fill: {
+		readonly color: PDFColor
+		readonly alpha: number
+		readonly space: PDFColorSpace
+	}
+	/** Holds the stroking color, alpha (`CA`), color space, and line style. */
+	readonly stroke: {
+		readonly color: PDFColor
+		readonly alpha: number
+		readonly space: PDFColorSpace
+		readonly width: number
+		readonly cap: number
+		readonly join: number
+		readonly miter: number
+		readonly dash: { readonly pattern: readonly number[]; readonly phase: number }
+	}
+	/** Holds the text state: font resource, size, spacing (`Tc`, `Tw`), scale (`Tz`), leading (`TL`), mode (`Tr`), and rise (`Ts`). */
+	readonly text: {
+		readonly font: string
+		readonly size: number
+		readonly character: number
+		readonly word: number
+		readonly scale: number
+		readonly leading: number
+		readonly mode: number
+		readonly rise: number
+	}
 }
 
 /**
@@ -1061,39 +1162,4 @@ export interface PDFJPEGHuffmanTable {
 	readonly maxCode: Int32Array
 	/** Holds starting index in `values` minus minimum code for each bit length `1..16`. */
 	readonly valOffset: Int32Array
-}
-
-/**
- * Holds parsed JPEG frame header metadata before scan decoding.
- *
- * @example
- * ```ts
- * const color = 3
- * ```
- */
-export interface PDFJPEGFrame {
-	/** Holds image width in pixels. */
-	readonly width: number
-	/** Holds image height in pixels. */
-	readonly height: number
-	/** Indicates progressive DCT (`SOF2`) vs baseline/sequential (`SOF0`/`SOF1`). */
-	readonly progressive: boolean
-	/** Holds the maximum horizontal sampling factor across components. */
-	readonly maxH: number
-	/** Holds the maximum vertical sampling factor across components. */
-	readonly maxV: number
-	/** Holds frame components in order. */
-	readonly components: readonly PDFJPEGComponent[]
-	/** Holds quantization tables (`0..3`), each 64 natural-order entries. */
-	readonly quantizers: ReadonlyArray<Int32Array | undefined>
-	/** Holds DC Huffman tables (`0..3`). */
-	readonly dcTables: ReadonlyArray<PDFJPEGHuffmanTable | undefined>
-	/** Holds AC Huffman tables (`0..3`). */
-	readonly acTables: ReadonlyArray<PDFJPEGHuffmanTable | undefined>
-	/** Holds restart interval in MCUs (`0` when disabled). */
-	readonly restartInterval: number
-	/** Holds Adobe APP14 transform (`0` CMYK/RGB, `1` YCbCr, `2` YCCK, or `-1` absent). */
-	readonly adobeTransform: number
-	/** Indicates whether a JFIF APP0 marker was seen. */
-	readonly hasJFIF: boolean
 }

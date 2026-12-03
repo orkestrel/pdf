@@ -1,10 +1,23 @@
-import { openPDF, PDFDocument } from '@src/core'
+import { createPDFDocument, createPDFMemorySource, PDFDocument } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { buildSimpleBlankPDF, buildXRefStreamPDF, encodeASCIIBytes } from '../../../setup.js'
+import {
+	buildClassicPDF,
+	buildCyclicPagesPDF,
+	buildCyclicPrevPDF,
+	buildEncryptedPDF,
+	buildJavaScriptPDF,
+	buildObjStmPDF,
+	buildPDFStreamObject,
+	buildSimpleBlankPDF,
+	buildXRefStreamPDF,
+	captureThrown,
+	deflateZlibWeb,
+	encodeASCIIBytes,
+} from '../../../setup.js'
 
 describe('PDFDocument', () => {
-	it('exposes version, count, trailer, catalog, reads, and caches LRU indirect lookups', async () => {
-		const doc = await openPDF(buildSimpleBlankPDF())
+	it('exposes version, count, trailer, catalog, reads, and caches indirect lookups', async () => {
+		const doc = await createPDFDocument(buildSimpleBlankPDF())
 		expect(doc).toBeInstanceOf(PDFDocument)
 		expect(doc.version).toBe('1.4')
 		expect(doc.count).toBe(1)
@@ -17,8 +30,103 @@ describe('PDFDocument', () => {
 		expect(doc.reads.calls).toBe(callsAfterFirst)
 	})
 
+	it('refuses reads with STATE before open and shares one read across repeated opens', async () => {
+		const doc = new PDFDocument(createPDFMemorySource(buildSimpleBlankPDF()))
+		expect(captureThrown(() => doc.count)).toMatchObject({ code: 'STATE' })
+		await expect(doc.page(0)).rejects.toMatchObject({ code: 'STATE' })
+		await Promise.all([doc.open(), doc.open()])
+		const calls = doc.reads.calls
+		await doc.open()
+		expect(doc.reads.calls).toBe(calls)
+		expect(doc.count).toBe(1)
+	})
+
+	it('refuses malformed limit overrides with LIMIT before reading', () => {
+		const source = createPDFMemorySource(buildSimpleBlankPDF())
+		expect(captureThrown(() => new PDFDocument(source, { limits: { hops: -1 } }))).toMatchObject({
+			code: 'LIMIT',
+		})
+	})
+
+	it('opens PDF 1.5 XRef streams, object streams, and inherited page attributes', async () => {
+		const doc = await createPDFDocument(buildObjStmPDF())
+		expect(doc.version).toBe('1.5')
+		expect(doc.count).toBe(1)
+		const p = await doc.page(0)
+		expect(p.width).toBe(400)
+		expect(p.height).toBe(500)
+		expect(new TextDecoder().decode(await p.contents())).toBe('BT (OBJSTM) ET')
+
+		const inheritedPdf = buildXRefStreamPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{
+					id: 2,
+					body: encodeASCIIBytes(
+						'<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] /Rotate 90 /Resources << /Font << /F1 4 0 R >> >> >>',
+					),
+				},
+				{
+					id: 3,
+					body: encodeASCIIBytes('<< /Type /Page /Parent 2 0 R /CropBox [10 20 510 720] >>'),
+				},
+				{ id: 4, body: encodeASCIIBytes('<< /Type /Font /Subtype /Type1 >>') },
+			],
+			1,
+		)
+		const inheritedPage = await (await createPDFDocument(inheritedPdf)).page(0)
+		expect(inheritedPage.rotate).toBe(90)
+		expect(inheritedPage.width).toBe(700)
+		expect(inheritedPage.height).toBe(500)
+		expect((await inheritedPage.resources())?.has('Font')).toBe(true)
+	})
+
+	it('rejects encrypted, cyclic /Prev, cyclic /Pages, huge boxes, and keeps JavaScript inert', async () => {
+		await expect(createPDFDocument(buildEncryptedPDF())).rejects.toMatchObject({
+			code: 'ENCRYPTED',
+		})
+		await expect(createPDFDocument(buildCyclicPrevPDF())).rejects.toMatchObject({ code: 'CYCLE' })
+		const cyclePagesDoc = await createPDFDocument(buildCyclicPagesPDF())
+		await expect(cyclePagesDoc.page(0)).rejects.toMatchObject({ code: 'CYCLE' })
+		const hugeBoxDoc = await createPDFDocument(buildSimpleBlankPDF('[0 0 100000 100000]'))
+		await expect(hugeBoxDoc.page(0)).rejects.toMatchObject({ code: 'LIMIT' })
+		const jsPage = await (await createPDFDocument(buildJavaScriptPDF())).page(0)
+		expect(new TextDecoder().decode(await jsPage.contents())).toContain('SAFE-BODY-OK')
+		const deepPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{ id: 3, body: encodeASCIIBytes('<< /Type /Pages /Kids [4 0 R] /Count 1 >>') },
+				{
+					id: 4,
+					body: encodeASCIIBytes('<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] >>'),
+				},
+			],
+			1,
+		)
+		const limitedDoc = await createPDFDocument(deepPdf, { limits: { depth: { pages: 1 } } })
+		await expect(limitedDoc.page(0)).rejects.toMatchObject({ code: 'LIMIT' })
+		const bombCompressed = await deflateZlibWeb(new Uint8Array(256 * 1024))
+		const bombPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>',
+					),
+				},
+				buildPDFStreamObject(4, '/Filter /FlateDecode', bombCompressed),
+			],
+			1,
+		)
+		const bombDoc = await createPDFDocument(bombPdf, { limits: { stream: { bytes: 16_384 } } })
+		await expect((await bombDoc.page(0)).contents()).rejects.toMatchObject({ code: 'LIMIT' })
+	})
+
 	it('rejects out-of-range page indices and malformed indirect object cycles', async () => {
-		const doc = await openPDF(buildSimpleBlankPDF())
+		const doc = await createPDFDocument(buildSimpleBlankPDF())
 		await expect(doc.page(-1)).rejects.toMatchObject({ code: 'FORMAT' })
 		await expect(doc.page(1)).rejects.toMatchObject({ code: 'FORMAT' })
 
@@ -36,8 +144,7 @@ describe('PDFDocument', () => {
 			],
 			1,
 		)
-		const cycleDoc = await openPDF(selfCycleLen)
-		const page = await cycleDoc.page(0)
+		const page = await (await createPDFDocument(selfCycleLen)).page(0)
 		await expect(page.contents()).rejects.toMatchObject({ code: 'CYCLE' })
 	})
 })

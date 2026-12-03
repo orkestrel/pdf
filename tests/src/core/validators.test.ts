@@ -33,7 +33,7 @@ describe('core PDF validators', () => {
 		const dict = new Map([['Count', 1]])
 		expect(isPDFDict(dict)).toBe(true)
 		expect(isPDFDict({})).toBe(false)
-		const stream = { category: 'stream', dict, raw: new Uint8Array(2) }
+		const stream = { category: 'stream', dictionary: dict, raw: new Uint8Array(2) }
 		expect(isPDFStream(stream)).toBe(true)
 		expect(isPDFArray([1, 2])).toBe(true)
 		expect(isPDFBox([0, 0, 612, 792])).toBe(true)
