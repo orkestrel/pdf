@@ -1,0 +1,51 @@
+import { describe, expect, it } from 'vitest'
+import {
+	buildClassicPDF,
+	buildCyclicPagesPDF,
+	buildCyclicPrevPDF,
+	buildEncryptedPDF,
+	buildJavaScriptPDF,
+	buildObjStmPDF,
+	buildSimpleBlankPDF,
+	buildXRefStreamPDF,
+	createRangeFetchStub,
+	deflateZlibWeb,
+	encodeASCIIBytes,
+	readPDFTextSample,
+} from './setup.js'
+
+describe('shared PDF test setup builders', () => {
+	it('builds a valid classic blank PDF that opens cleanly', async () => {
+		const pdf = buildSimpleBlankPDF()
+		expect(await readPDFTextSample(pdf)).toContain('HELLO-PDF')
+	})
+
+	it('builds adversarial cyclic, encrypted, and javascript PDF fixtures', () => {
+		expect(new TextDecoder().decode(buildCyclicPrevPDF())).toContain('/Prev')
+		expect(new TextDecoder().decode(buildCyclicPagesPDF())).toContain('/Kids [2 0 R]')
+		expect(new TextDecoder().decode(buildEncryptedPDF())).toContain('/Encrypt')
+		expect(new TextDecoder().decode(buildJavaScriptPDF())).toContain('/OpenAction')
+	})
+
+	it('builds PDF 1.5 XRef stream and ObjStm fixtures', async () => {
+		const xrefPdf = buildXRefStreamPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>'),
+				},
+			],
+			1,
+		)
+		expect(new TextDecoder().decode(xrefPdf)).toContain('/Type /XRef')
+		expect(new TextDecoder().decode(buildObjStmPDF())).toContain('/Type /ObjStm')
+		const deflated = await deflateZlibWeb(encodeASCIIBytes('hello'))
+		expect(deflated.length).toBeGreaterThan(2)
+		const raw = buildClassicPDF([{ id: 1, body: encodeASCIIBytes('<< >>') }], 1)
+		const stub = createRangeFetchStub({ bytes: raw })
+		const resp = await stub('https://example.com/a.pdf', { headers: { range: 'bytes=0-3' } })
+		expect(resp.status).toBe(206)
+	})
+})
