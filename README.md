@@ -1,10 +1,78 @@
 # @orkestrel/pdf
 
-The @orkestrel/pdf package.
+> A bounded-memory PDF reader and rasterizer: random-access byte sources, a streaming parser, and strip-by-strip RGB24 rendering with a PNG encoder, in pure TypeScript for Node and the browser.
 
-## Development
+Open a PDF through a random-access byte source with the `createPDFDocument` function, resolve a
+page with `document.page`, and rasterize it with `createPDFPageRenderer`. The renderer yields
+opaque RGB24 strips of bounded height, so peak raster memory is one strip. Its `render` method
+assembles the strips into one raster with a `png` encoder, and its `scan` method returns the
+dominant image of a scanned page without re-encoding an eligible JPEG. The document reads only the
+bytes a request needs, over a byte array, an HTTP server that honours `Range` requests, a browser
+`Blob`, or a local file. Every refusal is a `PDFError` with a machine-readable `code`, and every
+safety cap is a limit the caller can tighten.
+Part of the `@orkestrel` line.
+
+## Install
 
 ```sh
-npm install
-npm test
+npm install @orkestrel/pdf
 ```
+
+## Requirements
+
+The package runs under these conditions:
+
+- Node.js >= 22.18.0
+- ESM and CommonJS builds ship for the core (`.`) and server (`./server`) entry points; an ESM build ships for the browser (`./browser`) entry point
+
+## Usage
+
+Open a document and render its first page as a PNG:
+
+```ts
+import { createPDFDocument, createPDFPageRenderer } from '@orkestrel/pdf'
+
+const document = await createPDFDocument(bytes)
+const page = await document.page(0)
+const renderer = createPDFPageRenderer(page, { preset: 'balanced' })
+const raster = await renderer.render()
+const png = await raster.png() // a complete PNG byte buffer
+```
+
+Read a document from a browser `File` without loading it whole:
+
+```ts
+import { createPDFDocument } from '@orkestrel/pdf'
+import { createPDFBlobSource } from '@orkestrel/pdf/browser'
+
+const document = await createPDFDocument(createPDFBlobSource(file))
+document.reads.fraction // the share of the file the reads fetched so far
+```
+
+Read a local file by position and release its descriptor:
+
+```ts
+import { createPDFDocument } from '@orkestrel/pdf'
+import { createPDFFileSource } from '@orkestrel/pdf/server'
+
+const source = await createPDFFileSource('document.pdf')
+const document = await createPDFDocument(source)
+const page = await document.page(0)
+await source.destroy()
+```
+
+## Guide
+
+For the full surface — the byte sources, `createPDFDocument` and the page handle, the strip-streaming
+`PDFPageRenderer` with its `strips`, `render`, and `scan` methods, `computePDFGrid`, `encodePDFPNG`,
+the `PDFError` refusals, and usage patterns — see [`guides/pdf.md`](guides/pdf.md).
+
+## Package
+
+Published with the entry points the `exports` field in `package.json` names:
+the environment-agnostic core (`.`), the browser entry point (`./browser`), and the Node-only server
+surface (`./server`).
+
+## License
+
+MIT © [Orkestrel](https://github.com/orkestrel) — see [LICENSE](./LICENSE).

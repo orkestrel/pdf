@@ -1,0 +1,532 @@
+# PDF
+
+> A bounded-memory PDF reader and rasterizer: random-access byte sources, a streaming parser, and strip-by-strip RGB24 rendering with a PNG encoder, in pure TypeScript for Node and the browser.
+
+The package opens a PDF through a random-access byte source and reads only the bytes a request
+needs: the header, the trailing cross-reference, and the objects a page names. A source is a byte
+array in memory, an HTTP server that honours byte ranges, a browser `Blob` or `File`, or a local
+file read by position. `createPDFDocument` opens one, `document.page` resolves a page lazily, and
+`createPDFPageRenderer` rasterizes that page into opaque RGB24 strips of bounded height, so the
+peak raster memory is one strip and never the whole page. `render` assembles the strips, `png`
+encodes them, and `scan` returns the dominant image of a scanned page without re-encoding an
+eligible JPEG. Every refusal is a `PDFError` carrying a machine-readable `code`, and every
+safety cap (stream bytes, object counts, cross-reference hops) is a limit the caller can tighten.
+Source: [`src/core`](../src/core) (sources, parser, decoders, renderer), [`src/browser`](../src/browser)
+(the `Blob` source), and [`src/server`](../src/server) (the local-file source). Surfaced through the
+`@orkestrel/pdf`, `@orkestrel/pdf/browser`, and `@orkestrel/pdf/server` exports.
+
+## Surface
+
+Open a document, resolve a page, and stream it as strips:
+
+```ts
+import { createPDFDocument, createPDFPageRenderer } from '@orkestrel/pdf'
+
+const document = await createPDFDocument(bytes)
+const page = await document.page(0)
+const renderer = createPDFPageRenderer(page, { width: 64, height: 64, rows: 16 })
+for await (const strip of renderer.strips()) {
+	strip.pixels.length // 3072, one strip of 64 * 16 * 3 bytes
+}
+```
+
+### Factories
+
+`createPDFMemorySource`, `createPDFHTTPSource`, `createPDFDocument`, and `createPDFPageRenderer`
+are the `@orkestrel/pdf` exports; `createPDFBlobSource` is the `@orkestrel/pdf/browser` export and
+`createPDFFileSource` is the `@orkestrel/pdf/server` export.
+
+| Name                    | Kind     | Signature                                                                        | Summary                                                                                                |
+| ----------------------- | -------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `createPDFMemorySource` | function | `(bytes: Uint8Array) => PDFMemorySource`                                         | Creates a random-access `PDFMemorySource` over an in-memory PDF byte array.                            |
+| `createPDFHTTPSource`   | function | `(url: string \| URL, options?: PDFHTTPSourceInput) => Promise<PDFHTTPSource>`   | Creates a `PDFHTTPSource` after probing HTTP `206` byte-range support with `Range: bytes=0-0`.         |
+| `createPDFDocument`     | function | `(source: PDFSourceInput, options?: PDFDocumentOptions) => Promise<PDFDocument>` | Creates and opens a random-access PDF document over bytes or a `PDFSourceInterface`.                   |
+| `createPDFPageRenderer` | function | `(page: PDFPageInterface, options?: PDFRenderOptions) => PDFPageRenderer`        | Creates a page renderer sized by the grid, DPI, or explicit pixel options.                             |
+| `createPDFBlobSource`   | function | `(blob: Blob, options?: PDFBlobSourceOptions) => PDFBlobSource`                  | Creates a `PDFBlobSource` over a browser `Blob`, `File`, or OPFS file object.                          |
+| `createPDFFileSource`   | function | `(path: string \| URL, options?: PDFFileSourceInput) => Promise<PDFFileSource>`  | Opens a local PDF file handle for random-access positioned reads without loading the file into memory. |
+
+### Classes
+
+The classes the core, browser, and server faces export:
+
+| Name               | Kind  | Signature                                                                                       | Summary                                                                                                                         |
+| ------------------ | ----- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `PDFError`         | class | `new (message: string, options: PDFErrorOptions) => PDFError`                                   | Reports one PDF failure under a machine-readable condition code.                                                                |
+| `PDFMemorySource`  | class | `new (bytes: Uint8Array) => PDFSourceInterface`                                                 | Reads a PDF held in memory as a `Uint8Array` without copying the underlying buffer.                                             |
+| `PDFHTTPSource`    | class | `new (url: string \| URL, options: PDFHTTPSourceOptions) => PDFSourceInterface`                 | Reads a remote PDF over HTTP using bounded `Range` byte requests.                                                               |
+| `PDFMeteredSource` | class | `new (source: PDFSourceInterface) => PDFSourceInterface`                                        | Wraps a `PDFSourceInterface` to record cumulative read calls and fetched byte counts.                                           |
+| `PDFInflater`      | class | `new (limits: PDFLimits['stream']) => PDFInflaterInterface`                                     | Decodes PDF stream filters synchronously under byte and expansion-ratio caps.                                                   |
+| `PDFFontProgram`   | class | `new (bytes: Uint8Array) => PDFFontProgramInterface`                                            | Parses one embedded TrueType, OpenType, CFF, or Type 1 font program and extracts glyph outlines.                                |
+| `PDFPage`          | class | `new (document: PDFDocumentInterface, options: PDFPageOptions) => PDFPageInterface`             | Represents one resolved PDF page with validated bounds and lazy resource/content loading.                                       |
+| `PDFDocument`      | class | `new (source: PDFSourceInterface, options?: PDFDocumentOptions) => PDFDocumentInterface`        | Provides random-access indirect object resolution, bounded stream decoding, and lazy `/Pages` traversal over a PDF byte source. |
+| `PDFJPEGDecoder`   | class | `new (bytes: Uint8Array) => PDFJPEGDecoder`                                                     | Decodes baseline, extended sequential, and progressive JPEG byte streams into RGB24 pixels.                                     |
+| `PDFPageRenderer`  | class | `new (page: PDFPageInterface, options: PDFPageRendererOptions) => PDFPageRendererInterface`     | Interprets a page's content streams and rasterizes its vector, text, and image commands in strips.                              |
+| `PDFBlobSource`    | class | `new (blob: Blob, options?: PDFBlobSourceOptions) => PDFSourceInterface`                        | Reads a PDF backed by a browser `Blob`, `File`, or OPFS `FileSystemFileHandle.getFile()` result.                                |
+| `PDFFileSource`    | class | `new (handle: PDFFileHandleInterface, options: PDFFileSourceOptions) => PDFFileSourceInterface` | Reads a local PDF file in Node using positioned `FileHandle.read` calls without loading the whole file.                         |
+
+### Validators
+
+| Name                      | Kind     | Signature                                                       | Summary                                                                                               |
+| ------------------------- | -------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `isPDFError`              | function | `(value: unknown) => value is PDFError`                         | Checks whether an unknown value is a `PDFError`.                                                      |
+| `isPDFNonNegativeInteger` | function | `(value: unknown) => value is number`                           | Checks whether an unknown value is a non-negative safe integer.                                       |
+| `isPDFPositiveInteger`    | function | `(value: unknown) => value is number`                           | Checks whether an unknown value is a positive safe integer.                                           |
+| `isPDFPositiveNumber`     | function | `(value: unknown) => value is number`                           | Checks whether an unknown value is a positive finite number.                                          |
+| `isPDFHeaderRecord`       | function | `(value: unknown) => value is Readonly<Record<string, string>>` | Checks whether an unknown value is a plain record whose every value is a string, as HTTP headers are. |
+| `isPDFSource`             | function | `(value: unknown) => value is PDFSourceInterface`               | Checks whether an unknown value satisfies `PDFSourceInterface`.                                       |
+| `isPDFName`               | function | `(value: unknown) => value is PDFName`                          | Checks whether an unknown value is a `PDFName`.                                                       |
+| `isPDFRef`                | function | `(value: unknown) => value is PDFRef`                           | Checks whether an unknown value is a `PDFRef`.                                                        |
+| `isPDFDict`               | function | `(value: unknown) => value is PDFDict`                          | Checks whether an unknown value is a `PDFDict`.                                                       |
+| `isPDFStream`             | function | `(value: unknown) => value is PDFStream`                        | Checks whether an unknown value is a `PDFStream`.                                                     |
+| `isPDFArray`              | function | `(value: unknown) => value is readonly PDFObject[]`             | Checks whether an unknown value is a readonly PDF array.                                              |
+| `isPDFBox`                | function | `(value: unknown) => value is PDFBox`                           | Checks whether an unknown value is a four-number `PDFBox`.                                            |
+| `isPDFObject`             | function | `(value: unknown, depth?: number) => value is PDFObject`        | Checks whether an unknown value is a valid `PDFObject` within a recursion cap.                        |
+
+### Parsers
+
+| Name                    | Kind     | Signature                                                                                                                                 | Summary                                                                                     |
+| ----------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `parsePDFContentRange`  | function | `(header: string \| null) => readonly [first: number, last: number, size: number] \| undefined`                                           | Parses an HTTP `Content-Range` header of the form `bytes first-last/total`.                 |
+| `parsePDFRangeResponse` | function | `(response: Response) => readonly [first: number, last: number, size: number] \| undefined`                                               | Parses the satisfied range from a `206 Partial Content` HTTP response.                      |
+| `parsePDFToken`         | function | `(bytes: Uint8Array, offset: number) => readonly [token: string, nextOffset: number] \| undefined`                                        | Parses a single PDF delimiter or regular token starting at `offset`.                        |
+| `parsePDFHexDigit`      | function | `(byte: number) => number \| undefined`                                                                                                   | Parses a single hexadecimal digit byte into its 0..15 nibble value.                         |
+| `parsePDFLiteralString` | function | `(bytes: Uint8Array, offset: number) => readonly [value: Uint8Array<ArrayBuffer>, nextOffset: number] \| undefined`                       | Parses a PDF literal string `(...)` starting at its opening `(` byte.                       |
+| `parsePDFHexString`     | function | `(bytes: Uint8Array, offset: number) => readonly [value: Uint8Array<ArrayBuffer>, nextOffset: number] \| undefined`                       | Parses a PDF hex string `<...>` starting at its opening `<` byte.                           |
+| `parsePDFValue`         | function | `(bytes: Uint8Array, offset?: number, maxDepth?: number, depth?: number) => readonly [value: PDFObject, nextOffset: number] \| undefined` | Parses a single PDF value starting at `offset`, returning `undefined` on buffer truncation. |
+| `parsePDFBox`           | function | `(value: PDFObject) => PDFBox \| undefined`                                                                                               | Parses a four-number PDF rectangle array into a normalized `[x0, y0, x1, y1]` `PDFBox`.     |
+
+### Helpers
+
+| Name                         | Kind     | Signature                                                                                                                                                                    | Summary                                                                                                     |
+| ---------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `quotePDFFaultText`          | function | `(text: string) => string`                                                                                                                                                   | Quotes untrusted text as a JSON string truncated to 160 characters for safe diagnostic messages.            |
+| `buildPDFSourceError`        | function | `(cause: unknown, message: string, signal?: AbortSignal) => PDFError`                                                                                                        | Wraps a host read failure into a `PDFError`, mapping aborted signals to `ABORT`.                            |
+| `checkPDFSignal`             | function | `(signal: AbortSignal \| undefined, subject: string) => void`                                                                                                                | Throws a `PDFError` with code `ABORT` when `signal` has already aborted.                                    |
+| `checkPDFRead`               | function | `(offset: number, length: number, size: number) => void`                                                                                                                     | Validates that `[offset, offset + length)` is a non-negative integer byte range within `size`.              |
+| `checkPDFSourceSize`         | function | `(size: number, subject: string) => void`                                                                                                                                    | Validates that a byte source `size` is a non-negative safe integer.                                         |
+| `checkPDFSourcePiece`        | function | `(piece: number, subject: string) => void`                                                                                                                                   | Validates that a source `piece` chunk size is an integer from `1` through `PDF_PIECE_LIMIT`.                |
+| `computePDFPieces`           | function | `(offset: number, length: number, piece: number) => ReadonlyArray<readonly [offset: number, length: number]>`                                                                | Splits `[offset, offset + length)` into consecutive `[start, pieceLength]` chunks of at most `piece` bytes. |
+| `buildPDFRangeHeaders`       | function | `(headers: Readonly<Record<string, string>> \| undefined, first: number, last: number) => Readonly<Record<string, string>>`                                                  | Builds HTTP headers merging caller headers (stripping any existing `range`) with `Range: bytes=first-last`. |
+| `renderPDFRangeResponse`     | function | `(response: Response) => string`                                                                                                                                             | Formats HTTP status and `Content-Range` header details for diagnostics.                                     |
+| `requestPDFRange`            | function | `(fetcher: typeof fetch, url: string, headers: Readonly<Record<string, string>>, signal?: AbortSignal) => Promise<Response>`                                                 | Executes a single HTTP byte-range `fetch` request and maps failures to `ABORT` or `SOURCE`.                 |
+| `readPDFResponseBytes`       | function | `(response: Response, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>`                                                                                             | Reads an HTTP response body into a fresh byte array, mapping failures to `ABORT` or `SOURCE`.               |
+| `renderPDFReceivedValue`     | function | `(value: unknown) => string`                                                                                                                                                 | Renders a received option value for a refusal message without serializing nested data.                      |
+| `checkPDFLimitGroup`         | function | `(value: unknown, path: string, keys: readonly string[]) => asserts value is Readonly<Record<string, unknown>>`                                                              | Checks that a limit group is a plain record whose keys all belong to the declared group.                    |
+| `resolvePDFLimit`            | function | `(value: unknown, fallback: number, path: string, guard: (value: unknown) => value is number, expected: string) => number`                                                   | Returns one validated limit value, or its default when the caller omitted it.                               |
+| `resolvePDFLimits`           | function | `(limits?: PDFLimitsInput) => PDFLimits`                                                                                                                                     | Merges limit overrides with `PDF_DEFAULT_LIMITS` after admitting the override record whole.                 |
+| `snapPDFGridSide`            | function | `(value: number, align: number) => number`                                                                                                                                   | Snaps a raw pixel length to the nearest positive multiple of `align`.                                       |
+| `computePDFGrid`             | function | `(widthPt: number, heightPt: number, options?: PDFGridOptions) => PDFGrid`                                                                                                   | Computes Qwen3.5 `align`-aligned pixel dimensions and vision token counts for a PDF page size.              |
+| `resolvePDFRenderDimensions` | function | `(widthPt: number, heightPt: number, options?: PDFGridOptions) => { readonly width: number; readonly height: number; }`                                                      | Resolves pixel buffer dimensions for page rasterization, honoring unaligned explicit pixel sizes.           |
+| `computePDFCRC32`            | function | `(bytes: Uint8Array, seed?: number) => number`                                                                                                                               | Computes the IEEE 802.3 CRC-32 checksum over `bytes`.                                                       |
+| `buildPDFPNGChunk`           | function | `(chunkType: string, payload: Uint8Array) => Uint8Array<ArrayBuffer>`                                                                                                        | Builds one length-prefixed, CRC-32-authenticated PNG chunk.                                                 |
+| `encodePDFPNG`               | function | `(width: number, height: number, pixels: Uint8Array \| Iterable<PDFRasterStrip> \| AsyncIterable<PDFRasterStrip>, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>` | Encodes RGB24 pixel data or streamed RGB24 strips into a valid color-type-2 PNG byte buffer.                |
+| `skipPDFTrivia`              | function | `(bytes: Uint8Array, offset: number) => number`                                                                                                                              | Parses PDF whitespace and `%` comment runs starting at `offset`.                                            |
+| `readPDFName`                | function | `(bytes: Uint8Array, offset: number) => readonly [value: PDFObject, nextOffset: number]`                                                                                     | Parses a PDF `/Name` token starting at its leading `/` byte.                                                |
+| `readPDFBigEndianUint`       | function | `(bytes: Uint8Array, offset: number, width: number) => number`                                                                                                               | Parses an unsigned big-endian integer of `width` bytes (`0 <= width <= 6`) from `bytes`.                    |
+
+### Constants
+
+| Name                            | Kind  | Signature                                                                                                  | Summary                                                                                             |
+| ------------------------------- | ----- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `PDF_ERROR_CODES`               | const | `readonly ["FORMAT", "LIMIT", "CYCLE", "ENCRYPTED", "UNSUPPORTED", "ABORT", "SOURCE", "STATE"]`            | Lists the failure condition codes raised by `PDFError`.                                             |
+| `PDF_ERROR_BRAND`               | const | `unique symbol`                                                                                            | Keys the global brand symbol attached to `PDFError` instances for cross-copy recognition.           |
+| `PDF_PIECE_LIMIT`               | const | `16777216`                                                                                                 | Caps the maximum byte length requested in a single byte-source read operation.                      |
+| `PDF_HEADER_SCAN_BYTES`         | const | `1024`                                                                                                     | Bounds the leading window scanned for the `%PDF-` file header signature.                            |
+| `PDF_TAIL_INITIAL_BYTES`        | const | `2048`                                                                                                     | Bounds the fast initial trailing window scanned from end-of-file for `startxref`.                   |
+| `PDF_TAIL_SCAN_BYTES`           | const | `65536`                                                                                                    | Bounds the fallback trailing window scanned from end-of-file for `startxref` and `%%EOF`.           |
+| `PDF_WINDOW_BYTES`              | const | `1024`                                                                                                     | Defines the initial window size in bytes fetched when reading an indirect object.                   |
+| `PDF_XREF_WINDOW_BYTES`         | const | `4096`                                                                                                     | Defines the initial window size in bytes fetched when scanning a cross-reference section.           |
+| `PDF_OBJECT_STREAM_CACHE_LIMIT` | const | `32`                                                                                                       | Caps the maximum number of decoded `/ObjStm` object streams kept in the document LRU cache.         |
+| `PDF_DEFAULT_LIMITS`            | const | `PDFLimits`                                                                                                | Holds the default safety caps applied when opening, parsing, and decoding PDF files.                |
+| `PDF_CODE_ORDER`                | const | `readonly number[]`                                                                                        | Lists the RFC 1951 dynamic Huffman code-length alphabet permutation order.                          |
+| `PDF_LENGTH_CODES`              | const | `ReadonlyArray<readonly [base: number, extra: number]>`                                                    | Maps RFC 1951 length symbols 257..285 to `[baseLength, extraBits]` pairs.                           |
+| `PDF_DISTANCE_CODES`            | const | `ReadonlyArray<readonly [base: number, extra: number]>`                                                    | Maps RFC 1951 distance symbols 0..29 to `[baseDistance, extraBits]` pairs.                          |
+| `PDF_FIXED_LITERAL_LENGTHS`     | const | `readonly number[]`                                                                                        | Holds the RFC 1951 fixed Huffman literal/length bit lengths.                                        |
+| `PDF_FIXED_DISTANCE_LENGTHS`    | const | `readonly number[]`                                                                                        | Holds the RFC 1951 fixed Huffman distance bit lengths.                                              |
+| `PDF_GRID_PRESET_TOKENS`        | const | `Readonly<Record<PDFGridPreset, number>>`                                                                  | Maps named Qwen3.5 vision token budget presets to target token counts.                              |
+| `PDF_DEFAULT_GRID_ALIGN`        | const | `32`                                                                                                       | Defaults the Qwen3.5 pixel grid alignment multiple to 32 pixels.                                    |
+| `PDF_DEFAULT_STRIP_ROWS`        | const | `64`                                                                                                       | Defaults the rasterizer strip height to 64 pixel rows.                                              |
+| `PDF_CRC32_TABLE`               | const | `readonly number[]`                                                                                        | Holds the precomputed IEEE 802.3 CRC-32 lookup table used by PNG chunk encoding.                    |
+| `PDF_JPEG_ZIGZAG`               | const | `readonly number[]`                                                                                        | Maps JPEG 8x8 zigzag indices to natural row-major 8x8 block positions.                              |
+| `PDF_WINANSI_UNICODE`           | const | `readonly number[]`                                                                                        | Maps PDF `WinAnsiEncoding` byte codes `0..255` to Unicode code points.                              |
+| `PDF_MACROMAN_UNICODE`          | const | `readonly number[]`                                                                                        | Maps PDF `MacRomanEncoding` byte codes `0..255` to Unicode code points.                             |
+| `PDF_STANDARD_ENCODING_NAMES`   | const | `ReadonlyArray<readonly [code: number, name: string]>`                                                     | Maps PDF Adobe `StandardEncoding` byte codes `0..255` to glyph names.                               |
+| `PDF_GLYPH_NAME_UNICODE`        | const | `ReadonlyArray<readonly [name: string, code: number]>`                                                     | Maps common PostScript and PDF Adobe Glyph List names to Unicode code points.                       |
+| `PDF_CFF_STANDARD_STRINGS`      | const | `readonly string[]`                                                                                        | Lists the CFF standard strings indexed by SID `0..390`.                                             |
+| `PDF_HELVETICA_WIDTHS`          | const | `readonly number[]`                                                                                        | Holds fallback glyph advance widths in 1/1000 em units for PDF Standard-14 Helvetica ASCII range.   |
+| `PDF_STANDARD_GLYPH_STROKES`    | const | `ReadonlyArray<readonly [code: number, strokes: ReadonlyArray<ReadonlyArray<readonly [number, number]>>]>` | Maps printable ASCII code points (`33..126`) to normalized vector stroke polylines in a 1x1 em box. |
+
+### Types
+
+Each type and interface the core, browser, and server faces publish:
+
+| Name                       | Kind      | Signature                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Summary                                                                                              |
+| -------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `PDFErrorCode`             | type      | `(typeof PDF_ERROR_CODES)[number]`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Names the condition a PDF failure carries, one of the `PDF_ERROR_CODES` members.                     |
+| `PDFErrorContext`          | type      | `Readonly<Record<string, unknown>>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Carries structured facts about a PDF failure beside its message.                                     |
+| `PDFErrorOptions`          | interface | `{ code, context?, cause? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Configures one PDF failure with its condition code, optional context, and optional cause.            |
+| `PDFSourceInterface`       | interface | `{ size, read() }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Defines a random-access byte source over a PDF document of known byte length.                        |
+| `PDFSourceInput`           | type      | `Uint8Array \| PDFSourceInterface`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Accepts either an in-memory byte array or a random-access `PDFSourceInterface`.                      |
+| `PDFHTTPSourceOptions`     | interface | `{ size, piece?, headers?, fetch? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Configures an HTTP range byte source whose byte length is already known.                             |
+| `PDFHTTPSourceInput`       | interface | `{ piece?, headers?, fetch?, signal? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Configures creation of an HTTP range byte source probed through a `bytes=0-0` request.               |
+| `PDFLimits`                | interface | `{ stream, hops, depth, extent, objects, cache }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Configures safety caps enforced while opening, parsing, and decoding a PDF document.                 |
+| `PDFLimitsInput`           | interface | `{ stream?, hops?, depth?, extent?, objects?, cache? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Overrides any subset of `PDFLimits`, nested groups included.                                         |
+| `PDFInflaterInterface`     | interface | `{ limits, decode() }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Defines a synchronous PDF stream filter decoder bound to decompression caps.                         |
+| `PDFDecodeParms`           | interface | `{ predictor?, colors?, bitsPerComponent?, columns?, earlyChange? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Mirrors PDF stream `/DecodeParms` settings used by predictors and LZW filters.                       |
+| `PDFBox`                   | type      | `readonly [x0: number, y0: number, x1: number, y1: number]`                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Represents a normalized PDF rectangle `[x0, y0, x1, y1]` in points.                                  |
+| `PDFName`                  | interface | `{ category, value }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Represents a PDF name token such as `/FlateDecode` with its unescaped name value.                    |
+| `PDFRef`                   | interface | `{ category, id, generation }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Represents an indirect PDF object reference `id generation R`.                                       |
+| `PDFDict`                  | type      | `ReadonlyMap<string, PDFObject>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Represents a PDF dictionary mapping string keys to `PDFObject` values.                               |
+| `PDFStream`                | interface | `{ category, dictionary, raw }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Represents a PDF stream holding its dictionary and encoded payload bytes.                            |
+| `PDFObject`                | type      | `null \| boolean \| number \| Uint8Array<ArrayBuffer> \| PDFName \| PDFRef \| PDFDict \| PDFStream \| readonly PDFObject[]`                                                                                                                                                                                                                                                                                                                                                                                            | Represents any parsed PDF syntactic object.                                                          |
+| `PDFReadMetrics`           | interface | `{ calls, bytes, size, fraction }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Reports byte-read efficiency metrics recorded for an opened PDF document.                            |
+| `PDFDocumentOptions`       | interface | `{ limits?, signal? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Configures a PDF document's safety caps and the signal that cancels opening it.                      |
+| `PDFPageOptions`           | interface | `{ index, reference, mediaBox, cropBox, rotate, dictionary, resources?, limits }`                                                                                                                                                                                                                                                                                                                                                                                                                                      | Configures one resolved page of an opened document.                                                  |
+| `PDFPageInterface`         | interface | `{ index, number, reference, mediaBox, cropBox, width, height, rotate, dictionary, document, resources(), contents() }`                                                                                                                                                                                                                                                                                                                                                                                                | Represents one resolved PDF page with validated geometry and lazy resource/content access.           |
+| `PDFDocumentInterface`     | interface | `{ open(), version, count, trailer, catalog, reads, page(), resolve(), decode() }`                                                                                                                                                                                                                                                                                                                                                                                                                                     | Represents an opened random-access PDF document with lazy page and object resolution.                |
+| `PDFXRefEntry`             | type      | `{ readonly category: 'free'; readonly next: number; readonly generation: number; } \| { readonly category: 'inuse'; readonly offset: number; readonly generation: number; } \| { readonly category: 'compressed'; readonly stream: number; readonly index: number; }`                                                                                                                                                                                                                                                 | Describes one entry in the cross-reference table or stream.                                          |
+| `PDFDocumentState`         | interface | `{ version, trailer, catalog, pages, count }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Holds the cross-reference state an opened document reads objects through.                            |
+| `PDFIndirectObjectResult`  | interface | `{ id, generation, value, stream?, next }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Holds one parsed indirect object definition and where its stream data or successor begins.           |
+| `PDFPageInherited`         | interface | `{ mediaBox?, cropBox?, rotate?, resources? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Holds inherited page-tree attributes accumulated while descending `/Pages`.                          |
+| `PDFGridPreset`            | type      | `'fast' \| 'balanced' \| 'dense'`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Names a vision token budget preset supported by `computePDFGrid`.                                    |
+| `PDFGridOptions`           | interface | `{ preset?, tokens?, dpi?, width?, height?, align? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Configures target pixel grid calculation in `computePDFGrid`.                                        |
+| `PDFGrid`                  | interface | `{ width, height, columns, rows, tokens, scale }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Describes an aligned pixel buffer geometry and its Qwen3.5 vision token grid.                        |
+| `PDFRenderOptions`         | interface | `{ rows? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Configures the raster size and strip height of a page renderer created by `createPDFPageRenderer`.   |
+| `PDFPageRendererOptions`   | interface | `{ width, height, rows }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Configures a page renderer's resolved raster size and strip height.                                  |
+| `PDFPageRendererInterface` | interface | `{ width, height, rows, strips(), render(), scan() }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Defines a page rasterizer that streams strips, assembles a full raster, or extracts a scanned image. |
+| `PDFRasterStrip`           | interface | `{ y, width, height, channels, pixels, peak }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Represents one rendered RGB24 horizontal strip yielded by `PDFPageRendererInterface.strips`.         |
+| `PDFRasterResult`          | interface | `{ width, height, channels, pixels, peak, png() }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Holds a complete RGB24 rasterized page image with its peak strip memory and a PNG encoder.           |
+| `PDFScannedImage`          | type      | `{ readonly encoding: 'jpeg'; readonly width: number; readonly height: number; readonly pixels: Uint8Array<ArrayBuffer>; readonly jpeg: Uint8Array<ArrayBuffer>; } \| { readonly encoding: 'decoded'; readonly width: number; readonly height: number; readonly pixels: Uint8Array<ArrayBuffer>; }`                                                                                                                                                                                                                    | Holds the extracted image of a single-image scanned PDF page.                                        |
+| `PDFMatrix`                | type      | `readonly [a: number, b: number, c: number, d: number, e: number, f: number]`                                                                                                                                                                                                                                                                                                                                                                                                                                          | Represents a 2D affine matrix `[a, b, c, d, e, f]` matching PDF CTM/Tm order.                        |
+| `PDFPoint`                 | type      | `readonly [x: number, y: number]`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Represents a 2D point `[x, y]`.                                                                      |
+| `PDFContour`               | type      | `readonly PDFPoint[]`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Represents a flattened closed or open polyline contour of 2D points.                                 |
+| `PDFOutlineSegment`        | type      | `{ readonly command: 'M'; readonly x: number; readonly y: number; } \| { readonly command: 'L'; readonly x: number; readonly y: number; } \| { readonly command: 'Q'; readonly x1: number; readonly y1: number; readonly x: number; readonly y: number; } \| { readonly command: 'C'; readonly x1: number; readonly y1: number; readonly x2: number; readonly y2: number; readonly x: number; readonly y: number; } \| { readonly command: 'Z'; }`                                                                     | Represents one vector outline command in font or path space.                                         |
+| `PDFOutline`               | type      | `readonly PDFOutlineSegment[]`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Represents a sequence of vector outline segments in font or path space.                              |
+| `PDFDecodedImage`          | interface | `{ width, height, rgb, alpha? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Represents a decoded image buffer with RGB24 samples and optional per-pixel alpha mask.              |
+| `PDFColorSpace`            | type      | `{ readonly category: 'gray'; } \| { readonly category: 'rgb'; } \| { readonly category: 'cmyk'; } \| { readonly category: 'indexed'; readonly base: PDFColorSpace; readonly hival: number; readonly lookup: Uint8Array<ArrayBuffer>; }`                                                                                                                                                                                                                                                                               | Describes a parsed PDF color space used to decode image samples and color operands.                  |
+| `PDFContentToken`          | type      | `{ readonly category: 'operator'; readonly value: string; } \| { readonly category: 'name'; readonly value: string; } \| { readonly category: 'number'; readonly value: number; } \| { readonly category: 'bytes'; readonly value: Uint8Array<ArrayBuffer>; } \| { readonly category: 'array'; readonly value: readonly PDFContentToken[]; } \| { readonly category: 'dictionary'; readonly value: PDFDict; } \| { readonly category: 'image'; readonly dictionary: PDFDict; readonly raw: Uint8Array<ArrayBuffer>; }` | Represents a parsed token from a PDF content stream including inline `BI/ID/EI` images.              |
+| `PDFFillRule`              | type      | `'nonzero' \| 'evenodd'`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Names the PDF fill rule that decides which points a path covers.                                     |
+| `PDFClipRegion`            | interface | `{ contours, rule, bounds, rect? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Describes a single clipping region on the PDF graphics state stack.                                  |
+| `PDFDrawCommand`           | type      | `{ readonly category: 'fill'; readonly contours: readonly PDFContour[]; readonly color: PDFColor; readonly alpha: number; readonly rule: PDFFillRule; readonly clips: readonly PDFClipRegion[]; readonly bounds: PDFBox; } \| { readonly category: 'image'; readonly matrix: PDFMatrix; readonly image: PDFDecodedImage; readonly alpha: number; readonly clips: readonly PDFClipRegion[]; readonly bounds: PDFBox; }`                                                                                                 | Represents one strip-sortable draw command emitted by content-stream interpretation.                 |
+| `PDFColor`                 | type      | `readonly [r: number, g: number, b: number]`                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Represents an RGB color `[r, g, b]` with channels in `0..255`.                                       |
+| `PDFFontProgramInterface`  | interface | `{ encoding, outline() }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Defines one parsed embedded font program that extracts glyph outlines.                               |
+| `PDFTrueTypeFontData`      | interface | `{ sfnt, unitsPerEm, indexToLocFormat, glyfOffset, locaOffset, numGlyphs, hmtxOffset, numberOfHMetrics, unicodeToGid, codeToGid, cff? }`                                                                                                                                                                                                                                                                                                                                                                               | Holds parsed TrueType/OpenType SFNT font tables needed for glyph outline and width extraction.       |
+| `PDFCFFFontData`           | interface | `{ cff, glyphCount, charStrings, globalSubrs, localSubrs, defaultWidthX, nominalWidthX, fontMatrix, nameToGid, codeToGid, fdPrivates, fdSelect? }`                                                                                                                                                                                                                                                                                                                                                                     | Holds parsed CFF (Compact Font Format) font data for Type 2 charstring outline extraction.           |
+| `PDFType1FontData`         | interface | `{ lenIV, fontMatrix, subrs, charStrings, encoding }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Holds parsed Type 1 font data for `/FontFile` charstring outline extraction.                         |
+| `PDFResolvedFont`          | interface | `{ composite, baseFont, defaultWidth, widths, toUnicode?, codeToName, codeToUnicode, cidToGid?, program?, standardWidths? }`                                                                                                                                                                                                                                                                                                                                                                                           | Bundles resolved font metrics, encoding, `/ToUnicode` mapping, and the embedded font program.        |
+| `PDFGraphicsState`         | interface | `{ ctm, clips, fill, stroke, text }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Represents the PDF graphics state snapshot that `q` saves and `Q` restores.                          |
+| `PDFJPEGComponent`         | interface | `{ id, hSample, vSample, quantizer, dcTable, acTable }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Describes one component channel inside a parsed JPEG frame header.                                   |
+| `PDFJPEGHuffmanTable`      | interface | `{ fast, codes, values, maxCode, valOffset }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Describes a parsed JPEG Huffman lookup table with fast 8-bit acceleration and full code arrays.      |
+| `PDFBlobSourceOptions`     | interface | `{ piece? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Configures a `PDFBlobSource` over a browser `Blob`, `File`, or OPFS file handle blob.                |
+| `PDFFileSourceInterface`   | interface | `{ destroyed, destroy() }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Defines a local-file byte source that holds an open descriptor until destroyed.                      |
+| `PDFFileHandleInterface`   | type      | `Pick<FileHandle, 'read' \| 'close'>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Defines the minimal Node `FileHandle` operations required by `PDFFileSource`.                        |
+| `PDFFileSourceOptions`     | interface | `{ size, piece? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Configures a `PDFFileSource` over an already-opened Node `FileHandle`.                               |
+| `PDFFileSourceInput`       | interface | `{ piece?, open?, signal? }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Configures opening a local file through `createPDFFileSource`.                                       |
+
+## Methods
+
+The public methods of each behavioral interface and of each class that carries members of its
+own. An interface table serves the class named for it: `PDFDocument` implements
+`PDFDocumentInterface`, so one table covers both. A class that implements an interface of another
+name carries its own table.
+
+#### `PDFSourceInterface`
+
+| Method | Returns                            | Summary                                    |
+| ------ | ---------------------------------- | ------------------------------------------ |
+| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`. |
+
+#### `PDFMemorySource`
+
+| Method | Returns                            | Summary                                    |
+| ------ | ---------------------------------- | ------------------------------------------ |
+| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`. |
+
+#### `PDFHTTPSource`
+
+| Method | Returns                            | Summary                                                                             |
+| ------ | ---------------------------------- | ----------------------------------------------------------------------------------- |
+| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset` using one or more bounded range requests. |
+
+#### `PDFMeteredSource`
+
+| Method | Returns                            | Summary                                                                        |
+| ------ | ---------------------------------- | ------------------------------------------------------------------------------ |
+| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset` and updates cumulative read metrics. |
+
+#### `PDFBlobSource`
+
+| Method | Returns                            | Summary                                                                 |
+| ------ | ---------------------------------- | ----------------------------------------------------------------------- |
+| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset` using `Blob.prototype.slice`. |
+
+#### `PDFFileSource`
+
+| Method    | Returns                            | Summary                                                                         |
+| --------- | ---------------------------------- | ------------------------------------------------------------------------------- |
+| `read`    | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset` through positioned `FileHandle.read`. |
+| `destroy` | `Promise<void>`                    | Releases the underlying `FileHandle`; repeated calls do nothing.                |
+
+#### `PDFInflaterInterface`
+
+| Method   | Returns                   | Summary                                                                        |
+| -------- | ------------------------- | ------------------------------------------------------------------------------ |
+| `decode` | `Uint8Array<ArrayBuffer>` | Decodes a stream through its `/Filter` pipeline and `/DecodeParms` predictors. |
+
+#### `PDFFontProgramInterface`
+
+| Method    | Returns      | Summary                                                                    |
+| --------- | ------------ | -------------------------------------------------------------------------- |
+| `outline` | `PDFOutline` | Extracts the outline of one character code in normalized 1-em glyph space. |
+
+#### `PDFPageInterface`
+
+| Method      | Returns                            | Summary                                                                                    |
+| ----------- | ---------------------------------- | ------------------------------------------------------------------------------------------ |
+| `resources` | `Promise<PDFDict \| undefined>`    | Resolves the page's effective `/Resources` dictionary, inheriting from `/Pages` ancestors. |
+| `contents`  | `Promise<Uint8Array<ArrayBuffer>>` | Resolves and decodes all `/Contents` streams for this page in order.                       |
+
+#### `PDFDocumentInterface`
+
+| Method    | Returns                     | Summary                                                                                          |
+| --------- | --------------------------- | ------------------------------------------------------------------------------------------------ |
+| `open`    | `Promise<void>`             | Reads the header, cross-reference chain, catalog, and page count; repeated calls share one read. |
+| `page`    | `Promise<PDFPageInterface>` | Lazily traverses `/Pages` to resolve the page at zero-based `index`.                             |
+| `resolve` | `Promise<PDFObject>`        | Resolves an indirect reference, reading from source or `/ObjStm` on demand.                      |
+| `decode`  | `Uint8Array<ArrayBuffer>`   | Decodes a PDF stream through its `/Filter` pipeline and `/DecodeParms` predictors.               |
+
+#### `PDFPageRendererInterface`
+
+| Method   | Returns                                           | Summary                                                                                   |
+| -------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `strips` | `AsyncGenerator<PDFRasterStrip, void, undefined>` | Yields opaque white-composited RGB24 strips of at most `rows` rows, top to bottom.        |
+| `render` | `Promise<PDFRasterResult>`                        | Assembles every strip into one RGB24 raster with a PNG encoder.                           |
+| `scan`   | `Promise<PDFScannedImage \| undefined>`           | Extracts the one dominant image of a scanned page, keeping eligible JPEG bytes unencoded. |
+
+#### `PDFJPEGDecoder`
+
+| Method   | Returns           | Summary                                                                                           |
+| -------- | ----------------- | ------------------------------------------------------------------------------------------------- |
+| `decode` | `PDFDecodedImage` | Parses JPEG markers, decodes all scans, applies IDCT, upsamples chroma, and outputs RGB24 pixels. |
+
+## Patterns
+
+### Open a document and meter its reads
+
+Wrap any source in `PDFMeteredSource` to count the reads a document makes. The document reads the
+header, the trailing cross-reference, and the objects a page names, and nothing else:
+
+```ts
+import { createPDFDocument, PDFMemorySource, PDFMeteredSource } from '@orkestrel/pdf'
+
+const metered = new PDFMeteredSource(new PDFMemorySource(bytes))
+const header = await metered.read(0, 8)
+new TextDecoder().decode(header) // '%PDF-1.4'
+
+const document = await createPDFDocument(metered)
+const page = await document.page(0)
+document.count // 1
+page.width // 612
+page.height // 792
+metered.metrics.calls > 1 // true, the header read plus every read the open and the page needed
+```
+
+### Resolve objects and decode streams
+
+`createPDFDocument` constructs and opens a `PDFDocument` in one call. Construct one directly to call
+`open` yourself, then `resolve` any indirect reference and `decode` any stream. A page exposes its
+`/Resources` dictionary and its decoded content stream:
+
+```ts
+import { isPDFDict, isPDFName, isPDFStream, PDFDocument, PDFMemorySource } from '@orkestrel/pdf'
+
+const document = new PDFDocument(new PDFMemorySource(bytes))
+await document.open()
+const page = await document.page(0)
+
+const dictionary = await document.resolve(page.reference)
+isPDFDict(dictionary) && isPDFName(dictionary.get('Type')) // true, the page dictionary
+
+const resources = await page.resources()
+resources?.has('Font') // true
+const contents = await page.contents()
+new TextDecoder().decode(contents) // 'BT\n/F1 18 Tf\n72 700 Td\n(HELLO-PDF) Tj\nET\n'
+
+const stream = await document.resolve({ category: 'ref', id: 5, generation: 0 })
+isPDFStream(stream) && document.decode(stream).length === contents.length // true
+```
+
+### Stream strips and encode a PNG
+
+`createPDFPageRenderer` sizes a raster from explicit pixels, a DPI, or a grid preset. The `strips`
+generator yields at most `rows` rows at a time, `render` assembles them, and `png` encodes the
+result. `encodePDFPNG` encodes any RGB24 buffer or strip sequence the same way:
+
+```ts
+import { createPDFDocument, createPDFPageRenderer, encodePDFPNG } from '@orkestrel/pdf'
+
+const document = await createPDFDocument(bytes)
+const page = await document.page(0)
+const renderer = createPDFPageRenderer(page, { width: 64, height: 64, rows: 16 })
+
+const heights: number[] = []
+for await (const strip of renderer.strips()) heights.push(strip.height)
+heights // [16, 16, 16, 16]
+
+const raster = await renderer.render()
+raster.peak // 3072, one strip of 64 * 16 * 3 bytes
+const png = await raster.png()
+png.slice(0, 4) // Uint8Array [137, 80, 78, 71]
+const encoded = await encodePDFPNG(raster.width, raster.height, raster.pixels)
+encoded.length === png.length // true
+```
+
+### Extract a scanned page
+
+`scan` answers the one dominant image of a scanned page. A JPEG drawn unrotated over the whole crop
+box returns as `'jpeg'` with its original bytes, and a page that draws text or vector paths
+answers `undefined`:
+
+```ts
+import { createPDFDocument, createPDFPageRenderer } from '@orkestrel/pdf'
+
+const document = await createPDFDocument(scanBytes)
+const scanned = await createPDFPageRenderer(await document.page(0)).scan()
+scanned?.encoding // 'jpeg'
+scanned?.encoding === 'jpeg' && scanned.jpeg.length > 0 // true, the original DCTDecode bytes
+await createPDFPageRenderer(await document.page(1)).scan() // undefined, the page fills a vector path
+```
+
+### Size a raster on the vision token grid
+
+`computePDFGrid` snaps a page size to a grid of vision tokens, and `createPDFPageRenderer` takes the
+same options:
+
+```ts
+import { computePDFGrid, createPDFPageRenderer } from '@orkestrel/pdf'
+
+const grid = computePDFGrid(612, 792, { preset: 'dense' })
+grid.width // 896
+grid.height // 1152
+grid.tokens // 1008
+
+createPDFPageRenderer(page, { preset: 'dense' }).width // 896
+```
+
+### Read over HTTP, from a Blob, or from a local file
+
+`createPDFHTTPSource` probes the server for `206` byte ranges before it returns. The browser face
+reads a `Blob` or `File`, and the server face reads a local file by position and releases its
+descriptor on `destroy`:
+
+```ts
+import { createPDFDocument, createPDFHTTPSource } from '@orkestrel/pdf'
+
+const source = await createPDFHTTPSource('https://example.com/document.pdf')
+const document = await createPDFDocument(source)
+document.count // 1
+```
+
+```ts
+import { createPDFDocument } from '@orkestrel/pdf'
+import { createPDFBlobSource, PDFBlobSource } from '@orkestrel/pdf/browser'
+
+const blob = new PDFBlobSource(new Blob([bytes]))
+new TextDecoder().decode(await blob.read(0, 5)) // '%PDF-'
+const document = await createPDFDocument(createPDFBlobSource(new Blob([bytes])))
+document.count // 1
+```
+
+```ts
+import { createPDFDocument } from '@orkestrel/pdf'
+import { createPDFFileSource } from '@orkestrel/pdf/server'
+
+const source = await createPDFFileSource('document.pdf')
+const document = await createPDFDocument(source)
+new TextDecoder().decode(await source.read(0, 5)) // '%PDF-'
+await source.destroy()
+source.destroyed // true
+```
+
+### Decode streams, images, and glyph outlines
+
+The decoders behind the renderer are public: `PDFInflater` applies a stream's filters under byte
+and expansion caps, `PDFJPEGDecoder` decodes JPEG bytes to RGB24, and `PDFFontProgram` extracts a
+glyph outline from an embedded font program:
+
+```ts
+import { PDF_DEFAULT_LIMITS, PDFFontProgram, PDFInflater, PDFJPEGDecoder } from '@orkestrel/pdf'
+
+const inflater = new PDFInflater(PDF_DEFAULT_LIMITS.stream)
+new TextDecoder().decode(inflater.decode(flateStream)) // 'hello pdf'
+
+const decoded = new PDFJPEGDecoder(jpegBytes).decode()
+decoded.rgb.length === decoded.width * decoded.height * 3 // true
+
+const program = new PDFFontProgram(fontBytes)
+const outline = program.outline(font, 65)
+outline[0]?.command // 'M'
+```
+
+### Branch on a refusal
+
+Every refusal is a `PDFError`. Narrow with `isPDFError` and branch on `code`, never on the message:
+
+```ts
+import { createPDFDocument, createPDFPageRenderer, isPDFError, PDFError } from '@orkestrel/pdf'
+
+try {
+	await createPDFDocument(new Uint8Array([1, 2, 3]))
+} catch (error) {
+	if (isPDFError(error)) error.code // 'FORMAT', the bytes carry no %PDF- header
+}
+
+try {
+	await createPDFPageRenderer(page).scan(AbortSignal.abort())
+} catch (error) {
+	if (isPDFError(error)) error.code // 'ABORT'
+}
+
+const refusal = new PDFError('Encrypted PDF.', { code: 'ENCRYPTED' })
+isPDFError(refusal) // true
+isPDFError(new Error('Encrypted PDF.')) // false
+```
+
+## Tests
+
+These tests pin the behaviour this guide documents:
+
+- [`tests/guides.test.ts`](../tests/guides.test.ts) — the `## Surface` ↔ source barrel bijection
+  (value and type exports across `src/core`, `src/browser`, and `src/server`), the `## Methods` ↔
+  interface and class method bijection, the equality gate (every `Summary` and `Signature` cell
+  against its declaration, and the README pitch against this guide's tagline), and the Patterns
+  fences, transcribed and run against the real exports so that every trailing comment naming a
+  returned value is checked against that value.
+- [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts) — the grid, limit,
+  range, and PNG helpers.
+- [`tests/src/core/parsers.test.ts`](../tests/src/core/parsers.test.ts) — the token, string,
+  value, box, and range-response parsers.
+- [`tests/src/core/validators.test.ts`](../tests/src/core/validators.test.ts) — the PDF value
+  guards.
+- [`tests/src/core/errors.test.ts`](../tests/src/core/errors.test.ts) — `PDFError` and the
+  `isPDFError` brand check.
+- [`tests/src/core/sources/PDFMemorySource.test.ts`](../tests/src/core/sources/PDFMemorySource.test.ts),
+  [`tests/src/core/sources/PDFHTTPSource.test.ts`](../tests/src/core/sources/PDFHTTPSource.test.ts),
+  and
+  [`tests/src/core/sources/PDFMeteredSource.test.ts`](../tests/src/core/sources/PDFMeteredSource.test.ts)
+  — the core byte sources.
+- [`tests/src/core/documents/PDFDocument.test.ts`](../tests/src/core/documents/PDFDocument.test.ts)
+  and [`tests/src/core/documents/PDFPage.test.ts`](../tests/src/core/documents/PDFPage.test.ts) —
+  the document, its cross-reference chains, and the page handle.
+- [`tests/src/core/filters/PDFInflater.test.ts`](../tests/src/core/filters/PDFInflater.test.ts),
+  [`tests/src/core/fonts/PDFFontProgram.test.ts`](../tests/src/core/fonts/PDFFontProgram.test.ts),
+  and
+  [`tests/src/core/images/PDFJPEGDecoder.test.ts`](../tests/src/core/images/PDFJPEGDecoder.test.ts)
+  — the stream, font, and JPEG decoders.
+- [`tests/src/core/renderers/PDFPageRenderer.test.ts`](../tests/src/core/renderers/PDFPageRenderer.test.ts)
+  — the renderer's `strips`, `render`, and `scan`, including the JPEG fast path, the
+  non-scanned `undefined` answer, and abort handling.
+- [`tests/src/browser/sources/PDFBlobSource.test.ts`](../tests/src/browser/sources/PDFBlobSource.test.ts)
+  — the `Blob` source in a real browser.
+- [`tests/src/server/sources/PDFFileSource.test.ts`](../tests/src/server/sources/PDFFileSource.test.ts)
+  — the local-file source.

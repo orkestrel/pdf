@@ -7,7 +7,8 @@ import { PDFError } from '../errors.js'
  *
  * @example
  * ```ts
- * typeof PDFJPEGDecoder // 'function'
+ * const decoded = new PDFJPEGDecoder(jpegBytes).decode()
+ * decoded.rgb.length === decoded.width * decoded.height * 3 // true
  * ```
  */
 export class PDFJPEGDecoder {

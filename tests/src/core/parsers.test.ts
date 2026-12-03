@@ -18,6 +18,13 @@ describe('parsePDFContentRange', () => {
 		expect(parsePDFContentRange('bytes 0-1000/1000')).toBeUndefined()
 		expect(parsePDFContentRange(null)).toBeUndefined()
 	})
+
+	it('trims the header, ignores keyword case, and refuses another unit or non-numeric span', () => {
+		expect(parsePDFContentRange(' BYTES 5-9/20 ')).toStrictEqual([5, 9, 20])
+		expect(parsePDFContentRange('items 0-1/2')).toBeUndefined()
+		expect(parsePDFContentRange('bytes a-b/c')).toBeUndefined()
+		expect(parsePDFContentRange('bytes 0-1/*')).toBeUndefined()
+	})
 })
 
 describe('parsePDFRangeResponse', () => {
@@ -44,6 +51,14 @@ describe('parsePDFToken', () => {
 		expect(parsePDFToken(encodeASCIIBytes('obj 1'), 0)).toStrictEqual(['obj', 3])
 		expect(parsePDFToken(encodeASCIIBytes('   '), 0)).toBeUndefined()
 	})
+
+	it('reads the closing dictionary delimiter, a single delimiter, and a token that ends at a delimiter', () => {
+		expect(parsePDFToken(encodeASCIIBytes('>> x'), 0)).toStrictEqual(['>>', 2])
+		expect(parsePDFToken(encodeASCIIBytes('[1]'), 0)).toStrictEqual(['[', 1])
+		expect(parsePDFToken(encodeASCIIBytes('/Name'), 0)).toStrictEqual(['/', 1])
+		expect(parsePDFToken(encodeASCIIBytes('abc]'), 0)).toStrictEqual(['abc', 3])
+		expect(parsePDFToken(encodeASCIIBytes('abc'), 3)).toBeUndefined()
+	})
 })
 
 describe('parsePDFLiteralString', () => {
@@ -53,6 +68,23 @@ describe('parsePDFLiteralString', () => {
 			8,
 		])
 		expect(parsePDFLiteralString(encodeASCIIBytes('(open'), 0)).toBeUndefined()
+	})
+
+	it('decodes octal escapes of one to three digits, control escapes, and line continuations', () => {
+		expect(parsePDFLiteralString(encodeASCIIBytes('(\\101\\60\\7)'), 0)).toStrictEqual([
+			Uint8Array.of(65, 48, 7),
+			11,
+		])
+		expect(parsePDFLiteralString(encodeASCIIBytes('(\\r\\t\\b\\f\\q)'), 0)?.[0]).toStrictEqual(
+			Uint8Array.of(13, 9, 8, 12, 113),
+		)
+		expect(parsePDFLiteralString(encodeASCIIBytes('(a\\\nb\\\r\nc\\\rd)'), 0)?.[0]).toStrictEqual(
+			Uint8Array.of(97, 98, 99, 100),
+		)
+	})
+
+	it('answers undefined for a string that ends inside an escape', () => {
+		expect(parsePDFLiteralString(encodeASCIIBytes('(abc\\'), 0)).toBeUndefined()
 	})
 })
 
@@ -66,6 +98,14 @@ describe('parsePDFHexString', () => {
 		expect(captureThrown(() => parsePDFHexString(encodeASCIIBytes('<4G>'), 0))).toMatchObject({
 			code: 'FORMAT',
 		})
+	})
+
+	it('skips embedded whitespace and accepts an empty string', () => {
+		expect(parsePDFHexString(encodeASCIIBytes('<4 1\n42>'), 0)).toStrictEqual([
+			Uint8Array.of(0x41, 0x42),
+			8,
+		])
+		expect(parsePDFHexString(encodeASCIIBytes('<>'), 0)).toStrictEqual([new Uint8Array(0), 2])
 	})
 })
 
@@ -95,6 +135,35 @@ describe('parsePDFValue', () => {
 		})
 		expect(parsePDFValue(encodeASCIIBytes('[1 2'))).toBeUndefined()
 	})
+
+	it('parses numbers, keeps an object number that is not followed by a reference, and answers undefined at the end', () => {
+		expect(parsePDFValue(encodeASCIIBytes('42'))).toStrictEqual([42, 2])
+		expect(parsePDFValue(encodeASCIIBytes('-7'))).toStrictEqual([-7, 2])
+		expect(parsePDFValue(encodeASCIIBytes('.5'))).toStrictEqual([0.5, 2])
+		expect(parsePDFValue(encodeASCIIBytes('12 0 obj'))).toStrictEqual([12, 2])
+		expect(parsePDFValue(encodeASCIIBytes('false'))).toStrictEqual([false, 5])
+		expect(parsePDFValue(encodeASCIIBytes('   '))).toBeUndefined()
+		expect(parsePDFValue(encodeASCIIBytes('7'), 5)).toBeUndefined()
+	})
+
+	it('parses a nested dictionary and answers undefined for an unclosed dictionary', () => {
+		const parsed = parsePDFValue(encodeASCIIBytes('<< /Inner << /K [1] >> >>'))
+		const inner = asPDFMap(asPDFMap(parsed?.[0]).get('Inner'))
+		expect(inner.get('K')).toStrictEqual([1])
+		expect(parsePDFValue(encodeASCIIBytes('<< /A 1'))).toBeUndefined()
+		expect(parsePDFValue(encodeASCIIBytes('<< /A'))).toBeUndefined()
+	})
+
+	it('refuses a non-name dictionary key and an unknown keyword with FORMAT', () => {
+		expect(captureThrown(() => parsePDFValue(encodeASCIIBytes('<< 1 2 >>')))).toMatchObject({
+			code: 'FORMAT',
+			message: expect.stringContaining('Expected PDF name key'),
+		})
+		expect(captureThrown(() => parsePDFValue(encodeASCIIBytes('endobj')))).toMatchObject({
+			code: 'FORMAT',
+			message: expect.stringContaining('Unexpected PDF token "endobj"'),
+		})
+	})
 })
 
 describe('parsePDFBox', () => {
@@ -102,5 +171,8 @@ describe('parsePDFBox', () => {
 		expect(parsePDFBox([612, 792, 0, 0])).toStrictEqual([0, 0, 612, 792])
 		expect(parsePDFBox([0, 0, 1])).toBeUndefined()
 		expect(parsePDFBox(null)).toBeUndefined()
+		expect(parsePDFBox([0, 0, Number.NaN, 792])).toBeUndefined()
+		expect(parsePDFBox([0, 0, 1, 2, 3])).toBeUndefined()
+		expect(parsePDFBox([0, 0, 612, null])).toBeUndefined()
 	})
 })

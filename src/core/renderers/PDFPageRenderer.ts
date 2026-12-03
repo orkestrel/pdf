@@ -247,6 +247,168 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		}
 	}
 
+	/**
+	 * Extracts the one dominant image of a scanned page, keeping eligible `DCTDecode` bytes unencoded.
+	 *
+	 * @remarks
+	 * Answers `undefined` when the page draws text or vector paths, draws more or fewer than one image,
+	 * or covers less than half the page with it. A JPEG drawn unrotated at its native size over the
+	 * whole crop box returns as `'jpeg'` with its original bytes; any other image renders at its native
+	 * resolution and returns as `'decoded'`.
+	 *
+	 * @param signal - Optional abort signal cancelling reads and decoding
+	 * @returns The scanned image, or `undefined` for a page that is not a single scanned image
+	 * @throws {@link PDFError} With `FORMAT`, `LIMIT`, `UNSUPPORTED`, or `ABORT` on failure
+	 */
+	async scan(signal?: AbortSignal): Promise<PDFScannedImage | undefined> {
+		checkPDFSignal(signal, 'Extracting scanned PDF page')
+		const page = this.#page
+		const resources = await page.resources(signal)
+		const content = await page.contents(signal)
+		if (content.length === 0) return undefined
+		const tokens = this.#parseContentTokens(content)
+		const textOrVectorOps = new Set([
+			'Tj',
+			'TJ',
+			"'",
+			'"',
+			'f',
+			'F',
+			'f*',
+			'S',
+			's',
+			'B',
+			'B*',
+			'b',
+			'b*',
+		])
+		let imageCount = 0
+		let imageName: string | undefined = undefined
+		let inlineStream: PDFStream | undefined = undefined
+		let activeCtm: PDFMatrix = [1, 0, 0, 1, 0, 0]
+		let imageCtm: PDFMatrix = [1, 0, 0, 1, 0, 0]
+		const ctmStack: PDFMatrix[] = []
+		const numStack: number[] = []
+		let lastName: string | undefined = undefined
+
+		for (let i = 0; i < tokens.length; i += 1) {
+			const tok = tokens[i]
+			if (tok === undefined) continue
+			if (tok.category === 'number') {
+				numStack.push(tok.value)
+				continue
+			}
+			if (tok.category === 'name') {
+				lastName = tok.value
+				continue
+			}
+			if (tok.category === 'image') {
+				imageCount += 1
+				inlineStream = { category: 'stream', dictionary: tok.dictionary, raw: tok.raw }
+				imageCtm = activeCtm
+				numStack.length = 0
+				lastName = undefined
+				continue
+			}
+			if (tok.category !== 'operator') {
+				numStack.length = 0
+				lastName = undefined
+				continue
+			}
+			const op = tok.value
+			if (textOrVectorOps.has(op)) return undefined
+			if (op === 'q') {
+				ctmStack.push(activeCtm)
+			} else if (op === 'Q') {
+				activeCtm = ctmStack.pop() ?? activeCtm
+			} else if (op === 'cm' && numStack.length >= 6) {
+				const tail = numStack.slice(numStack.length - 6)
+				activeCtm = this.#multiplyMatrix(activeCtm, [
+					tail[0] ?? 1,
+					tail[1] ?? 0,
+					tail[2] ?? 0,
+					tail[3] ?? 1,
+					tail[4] ?? 0,
+					tail[5] ?? 0,
+				])
+			} else if (op === 'Do' && lastName !== undefined) {
+				imageCount += 1
+				imageName = lastName
+				imageCtm = activeCtm
+			}
+			numStack.length = 0
+			lastName = undefined
+		}
+		if (imageCount !== 1) return undefined
+
+		const xobjEntry =
+			inlineStream !== undefined
+				? inlineStream
+				: await this.#resolvePageImageXObject(page, resources, imageName, signal)
+		if (xobjEntry === undefined) return undefined
+		const subtype = xobjEntry.dictionary.get('Subtype')
+		if (inlineStream === undefined && (!isPDFName(subtype) || subtype.value !== 'Image')) {
+			return undefined
+		}
+		const imgW = xobjEntry.dictionary.get('Width')
+		const imgH = xobjEntry.dictionary.get('Height')
+		if (!isPDFPositiveInteger(imgW) || !isPDFPositiveInteger(imgH)) return undefined
+
+		const drawnW = Math.hypot(imageCtm[0], imageCtm[1])
+		const drawnH = Math.hypot(imageCtm[2], imageCtm[3])
+		const pageArea = page.width * page.height
+		if (drawnW * drawnH < pageArea * 0.5) return undefined
+
+		const filter = xobjEntry.dictionary.get('Filter')
+		const isDirectJpeg =
+			isPDFName(filter) &&
+			(filter.value === 'DCTDecode' || filter.value === 'DCT') &&
+			xobjEntry.dictionary.get('SMask') === undefined &&
+			xobjEntry.dictionary.get('Mask') === undefined &&
+			xobjEntry.dictionary.get('Decode') === undefined
+
+		const cropMatchesImage =
+			page.rotate === 0 &&
+			Math.abs(page.cropBox[0]) < 0.5 &&
+			Math.abs(page.cropBox[1]) < 0.5 &&
+			Math.abs(page.cropBox[2] - imgW) < 0.5 &&
+			Math.abs(page.cropBox[3] - imgH) < 0.5 &&
+			Math.abs(imageCtm[0] - imgW) < 0.5 &&
+			Math.abs(imageCtm[1]) < 0.1 &&
+			Math.abs(imageCtm[2]) < 0.1 &&
+			Math.abs(imageCtm[3] - imgH) < 0.5 &&
+			Math.abs(imageCtm[4]) < 0.5 &&
+			Math.abs(imageCtm[5]) < 0.5
+
+		if (isDirectJpeg && cropMatchesImage) {
+			const decoded = new PDFJPEGDecoder(xobjEntry.raw).decode()
+			return {
+				encoding: 'jpeg',
+				width: decoded.width,
+				height: decoded.height,
+				pixels: decoded.rgb,
+				jpeg: xobjEntry.raw,
+			}
+		}
+
+		const pxPerPtX = drawnW > 0 ? imgW / drawnW : 1
+		const pxPerPtY = drawnH > 0 ? imgH / drawnH : 1
+		const swapped = page.rotate === 90 || page.rotate === 270
+		const targetW = Math.max(1, Math.round(page.width * (swapped ? pxPerPtY : pxPerPtX)))
+		const targetH = Math.max(1, Math.round(page.height * (swapped ? pxPerPtX : pxPerPtY)))
+		const rendered = await new PDFPageRenderer(page, {
+			width: targetW,
+			height: targetH,
+			rows: this.#rows,
+		}).render(signal)
+		return {
+			encoding: 'decoded',
+			width: rendered.width,
+			height: rendered.height,
+			pixels: rendered.pixels,
+		}
+	}
+
 	// Interprets the page content once and shares the result with every later call.
 	#prepare(signal: AbortSignal | undefined): Promise<void> {
 		this.#prepared ??= this.#interpretPage(signal)
@@ -2100,168 +2262,6 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const rawRef = xobjDict.get(imageName)
 		const resolved = isPDFRef(rawRef) ? await page.document.resolve(rawRef, signal) : rawRef
 		return isPDFStream(resolved) ? resolved : undefined
-	}
-
-	/**
-	 * Extracts the one dominant image of a scanned page, keeping eligible `DCTDecode` bytes unencoded.
-	 *
-	 * @remarks
-	 * Answers `undefined` when the page draws text or vector paths, draws more or fewer than one image,
-	 * or covers less than half the page with it. A JPEG drawn unrotated at its native size over the
-	 * whole crop box returns as `'jpeg'` with its original bytes; any other image renders at its native
-	 * resolution and returns as `'decoded'`.
-	 *
-	 * @param signal - Optional abort signal cancelling reads and decoding
-	 * @returns The scanned image, or `undefined` for a page that is not a single scanned image
-	 * @throws {@link PDFError} With `FORMAT`, `LIMIT`, `UNSUPPORTED`, or `ABORT` on failure
-	 */
-	async scan(signal?: AbortSignal): Promise<PDFScannedImage | undefined> {
-		checkPDFSignal(signal, 'Extracting scanned PDF page')
-		const page = this.#page
-		const resources = await page.resources(signal)
-		const content = await page.contents(signal)
-		if (content.length === 0) return undefined
-		const tokens = this.#parseContentTokens(content)
-		const textOrVectorOps = new Set([
-			'Tj',
-			'TJ',
-			"'",
-			'"',
-			'f',
-			'F',
-			'f*',
-			'S',
-			's',
-			'B',
-			'B*',
-			'b',
-			'b*',
-		])
-		let imageCount = 0
-		let imageName: string | undefined = undefined
-		let inlineStream: PDFStream | undefined = undefined
-		let activeCtm: PDFMatrix = [1, 0, 0, 1, 0, 0]
-		let imageCtm: PDFMatrix = [1, 0, 0, 1, 0, 0]
-		const ctmStack: PDFMatrix[] = []
-		const numStack: number[] = []
-		let lastName: string | undefined = undefined
-
-		for (let i = 0; i < tokens.length; i += 1) {
-			const tok = tokens[i]
-			if (tok === undefined) continue
-			if (tok.category === 'number') {
-				numStack.push(tok.value)
-				continue
-			}
-			if (tok.category === 'name') {
-				lastName = tok.value
-				continue
-			}
-			if (tok.category === 'image') {
-				imageCount += 1
-				inlineStream = { category: 'stream', dictionary: tok.dictionary, raw: tok.raw }
-				imageCtm = activeCtm
-				numStack.length = 0
-				lastName = undefined
-				continue
-			}
-			if (tok.category !== 'operator') {
-				numStack.length = 0
-				lastName = undefined
-				continue
-			}
-			const op = tok.value
-			if (textOrVectorOps.has(op)) return undefined
-			if (op === 'q') {
-				ctmStack.push(activeCtm)
-			} else if (op === 'Q') {
-				activeCtm = ctmStack.pop() ?? activeCtm
-			} else if (op === 'cm' && numStack.length >= 6) {
-				const tail = numStack.slice(numStack.length - 6)
-				activeCtm = this.#multiplyMatrix(activeCtm, [
-					tail[0] ?? 1,
-					tail[1] ?? 0,
-					tail[2] ?? 0,
-					tail[3] ?? 1,
-					tail[4] ?? 0,
-					tail[5] ?? 0,
-				])
-			} else if (op === 'Do' && lastName !== undefined) {
-				imageCount += 1
-				imageName = lastName
-				imageCtm = activeCtm
-			}
-			numStack.length = 0
-			lastName = undefined
-		}
-		if (imageCount !== 1) return undefined
-
-		const xobjEntry =
-			inlineStream !== undefined
-				? inlineStream
-				: await this.#resolvePageImageXObject(page, resources, imageName, signal)
-		if (xobjEntry === undefined) return undefined
-		const subtype = xobjEntry.dictionary.get('Subtype')
-		if (inlineStream === undefined && (!isPDFName(subtype) || subtype.value !== 'Image')) {
-			return undefined
-		}
-		const imgW = xobjEntry.dictionary.get('Width')
-		const imgH = xobjEntry.dictionary.get('Height')
-		if (!isPDFPositiveInteger(imgW) || !isPDFPositiveInteger(imgH)) return undefined
-
-		const drawnW = Math.hypot(imageCtm[0], imageCtm[1])
-		const drawnH = Math.hypot(imageCtm[2], imageCtm[3])
-		const pageArea = page.width * page.height
-		if (drawnW * drawnH < pageArea * 0.5) return undefined
-
-		const filter = xobjEntry.dictionary.get('Filter')
-		const isDirectJpeg =
-			isPDFName(filter) &&
-			(filter.value === 'DCTDecode' || filter.value === 'DCT') &&
-			xobjEntry.dictionary.get('SMask') === undefined &&
-			xobjEntry.dictionary.get('Mask') === undefined &&
-			xobjEntry.dictionary.get('Decode') === undefined
-
-		const cropMatchesImage =
-			page.rotate === 0 &&
-			Math.abs(page.cropBox[0]) < 0.5 &&
-			Math.abs(page.cropBox[1]) < 0.5 &&
-			Math.abs(page.cropBox[2] - imgW) < 0.5 &&
-			Math.abs(page.cropBox[3] - imgH) < 0.5 &&
-			Math.abs(imageCtm[0] - imgW) < 0.5 &&
-			Math.abs(imageCtm[1]) < 0.1 &&
-			Math.abs(imageCtm[2]) < 0.1 &&
-			Math.abs(imageCtm[3] - imgH) < 0.5 &&
-			Math.abs(imageCtm[4]) < 0.5 &&
-			Math.abs(imageCtm[5]) < 0.5
-
-		if (isDirectJpeg && cropMatchesImage) {
-			const decoded = new PDFJPEGDecoder(xobjEntry.raw).decode()
-			return {
-				encoding: 'jpeg',
-				width: decoded.width,
-				height: decoded.height,
-				pixels: decoded.rgb,
-				jpeg: xobjEntry.raw,
-			}
-		}
-
-		const pxPerPtX = drawnW > 0 ? imgW / drawnW : 1
-		const pxPerPtY = drawnH > 0 ? imgH / drawnH : 1
-		const swapped = page.rotate === 90 || page.rotate === 270
-		const targetW = Math.max(1, Math.round(page.width * (swapped ? pxPerPtY : pxPerPtX)))
-		const targetH = Math.max(1, Math.round(page.height * (swapped ? pxPerPtX : pxPerPtY)))
-		const rendered = await new PDFPageRenderer(page, {
-			width: targetW,
-			height: targetH,
-			rows: this.#rows,
-		}).render(signal)
-		return {
-			encoding: 'decoded',
-			width: rendered.width,
-			height: rendered.height,
-			pixels: rendered.pixels,
-		}
 	}
 
 	// Parses a hex-encoded UTF-16BE string from a `/ToUnicode` CMap into a JavaScript string.

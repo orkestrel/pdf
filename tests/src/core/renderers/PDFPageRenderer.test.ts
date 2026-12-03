@@ -13,6 +13,49 @@ import {
 	encodeASCIIBytes,
 } from '../../../setup.js'
 
+// One document whose pages each draw the shared 8 by 8 JPEG `/Im1` differently, for the scan cases.
+const SCAN_JPEG = buildMinimalGrayJPEG()
+const SCAN_PAGES = [
+	{ box: '[0 0 8 8]', entries: '', content: 'q 8 0 0 8 0 0 cm /Im1 Do Q' },
+	{ box: '[0 0 8 8]', entries: '', content: 'BT /F1 12 Tf 0 0 Td (Hi) Tj ET' },
+	{ box: '[0 0 8 8]', entries: '', content: 'q 8 0 0 8 0 0 cm /Im1 Do Q 0 0 4 4 re f' },
+	{ box: '[0 0 8 8]', entries: '', content: '' },
+	{
+		box: '[0 0 8 8]',
+		entries: '',
+		content: 'q 8 0 0 8 0 0 cm /Im1 Do Q q 8 0 0 8 0 0 cm /Im1 Do Q',
+	},
+	{ box: '[0 0 16 16]', entries: '', content: 'q 4 0 0 4 0 0 cm /Im1 Do Q' },
+	{ box: '[0 0 8 8]', entries: '', content: 'q 8 0 0 8 0 0 cm /Gone Do Q' },
+	{ box: '[0 0 8 8]', entries: '/Rotate 90', content: 'q 8 0 0 8 0 0 cm /Im1 Do Q' },
+] as const
+const SCAN_PDF = buildClassicPDF(
+	[
+		{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+		{
+			id: 2,
+			body: encodeASCIIBytes(
+				`<< /Type /Pages /Kids [${SCAN_PAGES.map((_, index) => `${10 + index * 2} 0 R`).join(' ')}] /Count ${SCAN_PAGES.length} >>`,
+			),
+		},
+		buildPDFStreamObject(
+			4,
+			'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode',
+			SCAN_JPEG,
+		),
+		...SCAN_PAGES.flatMap((page, index) => [
+			{
+				id: 10 + index * 2,
+				body: encodeASCIIBytes(
+					`<< /Type /Page /Parent 2 0 R /MediaBox ${page.box} ${page.entries} /Resources << /XObject << /Im1 4 0 R >> >> /Contents ${11 + index * 2} 0 R >>`,
+				),
+			},
+			buildPDFStreamObject(11 + index * 2, '', encodeASCIIBytes(page.content)),
+		]),
+	],
+	1,
+)
+
 describe('PDFPageRenderer', () => {
 	it('streams strips of at most rows rows bounded by the peak strip size', async () => {
 		const pdf = buildClassicPDF(
@@ -225,5 +268,42 @@ describe('PDFPageRenderer', () => {
 		await expect(renderer.render(controller.signal)).rejects.toMatchObject({ code: 'ABORT' })
 		await expect(renderer.strips(controller.signal).next()).rejects.toMatchObject({ code: 'ABORT' })
 		await expect(renderer.scan(controller.signal)).rejects.toMatchObject({ code: 'ABORT' })
+	})
+
+	it('scans a whole-page JPEG as a jpeg passthrough that keeps the original bytes', async () => {
+		const page = await (await createPDFDocument(SCAN_PDF)).page(0)
+		const scanned = await createPDFPageRenderer(page).scan(new AbortController().signal)
+		expect(scanned?.encoding).toBe('jpeg')
+		expect(scanned?.width).toBe(8)
+		expect(scanned?.height).toBe(8)
+		expect(scanned?.pixels.length).toBe(8 * 8 * 3)
+		expect(scanned?.encoding === 'jpeg' ? scanned.jpeg : undefined).toStrictEqual(SCAN_JPEG)
+	})
+
+	it.for([
+		['text', 1],
+		['a vector path', 2],
+		['no content', 3],
+		['two images', 4],
+		['an image under half the page', 5],
+		['a missing image resource', 6],
+	] as const)('answers undefined for a page that draws %s', async ([, index]) => {
+		const page = await (await createPDFDocument(SCAN_PDF)).page(index)
+		expect(await createPDFPageRenderer(page).scan()).toBeUndefined()
+	})
+
+	it('renders a rotated page image as decoded pixels instead of passing the JPEG through', async () => {
+		const page = await (await createPDFDocument(SCAN_PDF)).page(7)
+		const scanned = await createPDFPageRenderer(page).scan()
+		expect(scanned?.encoding).toBe('decoded')
+		expect([scanned?.width, scanned?.height]).toStrictEqual([8, 8])
+		expect(scanned?.pixels.length).toBe(8 * 8 * 3)
+	})
+
+	it('rejects with ABORT when the signal aborts before the scan reads the page', async () => {
+		const page = await (await createPDFDocument(SCAN_PDF)).page(0)
+		const renderer = createPDFPageRenderer(page)
+		await expect(renderer.scan(AbortSignal.abort())).rejects.toMatchObject({ code: 'ABORT' })
+		expect((await renderer.scan())?.encoding).toBe('jpeg')
 	})
 })

@@ -4,8 +4,10 @@ import {
 	isPDFArray,
 	isPDFBox,
 	isPDFDict,
+	isPDFHeaderRecord,
 	isPDFName,
 	isPDFObject,
+	isPDFPositiveNumber,
 	isPDFRef,
 	isPDFSource,
 	isPDFStream,
@@ -14,6 +16,24 @@ import {
 import { describe, expect, it } from 'vitest'
 
 describe('core PDF validators', () => {
+	it('validates positive finite numbers and refuses zero, negatives, infinities, and non-numbers', () => {
+		expect(isPDFPositiveNumber(0.5)).toBe(true)
+		expect(isPDFPositiveNumber(0)).toBe(false)
+		expect(isPDFPositiveNumber(-2)).toBe(false)
+		expect(isPDFPositiveNumber(Number.POSITIVE_INFINITY)).toBe(false)
+		expect(isPDFPositiveNumber(Number.NaN)).toBe(false)
+		expect(isPDFPositiveNumber('1')).toBe(false)
+	})
+
+	it('validates a header record of string values and refuses non-string values and non-records', () => {
+		expect(isPDFHeaderRecord({})).toBe(true)
+		expect(isPDFHeaderRecord({ authorization: 'Bearer token' })).toBe(true)
+		expect(isPDFHeaderRecord({ retries: 3 })).toBe(false)
+		expect(isPDFHeaderRecord(['a'])).toBe(false)
+		expect(isPDFHeaderRecord(null)).toBe(false)
+		expect(isPDFHeaderRecord('authorization')).toBe(false)
+	})
+
 	it('validates integer bounds cleanly', () => {
 		expect(isPDFNonNegativeInteger(0)).toBe(true)
 		expect(isPDFNonNegativeInteger(-1)).toBe(false)
