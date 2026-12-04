@@ -27,6 +27,7 @@ const optimizeDeps = {
 		'@orkestrel/contract',
 		'@orkestrel/queue',
 		'@orkestrel/worker',
+		'@orkestrel/worker/browser',
 	],
 }
 
