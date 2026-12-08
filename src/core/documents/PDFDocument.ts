@@ -58,7 +58,7 @@ import { PDFPage } from './PDFPage.js'
  *
  * @example
  * ```ts
- * const document = new PDFDocument(createPDFMemorySource(bytes))
+ * const document = new PDFDocument(createPDFInMemorySource(bytes))
  * await document.open()
  * document.count // 1
  * ```

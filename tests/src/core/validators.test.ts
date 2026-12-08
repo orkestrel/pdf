@@ -1,5 +1,5 @@
 import {
-	createPDFMemorySource,
+	createPDFInMemorySource,
 	PDF_OBJECT_DEPTH_LIMIT,
 	isPDFBox,
 	isPDFByteArray,
@@ -50,7 +50,7 @@ describe('core PDF validators', () => {
 	})
 
 	it('validates PDF sources, names, references, dictionaries, streams, boxes, and objects', () => {
-		const mem = createPDFMemorySource(new Uint8Array([1, 2, 3]))
+		const mem = createPDFInMemorySource(new Uint8Array([1, 2, 3]))
 		expect(isPDFSource(mem)).toBe(true)
 		expect(isPDFSource(new Uint8Array(3))).toBe(false)
 		expect(isPDFSource({ size: -1, read: () => undefined })).toBe(false)

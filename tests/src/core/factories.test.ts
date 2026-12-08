@@ -6,7 +6,7 @@ import {
 	createPDFPageRenderer,
 	isPDFError,
 	PDFHTTPSource,
-	PDFMemorySource,
+	PDFInMemorySource,
 	PDFMeteredSource,
 	PDFPageAnalyzer,
 	renderPDFText,
@@ -63,7 +63,7 @@ describe('createPDFPageRenderer', () => {
 
 describe('createPDFPageAnalyzer', () => {
 	it('creates a page analyzer instance that reads nothing until asked', async () => {
-		const metered = new PDFMeteredSource(new PDFMemorySource(buildSimpleBlankPDF()))
+		const metered = new PDFMeteredSource(new PDFInMemorySource(buildSimpleBlankPDF()))
 		const page = await (await createPDFDocument(metered)).page(0)
 		const before = metered.profile.calls
 		const analyzer = createPDFPageAnalyzer(page, { layout: { gutter: 2 } })
@@ -79,7 +79,7 @@ describe('createPDFJobSource', () => {
 
 	it('opens a bytes source in memory over the same bytes', async () => {
 		const source = await createPDFJobSource({ via: 'bytes', bytes })
-		expect(source).toBeInstanceOf(PDFMemorySource)
+		expect(source).toBeInstanceOf(PDFInMemorySource)
 		expect(source.size).toBe(bytes.length)
 		expect(new TextDecoder().decode(await source.read(0, 5))).toBe('%PDF-')
 	})

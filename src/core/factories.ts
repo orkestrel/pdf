@@ -24,23 +24,23 @@ import {
 import { parsePDFRangeResponse } from './parsers.js'
 import { PDFPageRenderer } from './renderers/PDFPageRenderer.js'
 import { PDFHTTPSource } from './sources/PDFHTTPSource.js'
-import { PDFMemorySource } from './sources/PDFMemorySource.js'
+import { PDFInMemorySource } from './sources/PDFInMemorySource.js'
 import { isPDFPositiveInteger } from './validators.js'
 
 /**
- * Creates a random-access {@link PDFMemorySource} over an in-memory PDF byte array.
+ * Creates a random-access {@link PDFInMemorySource} over an in-memory PDF byte array.
  *
  * @param bytes - Complete PDF byte buffer
  * @returns In-memory PDF byte source
  *
  * @example
  * ```ts
- * const source = createPDFMemorySource(new Uint8Array([37, 80, 68, 70]))
+ * const source = createPDFInMemorySource(new Uint8Array([37, 80, 68, 70]))
  * source.size // 4
  * ```
  */
-export function createPDFMemorySource(bytes: Uint8Array): PDFMemorySource {
-	return new PDFMemorySource(bytes)
+export function createPDFInMemorySource(bytes: Uint8Array): PDFInMemorySource {
+	return new PDFInMemorySource(bytes)
 }
 
 /**
@@ -111,7 +111,7 @@ export async function createPDFDocument(
 	options?: PDFDocumentOptions,
 ): Promise<PDFDocument> {
 	const document = new PDFDocument(
-		source instanceof Uint8Array ? new PDFMemorySource(source) : source,
+		source instanceof Uint8Array ? new PDFInMemorySource(source) : source,
 		options,
 	)
 	await document.open()
@@ -192,7 +192,7 @@ export async function createPDFJobSource(
 	options?: { readonly signal?: AbortSignal },
 ): Promise<PDFSourceInterface> {
 	const signal = options?.signal
-	if (source.via === 'bytes') return createPDFMemorySource(source.bytes)
+	if (source.via === 'bytes') return createPDFInMemorySource(source.bytes)
 	const { url, headers, piece } = source
 	return createPDFHTTPSource(url, {
 		...(headers === undefined ? {} : { headers }),

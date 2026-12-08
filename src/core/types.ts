@@ -42,7 +42,7 @@ export interface PDFErrorOptions {
  *
  * @example
  * ```ts
- * const source: PDFSourceInterface = createPDFMemorySource(bytes)
+ * const source: PDFSourceInterface = createPDFInMemorySource(bytes)
  * const header = await source.read(0, 8)
  * ```
  */
@@ -352,7 +352,7 @@ export interface PDFReadProfile {
  *
  * @example
  * ```ts
- * const metered: PDFMeteredSourceInterface = new PDFMeteredSource(createPDFMemorySource(bytes))
+ * const metered: PDFMeteredSourceInterface = new PDFMeteredSource(createPDFInMemorySource(bytes))
  * await metered.read(0, 8)
  * metered.profile.calls // 1
  * ```

@@ -1,4 +1,4 @@
-import { createPDFDocument, createPDFMemorySource, PDFDocument } from '@src/core'
+import { createPDFDocument, createPDFInMemorySource, PDFDocument } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	buildClassicPDF,
@@ -31,7 +31,7 @@ describe('PDFDocument', () => {
 	})
 
 	it('refuses reads with STATE before open and shares one read across repeated opens', async () => {
-		const doc = new PDFDocument(createPDFMemorySource(buildSimpleBlankPDF()))
+		const doc = new PDFDocument(createPDFInMemorySource(buildSimpleBlankPDF()))
 		expect(captureThrown(() => doc.count)).toMatchObject({ code: 'STATE' })
 		await expect(doc.page(0)).rejects.toMatchObject({ code: 'STATE' })
 		const stream = {
@@ -49,7 +49,7 @@ describe('PDFDocument', () => {
 	})
 
 	it('refuses malformed limit overrides with LIMIT before reading', () => {
-		const source = createPDFMemorySource(buildSimpleBlankPDF())
+		const source = createPDFInMemorySource(buildSimpleBlankPDF())
 		expect(captureThrown(() => new PDFDocument(source, { limits: { hops: -1 } }))).toMatchObject({
 			code: 'LIMIT',
 		})

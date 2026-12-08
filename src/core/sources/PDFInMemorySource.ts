@@ -10,11 +10,11 @@ import { checkPDFRead, checkPDFSignal } from '../helpers.js'
  *
  * @example
  * ```ts
- * const source = new PDFMemorySource(bytes)
+ * const source = new PDFInMemorySource(bytes)
  * const header = await source.read(0, 8)
  * ```
  */
-export class PDFMemorySource implements PDFSourceInterface {
+export class PDFInMemorySource implements PDFSourceInterface {
 	readonly #bytes: Uint8Array
 
 	/**

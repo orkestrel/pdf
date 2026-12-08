@@ -90,7 +90,7 @@ export function isPDFHeaderRecord(value: unknown): value is Readonly<Record<stri
  *
  * @example
  * ```ts
- * isPDFSource(createPDFMemorySource(new Uint8Array(4))) // true
+ * isPDFSource(createPDFInMemorySource(new Uint8Array(4))) // true
  * isPDFSource(new Uint8Array(4)) // false
  * ```
  */

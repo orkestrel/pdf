@@ -85,7 +85,7 @@ await new GuideCommand({
 		PDFFontProgram,
 		PDFStreamDecoder,
 		PDFJPEGDecoder,
-		PDFMemorySource,
+		PDFInMemorySource,
 		PDFMeteredSource,
 		transformPDFPoint,
 	} = await import('@src/core')
@@ -279,7 +279,7 @@ await new GuideCommand({
 		})
 
 		it('meters the reads of an opened document in the metering fence', async () => {
-			const metered = new PDFMeteredSource(new PDFMemorySource(bytes))
+			const metered = new PDFMeteredSource(new PDFInMemorySource(bytes))
 			const header = await metered.read(0, 8)
 			expect(new TextDecoder().decode(header)).toBe('%PDF-1.4')
 
@@ -292,7 +292,7 @@ await new GuideCommand({
 		})
 
 		it('resolves objects and decodes streams in the resolve fence', async () => {
-			const document = new PDFDocument(new PDFMemorySource(bytes))
+			const document = new PDFDocument(new PDFInMemorySource(bytes))
 			await document.open()
 			const page = await document.page(0)
 

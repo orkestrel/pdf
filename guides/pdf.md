@@ -38,23 +38,23 @@ for await (const strip of renderer.strips()) {
 
 ### Factories
 
-`createPDFMemorySource`, `createPDFHTTPSource`, `createPDFDocument`, `createPDFPageRenderer`,
+`createPDFInMemorySource`, `createPDFHTTPSource`, `createPDFDocument`, `createPDFPageRenderer`,
 `createPDFPageAnalyzer`, and `createPDFJobSource` are the `@orkestrel/pdf` exports;
 `createPDFBlobSource` and `createPDFWebWorker` are the `@orkestrel/pdf/browser` exports, and
 `createPDFFileSource` and `createPDFNodeWorker` are the `@orkestrel/pdf/server` exports.
 
-| Name                    | Kind     | Signature                                                                                             | Summary                                                                                                        |
-| ----------------------- | -------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `createPDFMemorySource` | function | `(bytes: Uint8Array) => PDFMemorySource`                                                              | Creates a random-access `PDFMemorySource` over an in-memory PDF byte array.                                    |
-| `createPDFHTTPSource`   | function | `(url: string \| URL, options?: PDFHTTPSourceInput) => Promise<PDFHTTPSource>`                        | Creates a `PDFHTTPSource` after probing HTTP `206` byte-range support with `Range: bytes=0-0`.                 |
-| `createPDFDocument`     | function | `(source: PDFSourceInput, options?: PDFDocumentOptions) => Promise<PDFDocument>`                      | Creates and opens a random-access PDF document over bytes or a `PDFSourceInterface`.                           |
-| `createPDFPageRenderer` | function | `(page: PDFPageInterface, options?: PDFPageRendererInput) => PDFPageRenderer`                         | Creates a page renderer sized by the grid, DPI, or explicit pixel options.                                     |
-| `createPDFBlobSource`   | function | `(blob: Blob, options?: PDFBlobSourceOptions) => PDFBlobSource`                                       | Creates a `PDFBlobSource` over a browser `Blob`, `File`, or OPFS file object.                                  |
-| `createPDFFileSource`   | function | `(path: string \| URL, options?: PDFFileSourceInput) => Promise<PDFFileSource>`                       | Opens a local PDF file handle for random-access positioned reads without loading the file into memory.         |
-| `createPDFPageAnalyzer` | function | `(page: PDFPageInterface, options?: PDFPageAnalyzerOptions) => PDFPageAnalyzer`                       | Creates a page analyzer that extracts reading-order text and profiles what the page draws.                     |
-| `createPDFJobSource`    | function | `(source: PDFJobSource, options?: { readonly signal?: AbortSignal; }) => Promise<PDFSourceInterface>` | Creates the byte source a `PDFJobSource` names: a memory source over its bytes, or a probed HTTP range source. |
-| `createPDFWebWorker`    | function | `(options: PDFWebWorkerOptions) => QueueInterface<PDFWebJob, PDFJobOutcome>`                          | Creates a queued pool of module Web Workers that run `PDFWebJob`s off the main thread.                         |
-| `createPDFNodeWorker`   | function | `(options: PDFNodeWorkerOptions) => QueueInterface<PDFNodeJob, PDFJobOutcome>`                        | Creates a queued pool of `node:worker_threads` threads that run `PDFNodeJob`s off the main thread.             |
+| Name                      | Kind     | Signature                                                                                             | Summary                                                                                                        |
+| ------------------------- | -------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `createPDFInMemorySource` | function | `(bytes: Uint8Array) => PDFInMemorySource`                                                            | Creates a random-access `PDFInMemorySource` over an in-memory PDF byte array.                                  |
+| `createPDFHTTPSource`     | function | `(url: string \| URL, options?: PDFHTTPSourceInput) => Promise<PDFHTTPSource>`                        | Creates a `PDFHTTPSource` after probing HTTP `206` byte-range support with `Range: bytes=0-0`.                 |
+| `createPDFDocument`       | function | `(source: PDFSourceInput, options?: PDFDocumentOptions) => Promise<PDFDocument>`                      | Creates and opens a random-access PDF document over bytes or a `PDFSourceInterface`.                           |
+| `createPDFPageRenderer`   | function | `(page: PDFPageInterface, options?: PDFPageRendererInput) => PDFPageRenderer`                         | Creates a page renderer sized by the grid, DPI, or explicit pixel options.                                     |
+| `createPDFBlobSource`     | function | `(blob: Blob, options?: PDFBlobSourceOptions) => PDFBlobSource`                                       | Creates a `PDFBlobSource` over a browser `Blob`, `File`, or OPFS file object.                                  |
+| `createPDFFileSource`     | function | `(path: string \| URL, options?: PDFFileSourceInput) => Promise<PDFFileSource>`                       | Opens a local PDF file handle for random-access positioned reads without loading the file into memory.         |
+| `createPDFPageAnalyzer`   | function | `(page: PDFPageInterface, options?: PDFPageAnalyzerOptions) => PDFPageAnalyzer`                       | Creates a page analyzer that extracts reading-order text and profiles what the page draws.                     |
+| `createPDFJobSource`      | function | `(source: PDFJobSource, options?: { readonly signal?: AbortSignal; }) => Promise<PDFSourceInterface>` | Creates the byte source a `PDFJobSource` names: a memory source over its bytes, or a probed HTTP range source. |
+| `createPDFWebWorker`      | function | `(options: PDFWebWorkerOptions) => QueueInterface<PDFWebJob, PDFJobOutcome>`                          | Creates a queued pool of module Web Workers that run `PDFWebJob`s off the main thread.                         |
+| `createPDFNodeWorker`     | function | `(options: PDFNodeWorkerOptions) => QueueInterface<PDFNodeJob, PDFJobOutcome>`                        | Creates a queued pool of `node:worker_threads` threads that run `PDFNodeJob`s off the main thread.             |
 
 ### Handlers
 
@@ -74,21 +74,21 @@ for await (const strip of renderer.strips()) {
 
 The classes the core, browser, and server faces export:
 
-| Name               | Kind  | Signature                                                                                       | Summary                                                                                                                         |
-| ------------------ | ----- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `PDFError`         | class | `new (message: string, options: PDFErrorOptions) => PDFError`                                   | Reports one PDF failure under a machine-readable condition code.                                                                |
-| `PDFMemorySource`  | class | `new (bytes: Uint8Array) => PDFSourceInterface`                                                 | Reads a PDF held in memory as a `Uint8Array` without copying the underlying buffer.                                             |
-| `PDFHTTPSource`    | class | `new (url: string \| URL, options: PDFHTTPSourceOptions) => PDFSourceInterface`                 | Reads a remote PDF over HTTP using bounded `Range` byte requests.                                                               |
-| `PDFMeteredSource` | class | `new (source: PDFSourceInterface) => PDFMeteredSourceInterface`                                 | Wraps a `PDFSourceInterface` to record cumulative read calls and fetched byte counts.                                           |
-| `PDFStreamDecoder` | class | `new (options: PDFStreamDecoderOptions) => PDFStreamDecoderInterface`                           | Decodes PDF stream filters synchronously under byte and expansion-ratio caps.                                                   |
-| `PDFFontProgram`   | class | `new (bytes: Uint8Array) => PDFFontProgramInterface`                                            | Reads one embedded TrueType, OpenType, CFF, or Type 1 font program and extracts glyph outlines.                                 |
-| `PDFPage`          | class | `new (document: PDFDocumentInterface, options: PDFPageOptions) => PDFPageInterface`             | Represents one resolved PDF page with validated bounds and lazy resource/content loading.                                       |
-| `PDFDocument`      | class | `new (source: PDFSourceInterface, options?: PDFDocumentOptions) => PDFDocumentInterface`        | Provides random-access indirect object resolution, bounded stream decoding, and lazy `/Pages` traversal over a PDF byte source. |
-| `PDFJPEGDecoder`   | class | `new (bytes: Uint8Array) => PDFJPEGDecoderInterface`                                            | Decodes baseline, extended sequential, and progressive JPEG byte streams into RGB24 pixels.                                     |
-| `PDFPageRenderer`  | class | `new (page: PDFPageInterface, options: PDFPageRendererOptions) => PDFPageRendererInterface`     | Interprets a page's content streams and rasterizes its vector, text, and image commands in strips.                              |
-| `PDFBlobSource`    | class | `new (blob: Blob, options?: PDFBlobSourceOptions) => PDFSourceInterface`                        | Reads a PDF backed by a browser `Blob`, `File`, or OPFS `FileSystemFileHandle.getFile()` result.                                |
-| `PDFFileSource`    | class | `new (handle: PDFFileHandleInterface, options: PDFFileSourceOptions) => PDFFileSourceInterface` | Reads a local PDF file in Node using positioned `FileHandle.read` calls without loading the whole file.                         |
-| `PDFPageAnalyzer`  | class | `new (page: PDFPageInterface, options?: PDFPageAnalyzerOptions) => PDFPageAnalyzerInterface`    | Extracts a page's text in geometric reading order and profiles what the page draws.                                             |
+| Name                | Kind  | Signature                                                                                       | Summary                                                                                                                         |
+| ------------------- | ----- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `PDFError`          | class | `new (message: string, options: PDFErrorOptions) => PDFError`                                   | Reports one PDF failure under a machine-readable condition code.                                                                |
+| `PDFInMemorySource` | class | `new (bytes: Uint8Array) => PDFSourceInterface`                                                 | Reads a PDF held in memory as a `Uint8Array` without copying the underlying buffer.                                             |
+| `PDFHTTPSource`     | class | `new (url: string \| URL, options: PDFHTTPSourceOptions) => PDFSourceInterface`                 | Reads a remote PDF over HTTP using bounded `Range` byte requests.                                                               |
+| `PDFMeteredSource`  | class | `new (source: PDFSourceInterface) => PDFMeteredSourceInterface`                                 | Wraps a `PDFSourceInterface` to record cumulative read calls and fetched byte counts.                                           |
+| `PDFStreamDecoder`  | class | `new (options: PDFStreamDecoderOptions) => PDFStreamDecoderInterface`                           | Decodes PDF stream filters synchronously under byte and expansion-ratio caps.                                                   |
+| `PDFFontProgram`    | class | `new (bytes: Uint8Array) => PDFFontProgramInterface`                                            | Reads one embedded TrueType, OpenType, CFF, or Type 1 font program and extracts glyph outlines.                                 |
+| `PDFPage`           | class | `new (document: PDFDocumentInterface, options: PDFPageOptions) => PDFPageInterface`             | Represents one resolved PDF page with validated bounds and lazy resource/content loading.                                       |
+| `PDFDocument`       | class | `new (source: PDFSourceInterface, options?: PDFDocumentOptions) => PDFDocumentInterface`        | Provides random-access indirect object resolution, bounded stream decoding, and lazy `/Pages` traversal over a PDF byte source. |
+| `PDFJPEGDecoder`    | class | `new (bytes: Uint8Array) => PDFJPEGDecoderInterface`                                            | Decodes baseline, extended sequential, and progressive JPEG byte streams into RGB24 pixels.                                     |
+| `PDFPageRenderer`   | class | `new (page: PDFPageInterface, options: PDFPageRendererOptions) => PDFPageRendererInterface`     | Interprets a page's content streams and rasterizes its vector, text, and image commands in strips.                              |
+| `PDFBlobSource`     | class | `new (blob: Blob, options?: PDFBlobSourceOptions) => PDFSourceInterface`                        | Reads a PDF backed by a browser `Blob`, `File`, or OPFS `FileSystemFileHandle.getFile()` result.                                |
+| `PDFFileSource`     | class | `new (handle: PDFFileHandleInterface, options: PDFFileSourceOptions) => PDFFileSourceInterface` | Reads a local PDF file in Node using positioned `FileHandle.read` calls without loading the whole file.                         |
+| `PDFPageAnalyzer`   | class | `new (page: PDFPageInterface, options?: PDFPageAnalyzerOptions) => PDFPageAnalyzerInterface`    | Extracts a page's text in geometric reading order and profiles what the page draws.                                             |
 
 ### Validators
 
@@ -432,7 +432,7 @@ name carries its own table.
 | ------ | ---------------------------------- | ------------------------------------------ |
 | `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`. |
 
-### `PDFMemorySource`
+### `PDFInMemorySource`
 
 | Method | Returns                            | Summary                                    |
 | ------ | ---------------------------------- | ------------------------------------------ |
@@ -571,9 +571,9 @@ ends with a `startxref ... %%EOF` marker before opening a document. Wrap any sou
 header, the trailing cross-reference, and the objects a page names, and nothing else:
 
 ```ts
-import { createPDFDocument, PDFMemorySource, PDFMeteredSource } from '@orkestrel/pdf'
+import { createPDFDocument, PDFInMemorySource, PDFMeteredSource } from '@orkestrel/pdf'
 
-const metered = new PDFMeteredSource(new PDFMemorySource(bytes))
+const metered = new PDFMeteredSource(new PDFInMemorySource(bytes))
 const header = await metered.read(0, 8)
 new TextDecoder().decode(header) // '%PDF-1.4'
 
@@ -597,10 +597,10 @@ import {
 	isPDFName,
 	isPDFStream,
 	PDFDocument,
-	PDFMemorySource,
+	PDFInMemorySource,
 } from '@orkestrel/pdf'
 
-const document = new PDFDocument(new PDFMemorySource(bytes))
+const document = new PDFDocument(new PDFInMemorySource(bytes))
 await document.open()
 const page = await document.page(0)
 
@@ -974,7 +974,7 @@ These tests pin the behaviour this guide documents:
   included.
 - [`tests/src/core/errors.test.ts`](../tests/src/core/errors.test.ts) — `PDFError` and the
   `isPDFError` brand check.
-- [`tests/src/core/sources/PDFMemorySource.test.ts`](../tests/src/core/sources/PDFMemorySource.test.ts),
+- [`tests/src/core/sources/PDFInMemorySource.test.ts`](../tests/src/core/sources/PDFInMemorySource.test.ts),
   [`tests/src/core/sources/PDFHTTPSource.test.ts`](../tests/src/core/sources/PDFHTTPSource.test.ts),
   and
   [`tests/src/core/sources/PDFMeteredSource.test.ts`](../tests/src/core/sources/PDFMeteredSource.test.ts)

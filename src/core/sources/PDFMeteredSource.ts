@@ -5,7 +5,7 @@ import type { PDFMeteredSourceInterface, PDFReadProfile, PDFSourceInterface } fr
  *
  * @example
  * ```ts
- * const metered = new PDFMeteredSource(createPDFMemorySource(bytes))
+ * const metered = new PDFMeteredSource(createPDFInMemorySource(bytes))
  * await metered.read(0, 8)
  * metered.profile.calls // 1
  * ```
