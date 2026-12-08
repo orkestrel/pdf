@@ -81,12 +81,18 @@ import {
 	PDF_PIECE_LIMIT,
 	PDF_STANDARD_ENCODING_NAMES,
 	PDF_STANDARD_STROKES,
+	PDF_TAIL_SCAN_BYTES,
 	PDF_TEXT_ASCENT,
 	PDF_TEXT_DESCENT,
 	PDF_WINANSI_UNICODE,
 } from './constants.js'
 import { PDFError, isPDFError } from './errors.js'
-import { parsePDFGlyphName, parsePDFHexDigit, parsePDFLiteralString } from './parsers.js'
+import {
+	parsePDFGlyphName,
+	parsePDFHexDigit,
+	parsePDFLiteralString,
+	parsePDFStartXRef,
+} from './parsers.js'
 import {
 	isPDFByteArray,
 	isPDFDictionary,
@@ -981,6 +987,46 @@ export function readPDFBigEndianUint(bytes: Uint8Array, offset: number, width: n
 		value = value * 256 + (bytes[offset + index] ?? 0)
 	}
 	return value
+}
+
+/**
+ * Matches a `Uint8Array` whose leading `%PDF-` header and trailing `startxref` marker form a PDF container.
+ *
+ * @param bytes - Candidate byte buffer
+ * @returns `true` when `bytes` starts with `%PDF-[12].[0-9]` followed by CR or LF and ends with `startxref ... %%EOF`; `false` otherwise
+ *
+ * @example
+ * ```ts
+ * matchesPDF(new TextEncoder().encode('%PDF-1.7\nstartxref\n0\n%%EOF')) // true
+ * matchesPDF(new TextEncoder().encode('not a pdf')) // false
+ * ```
+ */
+export function matchesPDF(bytes: Uint8Array): boolean {
+	if (!(bytes instanceof Uint8Array) || bytes.length < 16) return false
+	if (
+		bytes[0] !== 0x25 ||
+		bytes[1] !== 0x50 ||
+		bytes[2] !== 0x44 ||
+		bytes[3] !== 0x46 ||
+		bytes[4] !== 0x2d
+	) {
+		return false
+	}
+	const major = bytes[5]
+	const minor = bytes[7]
+	const eol = bytes[8]
+	if (
+		(major !== 0x31 && major !== 0x32) ||
+		bytes[6] !== 0x2e ||
+		minor === undefined ||
+		minor < 0x30 ||
+		minor > 0x39 ||
+		(eol !== 0x0d && eol !== 0x0a)
+	) {
+		return false
+	}
+	const tailStart = Math.max(0, bytes.length - PDF_TAIL_SCAN_BYTES)
+	return parsePDFStartXRef(bytes.subarray(tailStart)) !== undefined
 }
 
 /**

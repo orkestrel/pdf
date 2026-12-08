@@ -78,6 +78,8 @@ import {
 	readPDFResponseBytes,
 	describePDFRangeResponse,
 	describePDFReceivedValue,
+	matchesPDF,
+	PDF_TAIL_SCAN_BYTES,
 	requestPDFRange,
 	resolvePDFLimit,
 	resolvePDFLimits,
@@ -699,6 +701,43 @@ describe('PDF byte scanning helpers', () => {
 		expect(readPDFBigEndianUint(Uint8Array.of(1, 2, 3), 1, 2)).toBe(0x0203)
 		expect(readPDFBigEndianUint(Uint8Array.of(1), 0, 2)).toBe(0x0100)
 		expect(readPDFBigEndianUint(Uint8Array.of(255, 255, 255, 255), 0, 4)).toBe(0xffffffff)
+	})
+})
+
+describe('matchesPDF', () => {
+	it('matches valid PDF byte buffers with 1.x or 2.x headers and trailing startxref markers', () => {
+		expect(
+			matchesPDF(encodeASCIIBytes('%PDF-1.4\n1 0 obj\n<<>>\nendobj\nstartxref\n0\n%%EOF')),
+		).toBe(true)
+		expect(matchesPDF(encodeASCIIBytes('%PDF-1.7\r\n%binary\r\nstartxref\n42\n%%EOF\r\n'))).toBe(
+			true,
+		)
+		expect(matchesPDF(encodeASCIIBytes('%PDF-1.7\rstartxref\n0\n%%EOF'))).toBe(true)
+		expect(matchesPDF(encodeASCIIBytes('%PDF-2.0\nstartxref\n0\n%%EOF\n'))).toBe(true)
+		expect(matchesPDF(FONT_PDF)).toBe(true)
+
+		// Buffers larger than PDF_TAIL_SCAN_BYTES still match when startxref sits in the trailing window.
+		const large = new Uint8Array(PDF_TAIL_SCAN_BYTES + 128)
+		large.set(encodeASCIIBytes('%PDF-1.7\n'), 0)
+		const tail = encodeASCIIBytes('\nstartxref\n0\n%%EOF\n')
+		large.set(tail, large.length - tail.length)
+		expect(matchesPDF(large)).toBe(true)
+	})
+
+	it('rejects non-PDF, malformed-header, truncated, empty, and non-Uint8Array inputs without throwing', () => {
+		expect(matchesPDF(encodeASCIIBytes('leading prose %PDF-1.7\nstartxref\n0\n%%EOF'))).toBe(false)
+		expect(matchesPDF(encodeASCIIBytes('{"body":"%PDF-1.7\\nstartxref\\n0\\n%%EOF"}'))).toBe(false)
+		expect(matchesPDF(encodeASCIIBytes('%PDF-1.7\n'))).toBe(false)
+		expect(matchesPDF(encodeASCIIBytes('%PDF-1.7\n% missing trailer padding bytes'))).toBe(false)
+		expect(matchesPDF(encodeASCIIBytes('%PDF-3.0\nstartxref\n0\n%%EOF'))).toBe(false)
+		expect(matchesPDF(encodeASCIIBytes('%PDF-0.9\nstartxref\n0\n%%EOF'))).toBe(false)
+		expect(matchesPDF(encodeASCIIBytes('%PDF-1.7abc\nstartxref\n0\n%%EOF'))).toBe(false)
+		expect(matchesPDF(encodeASCIIBytes('%PDF-1.7 startxref\n0\n%%EOF'))).toBe(false)
+		expect(matchesPDF(encodeASCIIBytes('%PDF-1.7\nstartx'))).toBe(false)
+		expect(matchesPDF(new Uint8Array(0))).toBe(false)
+		expect(matchesPDF(JSON.parse('null'))).toBe(false)
+		expect(matchesPDF(JSON.parse('"not-bytes"'))).toBe(false)
+		expect(matchesPDF(JSON.parse('{}'))).toBe(false)
 	})
 })
 

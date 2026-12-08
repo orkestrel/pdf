@@ -208,6 +208,7 @@ The classes the core, browser, and server faces export:
 | `computePDFJPEGIDCTBlock`       | function | `(coeffs: Int16Array, quant: Int32Array) => Uint8Array<ArrayBuffer>`                                                                                                                                                                                                     | Runs an 8x8 JPEG inverse discrete cosine transform over quantized DCT coefficients.                               |
 | `computePDFChromaRowPair`       | function | `(y: number, scaleY: number, planeH: number) => readonly [nearRow: number, farRow: number]`                                                                                                                                                                              | Picks the near and far chroma plane rows an output row blends for upsampling.                                     |
 | `readPDFBigEndianUint`          | function | `(bytes: Uint8Array, offset: number, width: number) => number`                                                                                                                                                                                                           | Reads an unsigned big-endian integer of `width` bytes (`0 <= width <= 6`) from `bytes`.                           |
+| `matchesPDF`                    | function | `(bytes: Uint8Array) => boolean`                                                                                                                                                                                                                                         | Matches a `Uint8Array` whose leading `%PDF-` header and trailing `startxref` marker form a PDF container.         |
 | `decodePDFGlyph`                | function | `(font: PDFResolvedFont, code: number) => string \| undefined`                                                                                                                                                                                                           | Decodes the Unicode text one character code of a font stands for.                                                 |
 | `showPDFText`                   | function | `(state: PDFTextState, items: readonly PDFContentToken[], fonts: ReadonlyMap<string, PDFResolvedFont>) => PDFTextState`                                                                                                                                                  | Shows the strings and kerning adjustments of one text operator, placing glyphs and advancing the text matrix.     |
 | `advancePDFText`                | function | `(state: PDFTextState, step: PDFContentStep, fonts: ReadonlyMap<string, PDFResolvedFont>) => PDFTextState`                                                                                                                                                               | Advances a content stream's text state by one step without changing the state it receives.                        |
@@ -564,7 +565,9 @@ What the reader, renderer, and analyzer answer for each part of a PDF:
 
 ### Open a document and meter its reads
 
-Wrap any source in `PDFMeteredSource` to count the reads a document makes. The document reads the
+`matchesPDF` checks whether a `Uint8Array` starts with `%PDF-[12].[0-9]` followed by CR or LF and
+ends with a `startxref ... %%EOF` marker before opening a document. Wrap any source in
+`PDFMeteredSource` to count the reads a document makes. The document reads the
 header, the trailing cross-reference, and the objects a page names, and nothing else:
 
 ```ts
@@ -956,7 +959,7 @@ These tests pin the behaviour this guide documents:
   `createPDFJobSource` over bytes and a real range server.
 - [`tests/src/core/index.test.ts`](../tests/src/core/index.test.ts) — the core barrel's exports.
 - [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts) — the grid, limit,
-  range, and PNG helpers, the matrix and page-transform helpers, the page scan step, the
+  range, and PNG helpers, the PDF container matcher, the matrix and page-transform helpers, the page scan step, the
   deflate, font, JPEG, and dash helpers, the PNG and TIFF predictors, the page-box and rotation
   helpers, the operand, contour, curve-flattening, and scanline-coverage helpers the renderer
   calls; the object, font-encoding, font, color-space, and resource readers; the `/Differences`
