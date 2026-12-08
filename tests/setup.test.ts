@@ -11,8 +11,10 @@ import {
 	buildObjStmPDF,
 	buildScannedPDF,
 	buildSimpleBlankPDF,
+	buildSyntheticJPEGFrame,
 	buildUnsupportedFilterPDF,
 	buildXRefStreamPDF,
+	computeReferenceCosineIDCTBlock,
 	createFailingSource,
 	createRangeFetchStub,
 	decodeRGB24PNGForTest,
@@ -75,6 +77,10 @@ describe('shared PDF test setup builders', () => {
 		expect(buildMinimalTrueTypeSFNT().length).toBeGreaterThan(100)
 		expect(buildMinimalCFFFont().length).toBeGreaterThan(20)
 		expect(buildMinimalGrayJPEG().slice(0, 2)).toStrictEqual(Uint8Array.of(0xff, 0xd8))
+		expect(buildSyntheticJPEGFrame(8, 8, 3).slice(0, 2)).toStrictEqual(Uint8Array.of(0xff, 0xd8))
+		expect(computeReferenceCosineIDCTBlock(new Int16Array(64), new Int32Array(64).fill(1))[0]).toBe(
+			128,
+		)
 		const pixels = Uint8Array.of(10, 20, 30, 40, 50, 60)
 		const png = await encodePDFPNG(2, 1, pixels)
 		expect(decodeRGB24PNGForTest(png)).toStrictEqual({ width: 2, height: 1, pixels })

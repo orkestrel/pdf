@@ -167,6 +167,7 @@ import {
 	buildMinimalTrueTypeSFNT,
 	buildPDFStreamObject,
 	captureThrown,
+	computeReferenceCosineIDCTBlock,
 	createRangeFetchStub,
 	decodeRGB24PNGForTest,
 	encodeASCIIBytes,
@@ -1301,6 +1302,71 @@ describe('font and image leaf helpers', () => {
 		expect(block[0]).toBeGreaterThan(128)
 		expect(block[7]).toBeLessThan(128)
 		expect(Array.from(block.subarray(0, 8))).toStrictEqual(Array.from(block.subarray(56, 64)))
+	})
+
+	it('matches an independent float64 cosine 2D IDCT within 1 LSB across frequency patterns', () => {
+		const quant = Int32Array.from({ length: 64 }, (_, idx) => 1 + (idx % 7))
+		const dcOnly = new Int16Array(64)
+		dcOnly[0] = 180
+
+		const horizontal = new Int16Array(64)
+		horizontal[0] = 30
+		horizontal[1] = 45
+		horizontal[3] = -22
+
+		const vertical = new Int16Array(64)
+		vertical[0] = -25
+		vertical[8] = 50
+		vertical[24] = -18
+
+		const checkerboard = new Int16Array(64)
+		checkerboard[63] = 140
+
+		const mixed = Int16Array.from({ length: 64 }, (_, idx) => {
+			const term = ((idx * 37 + 13) % 41) - 20
+			return idx === 0 ? 110 : idx % 3 === 0 ? term : 0
+		})
+
+		for (const coeffs of [dcOnly, horizontal, vertical, checkerboard, mixed]) {
+			const actual = computePDFJPEGIDCTBlock(coeffs, quant)
+			const expected = computeReferenceCosineIDCTBlock(coeffs, quant)
+			const maxDiff = Math.max(
+				...Array.from(actual, (sample, idx) => Math.abs(sample - (expected[idx] ?? 0))),
+			)
+			expect(maxDiff).toBeLessThanOrEqual(1)
+		}
+	})
+
+	it('clamps IDCT output to 0..255 and avoids 32-bit wraparound on large Int32Array quantizers', () => {
+		const ones = new Int32Array(64).fill(1)
+		const under = new Int16Array(64)
+		under[0] = -2000
+		expect(Array.from(computePDFJPEGIDCTBlock(under, ones)).every((v) => v === 0)).toBe(true)
+
+		const over = new Int16Array(64)
+		over[0] = 2000
+		expect(Array.from(computePDFJPEGIDCTBlock(over, ones)).every((v) => v === 255)).toBe(true)
+
+		const largeQuant = new Int32Array(64).fill(1_000_000)
+		const largePos = new Int16Array(64)
+		largePos[0] = 1000
+		expect(Array.from(computePDFJPEGIDCTBlock(largePos, largeQuant)).every((v) => v === 255)).toBe(
+			true,
+		)
+
+		const largeNeg = new Int16Array(64)
+		largeNeg[0] = -1000
+		expect(Array.from(computePDFJPEGIDCTBlock(largeNeg, largeQuant)).every((v) => v === 0)).toBe(
+			true,
+		)
+
+		const largeMixed = new Int16Array(64)
+		largeMixed[0] = 32_767
+		largeMixed[8] = 100
+		const max16Quant = new Int32Array(64).fill(65_535)
+		expect(
+			Array.from(computePDFJPEGIDCTBlock(largeMixed, max16Quant)).every((v) => v === 255),
+		).toBe(true)
 	})
 
 	it('picks the near and far chroma rows for each subsampling scale', () => {

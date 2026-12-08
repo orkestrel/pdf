@@ -2064,62 +2064,107 @@ export function computePDFJPEGIDCTBlock(
 	coeffs: Int16Array,
 	quant: Int32Array,
 ): Uint8Array<ArrayBuffer> {
-	const tmp = new Float64Array(64)
-	const block = new Uint8Array(64)
-	for (let x = 0; x < 8; x += 1) {
-		const s0 = (coeffs[x] ?? 0) * (quant[x] ?? 1)
-		const s1 = (coeffs[8 + x] ?? 0) * (quant[8 + x] ?? 1)
-		const s2 = (coeffs[16 + x] ?? 0) * (quant[16 + x] ?? 1)
-		const s3 = (coeffs[24 + x] ?? 0) * (quant[24 + x] ?? 1)
-		const s4 = (coeffs[32 + x] ?? 0) * (quant[32 + x] ?? 1)
-		const s5 = (coeffs[40 + x] ?? 0) * (quant[40 + x] ?? 1)
-		const s6 = (coeffs[48 + x] ?? 0) * (quant[48 + x] ?? 1)
-		const s7 = (coeffs[56 + x] ?? 0) * (quant[56 + x] ?? 1)
+	const c0 = 2217
+	const c1 = -7567
+	const c2 = 3135
+	const c3 = 4816
+	const c4 = 1223
+	const c5 = 8410
+	const c6 = 12586
+	const c7 = 6149
+	const c8 = -3685
+	const c9 = -10497
+	const c10 = -8034
+	const c11 = -1597
+	const columns: number[] = new Array<number>(64).fill(0)
+	for (let col = 0; col < 8; col += 1) {
+		const s0 = (coeffs[col] ?? 0) * (quant[col] ?? 1)
+		const s1 = (coeffs[col + 8] ?? 0) * (quant[col + 8] ?? 1)
+		const s2 = (coeffs[col + 16] ?? 0) * (quant[col + 16] ?? 1)
+		const s3 = (coeffs[col + 24] ?? 0) * (quant[col + 24] ?? 1)
+		const s4 = (coeffs[col + 32] ?? 0) * (quant[col + 32] ?? 1)
+		const s5 = (coeffs[col + 40] ?? 0) * (quant[col + 40] ?? 1)
+		const s6 = (coeffs[col + 48] ?? 0) * (quant[col + 48] ?? 1)
+		const s7 = (coeffs[col + 56] ?? 0) * (quant[col + 56] ?? 1)
 		if (s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0) {
-			const dc = s0 * 0.3535533905932738
-			for (let y = 0; y < 8; y += 1) tmp[y * 8 + x] = dc
+			const dc = s0 * 4
+			columns[col] = dc
+			columns[col + 8] = dc
+			columns[col + 16] = dc
+			columns[col + 24] = dc
+			columns[col + 32] = dc
+			columns[col + 40] = dc
+			columns[col + 48] = dc
+			columns[col + 56] = dc
 			continue
 		}
-		for (let y = 0; y < 8; y += 1) {
-			const angleBase = ((2 * y + 1) * Math.PI) / 16
-			tmp[y * 8 + x] =
-				s0 * 0.3535533905932738 +
-				0.5 *
-					(s1 * Math.cos(angleBase) +
-						s2 * Math.cos(2 * angleBase) +
-						s3 * Math.cos(3 * angleBase) +
-						s4 * Math.cos(4 * angleBase) +
-						s5 * Math.cos(5 * angleBase) +
-						s6 * Math.cos(6 * angleBase) +
-						s7 * Math.cos(7 * angleBase))
-		}
+		const rotated = (s2 + s6) * c0
+		const even2 = rotated + s6 * c1
+		const even3 = rotated + s2 * c2
+		const even0 = (s0 + s4) * 4096
+		const even1 = (s0 - s4) * 4096
+		const x0 = even0 + even3
+		const x1 = even1 + even2
+		const x2 = even1 - even2
+		const x3 = even0 - even3
+		const shared = (s7 + s3 + s5 + s1) * c3
+		const p1 = shared + (s7 + s1) * c8
+		const p2 = shared + (s5 + s3) * c9
+		const p3 = (s7 + s3) * c10
+		const p4 = (s5 + s1) * c11
+		const t0 = s7 * c4 + p1 + p3
+		const t1 = s5 * c5 + p2 + p4
+		const t2 = s3 * c6 + p2 + p3
+		const t3 = s1 * c7 + p1 + p4
+		columns[col] = Math.floor((x0 + 512 + t3) / 1024)
+		columns[col + 56] = Math.floor((x0 + 512 - t3) / 1024)
+		columns[col + 8] = Math.floor((x1 + 512 + t2) / 1024)
+		columns[col + 48] = Math.floor((x1 + 512 - t2) / 1024)
+		columns[col + 16] = Math.floor((x2 + 512 + t1) / 1024)
+		columns[col + 40] = Math.floor((x2 + 512 - t1) / 1024)
+		columns[col + 24] = Math.floor((x3 + 512 + t0) / 1024)
+		columns[col + 32] = Math.floor((x3 + 512 - t0) / 1024)
 	}
-	for (let y = 0; y < 8; y += 1) {
-		const rowOff = y * 8
-		const t0 = tmp[rowOff] ?? 0
-		const t1 = tmp[rowOff + 1] ?? 0
-		const t2 = tmp[rowOff + 2] ?? 0
-		const t3 = tmp[rowOff + 3] ?? 0
-		const t4 = tmp[rowOff + 4] ?? 0
-		const t5 = tmp[rowOff + 5] ?? 0
-		const t6 = tmp[rowOff + 6] ?? 0
-		const t7 = tmp[rowOff + 7] ?? 0
-		for (let x = 0; x < 8; x += 1) {
-			const angleBase = ((2 * x + 1) * Math.PI) / 16
-			const val =
-				t0 * 0.3535533905932738 +
-				0.5 *
-					(t1 * Math.cos(angleBase) +
-						t2 * Math.cos(2 * angleBase) +
-						t3 * Math.cos(3 * angleBase) +
-						t4 * Math.cos(4 * angleBase) +
-						t5 * Math.cos(5 * angleBase) +
-						t6 * Math.cos(6 * angleBase) +
-						t7 * Math.cos(7 * angleBase))
-			block[rowOff + x] = Math.max(0, Math.min(255, Math.round(val + 128)))
-		}
+	const samples = new Uint8ClampedArray(64)
+	const bias = 65_536 + 128 * 131_072
+	for (let row = 0; row < 8; row += 1) {
+		const rowOff = row * 8
+		const s0 = columns[rowOff] ?? 0
+		const s1 = columns[rowOff + 1] ?? 0
+		const s2 = columns[rowOff + 2] ?? 0
+		const s3 = columns[rowOff + 3] ?? 0
+		const s4 = columns[rowOff + 4] ?? 0
+		const s5 = columns[rowOff + 5] ?? 0
+		const s6 = columns[rowOff + 6] ?? 0
+		const s7 = columns[rowOff + 7] ?? 0
+		const rotated = (s2 + s6) * c0
+		const even2 = rotated + s6 * c1
+		const even3 = rotated + s2 * c2
+		const even0 = (s0 + s4) * 4096
+		const even1 = (s0 - s4) * 4096
+		const x0 = even0 + even3
+		const x1 = even1 + even2
+		const x2 = even1 - even2
+		const x3 = even0 - even3
+		const shared = (s7 + s3 + s5 + s1) * c3
+		const p1 = shared + (s7 + s1) * c8
+		const p2 = shared + (s5 + s3) * c9
+		const p3 = (s7 + s3) * c10
+		const p4 = (s5 + s1) * c11
+		const t0 = s7 * c4 + p1 + p3
+		const t1 = s5 * c5 + p2 + p4
+		const t2 = s3 * c6 + p2 + p3
+		const t3 = s1 * c7 + p1 + p4
+		samples[rowOff] = Math.floor((x0 + bias + t3) / 131_072)
+		samples[rowOff + 7] = Math.floor((x0 + bias - t3) / 131_072)
+		samples[rowOff + 1] = Math.floor((x1 + bias + t2) / 131_072)
+		samples[rowOff + 6] = Math.floor((x1 + bias - t2) / 131_072)
+		samples[rowOff + 2] = Math.floor((x2 + bias + t1) / 131_072)
+		samples[rowOff + 5] = Math.floor((x2 + bias - t1) / 131_072)
+		samples[rowOff + 3] = Math.floor((x3 + bias + t0) / 131_072)
+		samples[rowOff + 4] = Math.floor((x3 + bias - t0) / 131_072)
 	}
-	return block
+	return new Uint8Array(samples.buffer)
 }
 
 /**

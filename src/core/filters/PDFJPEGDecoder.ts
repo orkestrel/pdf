@@ -4,7 +4,7 @@ import type {
 	PDFJPEGDecoderInterface,
 	PDFJPEGHuffmanTable,
 } from '../types.js'
-import { PDF_JPEG_ZIGZAG } from '../constants.js'
+import { PDF_DEFAULT_LIMIT_POLICY, PDF_JPEG_ZIGZAG } from '../constants.js'
 import { PDFError } from '../errors.js'
 import {
 	buildPDFJPEGHuffmanTable,
@@ -65,7 +65,7 @@ export class PDFJPEGDecoder implements PDFJPEGDecoderInterface {
 	 * Reads JPEG markers, decodes all scans, applies IDCT, upsamples chroma, and outputs RGB24 pixels.
 	 *
 	 * @returns Decoded {@link PDFDecodedImage}
-	 * @throws {@link PDFError} With `FORMAT` on invalid markers or truncated data, or `UNSUPPORTED` on arithmetic/12-bit JPEG
+	 * @throws {@link PDFError} With `FORMAT` on invalid markers or truncated data, `LIMIT` on excessive frame dimensions or buffers, or `UNSUPPORTED` on arithmetic/12-bit JPEG
 	 */
 	decode(): PDFDecodedImage {
 		if (this.#bytes.length < 4 || this.#bytes[0] !== 0xff || this.#bytes[1] !== 0xd8) {
@@ -80,16 +80,74 @@ export class PDFJPEGDecoder implements PDFJPEGDecoderInterface {
 			if (marker === -1 || marker === 0xd9) break
 			if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7)) continue
 			if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+				if (coefficients.length > 0) {
+					throw new PDFError('JPEG stream contains multiple frame headers.', { code: 'FORMAT' })
+				}
 				this.#parseSOF(marker === 0xc2)
-				if (coefficients.length === 0) {
-					const mcuCols = Math.ceil(this.#width / (this.#maxH * 8))
-					const mcuRows = Math.ceil(this.#height / (this.#maxV * 8))
-					for (const comp of this.#components) {
-						const cols = mcuCols * comp.sample.horizontal
-						const rows = mcuRows * comp.sample.vertical
-						blockDims.push([cols, rows])
-						coefficients.push(new Int16Array(cols * rows * 64))
-					}
+				if (
+					this.#width <= 0 ||
+					this.#height <= 0 ||
+					this.#components.length === 0 ||
+					this.#components.length > 4
+				) {
+					throw new PDFError('JPEG stream contains invalid frame dimensions or components.', {
+						code: 'FORMAT',
+						context: {
+							width: this.#width,
+							height: this.#height,
+							components: this.#components.length,
+						},
+					})
+				}
+				if (
+					this.#width > PDF_DEFAULT_LIMIT_POLICY.extent ||
+					this.#height > PDF_DEFAULT_LIMIT_POLICY.extent
+				) {
+					throw new PDFError(
+						`JPEG frame dimensions ${this.#width}x${this.#height} exceed extent limit ${PDF_DEFAULT_LIMIT_POLICY.extent}.`,
+						{
+							code: 'LIMIT',
+							context: {
+								width: this.#width,
+								height: this.#height,
+								limit: PDF_DEFAULT_LIMIT_POLICY.extent,
+							},
+						},
+					)
+				}
+				const rgbBytes = this.#width * this.#height * 3
+				const mcuCols = Math.ceil(this.#width / (this.#maxH * 8))
+				const mcuRows = Math.ceil(this.#height / (this.#maxV * 8))
+				const coeffBytes = this.#components.reduce(
+					(total, comp) =>
+						total + mcuCols * comp.sample.horizontal * mcuRows * comp.sample.vertical * 64 * 2,
+					0,
+				)
+				if (
+					!Number.isSafeInteger(rgbBytes) ||
+					!Number.isSafeInteger(coeffBytes) ||
+					rgbBytes > PDF_DEFAULT_LIMIT_POLICY.stream.bytes ||
+					coeffBytes > PDF_DEFAULT_LIMIT_POLICY.stream.bytes * 2
+				) {
+					throw new PDFError(
+						`JPEG frame buffer requirements exceed stream byte limit ${PDF_DEFAULT_LIMIT_POLICY.stream.bytes}.`,
+						{
+							code: 'LIMIT',
+							context: {
+								width: this.#width,
+								height: this.#height,
+								bytes: rgbBytes,
+								coeffBytes,
+								limit: PDF_DEFAULT_LIMIT_POLICY.stream.bytes,
+							},
+						},
+					)
+				}
+				for (const comp of this.#components) {
+					const cols = mcuCols * comp.sample.horizontal
+					const rows = mcuRows * comp.sample.vertical
+					blockDims.push([cols, rows])
+					coefficients.push(new Int16Array(cols * rows * 64))
 				}
 			} else if (marker === 0xc4) {
 				this.#parseDHT()

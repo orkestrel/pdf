@@ -741,3 +741,126 @@ export function decodeRGB24PNGForTest(png: Uint8Array): {
 	}
 	return { width, height, pixels }
 }
+
+/** Builds a minimal baseline JPEG stream with configurable SOF dimensions, component count, sampling, and optional duplicate SOF0. */
+export function buildSyntheticJPEGFrame(
+	width: number,
+	height: number,
+	components: number,
+	sampling = 0x11,
+	duplicate = false,
+): Uint8Array<ArrayBuffer> {
+	const sofLength = 8 + components * 3
+	const sof: number[] = [
+		0xff,
+		0xc0,
+		(sofLength >>> 8) & 0xff,
+		sofLength & 0xff,
+		0x08,
+		(height >>> 8) & 0xff,
+		height & 0xff,
+		(width >>> 8) & 0xff,
+		width & 0xff,
+		components & 0xff,
+	]
+	for (let idx = 0; idx < components; idx += 1) {
+		sof.push(idx + 1, sampling & 0xff, 0x00)
+	}
+	const scanCount = Math.min(components, 4)
+	const sosLength = 6 + scanCount * 2
+	const sos: number[] = [0xff, 0xda, (sosLength >>> 8) & 0xff, sosLength & 0xff, scanCount & 0xff]
+	for (let idx = 0; idx < scanCount; idx += 1) {
+		sos.push(idx + 1, 0x00)
+	}
+	sos.push(0x00, 0x3f, 0x00)
+	return Uint8Array.of(
+		0xff,
+		0xd8,
+		0xff,
+		0xdb,
+		0x00,
+		0x43,
+		0x00,
+		...Array.from({ length: 64 }, () => 1),
+		...sof,
+		...(duplicate ? sof : []),
+		0xff,
+		0xc4,
+		0x00,
+		0x14,
+		0x00,
+		0x01,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0xff,
+		0xc4,
+		0x00,
+		0x14,
+		0x10,
+		0x01,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		...sos,
+		0x00,
+		0x00,
+		0xff,
+		0xd9,
+	)
+}
+
+/** Computes an independent IEEE 754 float64 2D cosine IDCT reference over one quantized 8x8 JPEG block. */
+export function computeReferenceCosineIDCTBlock(
+	coeffs: Int16Array,
+	quant: Int32Array,
+): Uint8Array<ArrayBuffer> {
+	const out = new Uint8Array(64)
+	const invSqrt2 = Math.SQRT1_2
+	for (let pos = 0; pos < 64; pos += 1) {
+		const y = pos >>> 3
+		const x = pos & 7
+		let sum = 0
+		for (let k = 0; k < 64; k += 1) {
+			const v = k >>> 3
+			const u = k & 7
+			const dequant = (coeffs[k] ?? 0) * (quant[k] ?? 1)
+			const au = u === 0 ? invSqrt2 : 1
+			const av = v === 0 ? invSqrt2 : 1
+			sum +=
+				au *
+				av *
+				dequant *
+				Math.cos(((2 * x + 1) * u * Math.PI) / 16) *
+				Math.cos(((2 * y + 1) * v * Math.PI) / 16)
+		}
+		out[pos] = Math.max(0, Math.min(255, Math.round(sum / 4 + 128)))
+	}
+	return out
+}
