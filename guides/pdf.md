@@ -404,63 +404,63 @@ own. An interface table serves the class named for it: `PDFDocument` implements
 `PDFDocumentInterface`, so one table covers both. A class that implements an interface of another
 name carries its own table.
 
-### `PDFSourceInterface`
+#### `PDFSourceInterface`
 
 | Method | Returns                            | Summary                                    |
 | ------ | ---------------------------------- | ------------------------------------------ |
 | `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`. |
 
-### `PDFInMemorySource`
+#### `PDFInMemorySource`
 
 | Method | Returns                            | Summary                                    |
 | ------ | ---------------------------------- | ------------------------------------------ |
 | `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`. |
 
-### `PDFHTTPSource`
+#### `PDFHTTPSource`
 
 | Method | Returns                            | Summary                                                                             |
 | ------ | ---------------------------------- | ----------------------------------------------------------------------------------- |
 | `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset` using one or more bounded range requests. |
 
-### `PDFMeteredSource`
+#### `PDFMeteredSourceInterface`
 
-| Method | Returns                            | Summary                                                                            |
-| ------ | ---------------------------------- | ---------------------------------------------------------------------------------- |
-| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset` and updates the cumulative read profile. |
+| Method | Returns                            | Summary                                    |
+| ------ | ---------------------------------- | ------------------------------------------ |
+| `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`. |
 
-### `PDFBlobSource`
+#### `PDFBlobSource`
 
 | Method | Returns                            | Summary                                                                 |
 | ------ | ---------------------------------- | ----------------------------------------------------------------------- |
 | `read` | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset` using `Blob.prototype.slice`. |
 
-### `PDFFileSource`
+#### `PDFFileSourceInterface`
 
-| Method    | Returns                            | Summary                                                                         |
-| --------- | ---------------------------------- | ------------------------------------------------------------------------------- |
-| `read`    | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset` through positioned `FileHandle.read`. |
-| `destroy` | `Promise<void>`                    | Releases the underlying `FileHandle`; repeated calls do nothing.                |
+| Method    | Returns                            | Summary                                              |
+| --------- | ---------------------------------- | ---------------------------------------------------- |
+| `read`    | `Promise<Uint8Array<ArrayBuffer>>` | Reads `length` bytes starting at `offset`.           |
+| `destroy` | `Promise<void>`                    | Releases the file handle; repeated calls do nothing. |
 
-### `PDFStreamDecoderInterface`
+#### `PDFStreamDecoderInterface`
 
 | Method   | Returns                   | Summary                                                                        |
 | -------- | ------------------------- | ------------------------------------------------------------------------------ |
 | `decode` | `Uint8Array<ArrayBuffer>` | Decodes a stream through its `/Filter` pipeline and `/DecodeParms` predictors. |
 
-### `PDFFontProgramInterface`
+#### `PDFFontProgramInterface`
 
 | Method    | Returns      | Summary                                                                    |
 | --------- | ------------ | -------------------------------------------------------------------------- |
 | `outline` | `PDFOutline` | Extracts the outline of one character code in normalized 1-em glyph space. |
 
-### `PDFPageInterface`
+#### `PDFPageInterface`
 
 | Method      | Returns                               | Summary                                                                                    |
 | ----------- | ------------------------------------- | ------------------------------------------------------------------------------------------ |
 | `resources` | `Promise<PDFDictionary \| undefined>` | Resolves the page's effective `/Resources` dictionary, inheriting from `/Pages` ancestors. |
 | `contents`  | `Promise<Uint8Array<ArrayBuffer>>`    | Resolves and decodes all `/Contents` streams for this page in order.                       |
 
-### `PDFDocumentInterface`
+#### `PDFDocumentInterface`
 
 | Method    | Returns                     | Summary                                                                                          |
 | --------- | --------------------------- | ------------------------------------------------------------------------------------------------ |
@@ -469,7 +469,7 @@ name carries its own table.
 | `resolve` | `Promise<PDFObject>`        | Resolves an indirect reference, reading from source or `/ObjStm` on demand.                      |
 | `decode`  | `Uint8Array<ArrayBuffer>`   | Decodes a PDF stream through its `/Filter` pipeline and `/DecodeParms` predictors.               |
 
-### `PDFPageRendererInterface`
+#### `PDFPageRendererInterface`
 
 | Method   | Returns                                           | Summary                                                                                    |
 | -------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------ |
@@ -477,7 +477,13 @@ name carries its own table.
 | `render` | `Promise<PDFRasterResult>`                        | Assembles every strip into one RGB24 raster with a PNG encoder.                            |
 | `scan`   | `Promise<PDFScannedImage \| undefined>`           | Extracts the one dominant image of a scanned page without re-encoding eligible JPEG bytes. |
 
-### `PDFPageAnalyzerInterface`
+#### `PDFRasterResult`
+
+| Method | Returns                            | Summary                                   |
+| ------ | ---------------------------------- | ----------------------------------------- |
+| `png`  | `Promise<Uint8Array<ArrayBuffer>>` | Encodes this RGB24 raster into PNG bytes. |
+
+#### `PDFPageAnalyzerInterface`
 
 | Method    | Returns                   | Summary                                                                |
 | --------- | ------------------------- | ---------------------------------------------------------------------- |

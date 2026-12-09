@@ -202,6 +202,11 @@ await new GuideCommand({
 				})
 			})
 
+			it('keeps behavioral interfaces and implementing classes in parity', () => {
+				expect(report.methods.filter((finding) => finding.spec === entry.spec)).toEqual([])
+				expect(report.declarations.filter((finding) => finding.spec === entry.spec)).toEqual([])
+			})
+
 			// The equality gate: a `Summary` cell against its export's description paragraph, a
 			// `Signature` cell against the compiler's projection. `findDrift` owns the comparison
 			// and names the guide and source; converge them with `npm run test:guides -- --to guide`,
