@@ -835,32 +835,3 @@ export function buildSyntheticJPEGFrame(
 		0xd9,
 	)
 }
-
-/** Computes an independent IEEE 754 float64 2D cosine IDCT reference over one quantized 8x8 JPEG block. */
-export function computeReferenceCosineIDCTBlock(
-	coeffs: Int16Array,
-	quant: Int32Array,
-): Uint8Array<ArrayBuffer> {
-	const out = new Uint8Array(64)
-	const invSqrt2 = Math.SQRT1_2
-	for (let pos = 0; pos < 64; pos += 1) {
-		const y = pos >>> 3
-		const x = pos & 7
-		let sum = 0
-		for (let k = 0; k < 64; k += 1) {
-			const v = k >>> 3
-			const u = k & 7
-			const dequant = (coeffs[k] ?? 0) * (quant[k] ?? 1)
-			const au = u === 0 ? invSqrt2 : 1
-			const av = v === 0 ? invSqrt2 : 1
-			sum +=
-				au *
-				av *
-				dequant *
-				Math.cos(((2 * x + 1) * u * Math.PI) / 16) *
-				Math.cos(((2 * y + 1) * v * Math.PI) / 16)
-		}
-		out[pos] = Math.max(0, Math.min(255, Math.round(sum / 4 + 128)))
-	}
-	return out
-}

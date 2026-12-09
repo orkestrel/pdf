@@ -202,24 +202,6 @@ export interface PDFStreamDecoderInterface {
 }
 
 /**
- * Defines a baseline and progressive JPEG decoder bound to one `DCTDecode` byte stream.
- *
- * @example
- * ```ts
- * const decoder: PDFJPEGDecoderInterface = new PDFJPEGDecoder(jpegBytes)
- * const image = decoder.decode()
- * ```
- */
-export interface PDFJPEGDecoderInterface {
-	/**
-	 * Decodes the JPEG stream into RGB24 samples.
-	 *
-	 * @returns The decoded image
-	 */
-	decode(): PDFDecodedImage
-}
-
-/**
  * Mirrors PDF stream `/DecodeParms` settings used by predictors and LZW filters.
  *
  * @example
@@ -1762,43 +1744,3 @@ export interface PDFJobRefusal {
  * ```
  */
 export type PDFJobOutcome = PDFJobResult | PDFJobRefusal
-
-/**
- * Describes one component channel inside a parsed JPEG frame header.
- *
- * @example
- * ```ts
- * const component: PDFJPEGComponent = { id: 1, sample: { horizontal: 1, vertical: 1 }, quantizer: 0, tables: { dc: 0, ac: 0 } }
- * ```
- */
-export interface PDFJPEGComponent {
-	/** Holds the JPEG component identifier (`1..255`). */
-	readonly id: number
-	/** Holds the horizontal and vertical sampling factors (`1..4` each). */
-	readonly sample: { readonly horizontal: number; readonly vertical: number }
-	/** Holds quantization table selector (`0..3`). */
-	readonly quantizer: number
-	/** Holds the DC and AC Huffman table selectors (`0..3` each). */
-	readonly tables: { readonly dc: number; readonly ac: number }
-}
-
-/**
- * Describes a parsed JPEG Huffman lookup table with fast 8-bit acceleration and full code arrays.
- *
- * @example
- * ```ts
- * const empty: PDFJPEGHuffmanTable = { fast: new Int32Array(256), codes: [], values: new Uint8Array(0), limits: new Int32Array(17), offsets: new Int32Array(17) }
- * ```
- */
-export interface PDFJPEGHuffmanTable {
-	/** Holds 8-bit fast lookup entries `(symbol << 4) | bitLength`, or `-1` when code > 8 bits. */
-	readonly fast: Int32Array
-	/** Holds ordered canonical Huffman codes. */
-	readonly codes: readonly number[]
-	/** Holds symbol values corresponding to `codes`. */
-	readonly values: Uint8Array<ArrayBuffer>
-	/** Holds the largest code per bit length `1..16`, or `-1` when none. */
-	readonly limits: Int32Array
-	/** Holds the starting index in `values` minus the smallest code for each bit length `1..16`. */
-	readonly offsets: Int32Array
-}

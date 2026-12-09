@@ -21,14 +21,12 @@ import type {
 	PDFImageMask,
 	PDFIndirectObjectResult,
 	PDFJobOutcome,
-	PDFJPEGHuffmanTable,
 	PDFLimitInput,
 	PDFLimitPolicy,
 	PDFMatrix,
 	PDFObject,
 	PDFOutline,
 	PDFPoint,
-	PDFRasterStrip,
 	PDFReference,
 	PDFResolvedFont,
 	PDFResourceBundle,
@@ -61,17 +59,16 @@ import {
 	isString,
 	truncateFaultText,
 } from '@orkestrel/contract'
+import { isImageError, unfilterPNG } from '@orkestrel/image'
 import {
 	PDF_CFF_STANDARD_STRINGS,
 	PDF_CHARACTER_CHUNK,
 	PDF_CMAP_ENTRY_LIMIT,
 	PDF_CMAP_SPAN_LIMIT,
 	PDF_CMAP_TOKEN,
-	PDF_CRC32_TABLE,
 	PDF_DEFAULT_GRID_ALIGN,
 	PDF_DEFAULT_LIMIT_POLICY,
 	PDF_DEFAULT_PAGE_THRESHOLD,
-	PDF_DEFAULT_STRIP_ROWS,
 	PDF_DEFAULT_TEXT_LAYOUT,
 	PDF_GRAPHICS_DEPTH_LIMIT,
 	PDF_GRID_PRESET_TOKENS,
@@ -789,147 +786,6 @@ export function resolvePDFRenderDimensions(
 }
 
 /**
- * Computes the IEEE 802.3 CRC-32 checksum over `bytes`.
- *
- * @param bytes - Input byte buffer
- * @param seed - Optional initial CRC state (default `0`)
- * @returns Unsigned 32-bit CRC checksum
- *
- * @example
- * ```ts
- * computePDFCRC32(new TextEncoder().encode('IEND')) // 0xAE426082
- * ```
- */
-export function computePDFCRC32(bytes: Uint8Array, seed = 0): number {
-	let crc = (seed ^ 0xffffffff) >>> 0
-	for (let index = 0; index < bytes.length; index += 1) {
-		crc = (PDF_CRC32_TABLE[(crc ^ (bytes[index] ?? 0)) & 0xff] ?? 0) ^ (crc >>> 8)
-	}
-	return (crc ^ 0xffffffff) >>> 0
-}
-
-/**
- * Builds one length-prefixed, CRC-32-authenticated PNG chunk.
- *
- * @param tag - Four-character ASCII chunk tag such as `'IHDR'` or `'IDAT'`
- * @param payload - Chunk data bytes
- * @returns Complete PNG chunk byte array
- *
- * @example
- * ```ts
- * buildPDFPNGChunk('IEND', new Uint8Array(0)).length // 12
- * ```
- */
-export function buildPDFPNGChunk(tag: string, payload: Uint8Array): Uint8Array<ArrayBuffer> {
-	const out = new Uint8Array(12 + payload.length)
-	const view = new DataView(out.buffer)
-	view.setUint32(0, payload.length, false)
-	for (let index = 0; index < 4; index += 1) {
-		out[4 + index] = tag.charCodeAt(index)
-	}
-	out.set(payload, 8)
-	view.setUint32(8 + payload.length, computePDFCRC32(out.subarray(4, 8 + payload.length)), false)
-	return out
-}
-
-/**
- * Encodes RGB24 pixel data or streamed RGB24 strips into a valid color-type-2 PNG byte buffer.
- *
- * @param width - Image width in pixels
- * @param height - Image height in pixels
- * @param pixels - Flat RGB24 pixel buffer (`width * height * 3`) or iterable of {@link PDFRasterStrip} windows
- * @param signal - Optional abort signal cancelling encoding
- * @returns Complete PNG byte buffer
- * @throws {@link PDFError} With `FORMAT` on invalid dimensions/buffer length, or `ABORT` when cancelled
- *
- * @example
- * ```ts
- * const png = await encodePDFPNG(1, 1, new Uint8Array([255, 0, 0]))
- * png.slice(0, 4) // Uint8Array [137, 80, 78, 71]
- * ```
- */
-export async function encodePDFPNG(
-	width: number,
-	height: number,
-	pixels: Uint8Array | Iterable<PDFRasterStrip> | AsyncIterable<PDFRasterStrip>,
-	signal?: AbortSignal,
-): Promise<Uint8Array<ArrayBuffer>> {
-	checkPDFSignal(signal, 'Encoding PNG')
-	if (!isPDFPositiveInteger(width) || !isPDFPositiveInteger(height)) {
-		throw new PDFError(`Invalid PNG dimensions ${String(width)}x${String(height)}.`, {
-			code: 'FORMAT',
-			context: { width, height },
-		})
-	}
-	const stride = width * 3
-	if (pixels instanceof Uint8Array && pixels.length !== stride * height) {
-		throw new PDFError(
-			`PNG RGB24 input length ${pixels.length} does not match ${width}x${height}x3 (${stride * height}).`,
-			{ code: 'FORMAT', context: { length: pixels.length, expected: stride * height } },
-		)
-	}
-	const ihdr = new Uint8Array(13)
-	const ihdrView = new DataView(ihdr.buffer)
-	ihdrView.setUint32(0, width, false)
-	ihdrView.setUint32(4, height, false)
-	ihdr[8] = 8
-	ihdr[9] = 2
-
-	const compressed = new CompressionStream('deflate')
-	const writer = compressed.writable.getWriter()
-	const readTask = new Response(compressed.readable).arrayBuffer()
-
-	try {
-		if (pixels instanceof Uint8Array) {
-			const stripRows = PDF_DEFAULT_STRIP_ROWS
-			for (let y = 0; y < height; y += stripRows) {
-				checkPDFSignal(signal, 'Encoding PNG')
-				const rows = Math.min(stripRows, height - y)
-				const raw = new Uint8Array(rows * (1 + stride))
-				for (let r = 0; r < rows; r += 1) {
-					raw[r * (1 + stride)] = 0
-					raw.set(pixels.subarray((y + r) * stride, (y + r + 1) * stride), r * (1 + stride) + 1)
-				}
-				await writer.write(raw)
-			}
-		} else {
-			for await (const strip of pixels) {
-				checkPDFSignal(signal, 'Encoding PNG')
-				if (strip.width !== width || strip.pixels.length !== strip.height * stride) {
-					throw new PDFError('PNG strip dimensions do not match target image width.', {
-						code: 'FORMAT',
-					})
-				}
-				const raw = new Uint8Array(strip.height * (1 + stride))
-				for (let r = 0; r < strip.height; r += 1) {
-					raw[r * (1 + stride)] = 0
-					raw.set(strip.pixels.subarray(r * stride, (r + 1) * stride), r * (1 + stride) + 1)
-				}
-				await writer.write(raw)
-			}
-		}
-		await writer.close()
-	} catch (error) {
-		// Abort the compressor so neither the writer nor the pending read is left dangling.
-		await writer.abort(error).catch(() => undefined)
-		await readTask.catch(() => undefined)
-		throw error
-	}
-	const idatPayload = new Uint8Array(await readTask)
-	const sig = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10)
-	const ihdrChunk = buildPDFPNGChunk('IHDR', ihdr)
-	const idatChunk = buildPDFPNGChunk('IDAT', idatPayload)
-	const iendChunk = buildPDFPNGChunk('IEND', new Uint8Array(0))
-	const total = sig.length + ihdrChunk.length + idatChunk.length + iendChunk.length
-	const out = new Uint8Array(total)
-	out.set(sig, 0)
-	out.set(ihdrChunk, sig.length)
-	out.set(idatChunk, sig.length + ihdrChunk.length)
-	out.set(iendChunk, sig.length + ihdrChunk.length + idatChunk.length)
-	return out
-}
-
-/**
  * Advances past the PDF whitespace and `%` comment runs that start at `offset`.
  *
  * @param bytes - Source byte buffer
@@ -1214,30 +1070,6 @@ export function advancePDFScan(state: PDFScanState, token: PDFContentToken): PDF
 }
 
 /**
- * Reads up to 24 least-significant-bit-first bits from a deflate stream, zero-padding past its end.
- *
- * @param bytes - Deflate byte buffer
- * @param position - Bit offset of the first bit to read
- * @param count - Number of bits to read (`0..24`)
- * @returns Unsigned integer holding the bits, first bit least significant
- *
- * @example
- * ```ts
- * peekPDFInflateBits(new Uint8Array([0b10110101]), 0, 3) // 5
- * ```
- */
-export function peekPDFInflateBits(bytes: Uint8Array, position: number, count: number): number {
-	const index = Math.floor(position / 8)
-	const word =
-		((bytes[index] ?? 0) |
-			((bytes[index + 1] ?? 0) << 8) |
-			((bytes[index + 2] ?? 0) << 16) |
-			((bytes[index + 3] ?? 0) << 24)) >>>
-		0
-	return (word >>> (position % 8)) & ((1 << count) - 1)
-}
-
-/**
  * Reads up to 16 most-significant-bit-first bits from a byte buffer, zero-padding past its end.
  *
  * @param bytes - Byte buffer
@@ -1279,62 +1111,6 @@ export function computePDFCFFSubroutineBias(count: number): number {
 }
 
 /**
- * Builds a JPEG canonical Huffman lookup table from per-length code counts and symbol values.
- *
- * @param counts - Number of codes of each bit length `1..16`
- * @param values - Symbols in code order
- * @returns The table with its 8-bit fast lookup, code list, and per-length decode bounds
- *
- * @example
- * ```ts
- * const table = buildPDFJPEGHuffmanTable(Uint8Array.of(0, 1), Uint8Array.of(7))
- * table.fast[0b00] // 114
- * ```
- */
-export function buildPDFJPEGHuffmanTable(
-	counts: Uint8Array,
-	values: Uint8Array,
-): PDFJPEGHuffmanTable {
-	const fast = new Int32Array(256)
-	fast.fill(-1)
-	const limits = new Int32Array(17)
-	limits.fill(-1)
-	const offsets = new Int32Array(17)
-	const codes: number[] = []
-	let code = 0
-	let valIdx = 0
-	for (let bits = 1; bits <= 16; bits += 1) {
-		const cnt = counts[bits - 1] ?? 0
-		offsets[bits] = valIdx - code
-		if (cnt > 0) {
-			limits[bits] = code + cnt - 1
-			for (let k = 0; k < cnt; k += 1) {
-				const sym = values[valIdx + k] ?? 0
-				codes.push(code + k)
-				if (bits <= 8) {
-					const pad = 8 - bits
-					const base = (code + k) << pad
-					const span = 1 << pad
-					for (let s = 0; s < span; s += 1) {
-						fast[base | s] = (sym << 4) | bits
-					}
-				}
-			}
-			code += cnt
-			valIdx += cnt
-		}
-		code <<= 1
-	}
-	return {
-		fast,
-		codes,
-		values: new Uint8Array(values),
-		limits,
-		offsets,
-	}
-}
-
-/**
  * Finds the dash pattern slot and the length left in it where a dash `phase` begins.
  *
  * @param pattern - Alternating on and off lengths
@@ -1359,102 +1135,6 @@ export function resolvePDFDashStart(pattern: readonly number[], dashPhase: numbe
 		consumed += length
 	}
 	return fallback
-}
-
-/**
- * Extends a JPEG coefficient magnitude of `bits` bits into its signed value.
- *
- * @param value - Unsigned magnitude read from the scan
- * @param bits - Number of bits the magnitude holds (`0..15`)
- * @returns The signed coefficient: `value` when its top bit is set, otherwise `value - (2^bits - 1)`
- *
- * @example
- * ```ts
- * extendPDFJPEGValue(0b01, 2) // -2
- * extendPDFJPEGValue(0b10, 2) // 2
- * ```
- */
-export function extendPDFJPEGValue(value: number, bits: number): number {
-	if (bits === 0) return 0
-	const threshold = 1 << (bits - 1)
-	return value < threshold ? value + (-1 << bits) + 1 : value
-}
-
-/**
- * Builds an RFC 1951 canonical Huffman lookup table from symbol bit lengths.
- *
- * @param lengths - Bit length of each symbol, `0` for an unused symbol
- * @returns Table indexed by the next bits of the stream, each entry `(symbol << 4) | bitLength`
- * @throws {@link PDFError} With `FORMAT` when more codes claim a bit length than it can hold
- *
- * @example
- * ```ts
- * buildPDFInflateTable([1, 1])[0] // 1 (symbol 0, one bit)
- * ```
- */
-export function buildPDFInflateTable(lengths: ArrayLike<number>): Int32Array {
-	const sizes = Array.from(lengths)
-	const counts = Array.from({ length: 16 }, (_, bits) =>
-		bits === 0 ? 0 : sizes.filter((size) => size === bits).length,
-	)
-	const firsts = new Int32Array(16)
-	for (let bits = 2; bits < 16; bits += 1) {
-		firsts[bits] = ((firsts[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
-	}
-	const crowded = counts.findIndex(
-		(count, bits) => count > 0 && (firsts[bits] ?? 0) + count > 1 << bits,
-	)
-	if (crowded !== -1) {
-		throw new PDFError(
-			`Deflate Huffman table oversubscribed at bit length ${crowded} (${counts[crowded] ?? 0} codes).`,
-			{ code: 'FORMAT', context: { length: crowded, count: counts[crowded] ?? 0 } },
-		)
-	}
-	const order = sizes
-		.flatMap((size, symbol) => (size > 0 ? [symbol] : []))
-		.sort((left, right) => (sizes[left] ?? 0) - (sizes[right] ?? 0))
-	const table = new Int32Array(1 << Math.max(1, ...sizes))
-	for (let rank = 0; rank < order.length; rank += 1) {
-		const symbol = order[rank] ?? 0
-		const bits = sizes[symbol] ?? 0
-		const code =
-			(firsts[bits] ?? 0) + rank - counts.slice(0, bits).reduce((sum, count) => sum + count, 0)
-		const pairs = ((code & 0xaaaa) >>> 1) | ((code & 0x5555) << 1)
-		const nibbles = ((pairs & 0xcccc) >>> 2) | ((pairs & 0x3333) << 2)
-		const octets = ((nibbles & 0xf0f0) >>> 4) | ((nibbles & 0x0f0f) << 4)
-		const reversed = (((octets & 0xff00) >>> 8) | ((octets & 0x00ff) << 8)) >>> (16 - bits)
-		for (let slot = reversed; slot < table.length; slot += 1 << bits) {
-			table[slot] = (symbol << 4) | bits
-		}
-	}
-	return table
-}
-
-/**
- * Grows an inflate output buffer so `need` more bytes fit after `length`, without exceeding `limit`.
- *
- * @param output - Current output buffer
- * @param length - Number of bytes written into `output`
- * @param need - Number of bytes about to be written
- * @param limit - Largest buffer size allowed
- * @returns `output` itself when it already fits, otherwise a larger copy holding the written bytes
- *
- * @example
- * ```ts
- * growPDFInflateOutput(new Uint8Array(4), 4, 1, 1024).length // 64
- * ```
- */
-export function growPDFInflateOutput(
-	output: Uint8Array<ArrayBuffer>,
-	length: number,
-	need: number,
-	limit: number,
-): Uint8Array<ArrayBuffer> {
-	if (length + need <= output.length) return output
-	const target = Math.min(limit, Math.max(output.length * 2, length + need, 64))
-	const grown = new Uint8Array(target)
-	grown.set(output.subarray(0, length))
-	return grown
 }
 
 /**
@@ -1534,43 +1214,19 @@ export function applyPDFPNGPredictor(
 	}
 	const bpp = Math.max(1, Math.ceil((colors * bpc) / 8))
 	const rowBytes = Math.ceil((colors * bpc * columns) / 8)
-	const stride = 1 + rowBytes
-	const rows = Math.floor(bytes.length / stride)
-	const out = new Uint8Array(rows * rowBytes)
-	for (let y = 0; y < rows; y += 1) {
-		const filterType = bytes[y * stride] ?? 0
-		if (filterType > 4) {
-			throw new PDFError(`Invalid PNG row predictor type ${filterType} at row ${y}.`, {
+	const rows = Math.floor(bytes.length / (1 + rowBytes))
+	try {
+		return unfilterPNG(bytes, 0, rows, rowBytes, bpp)
+	} catch (error) {
+		if (isImageError(error)) {
+			throw new PDFError(error.message, {
 				code: 'FORMAT',
-				context: { filterType, row: y },
+				...(error.context !== undefined ? { context: error.context } : {}),
+				cause: error,
 			})
 		}
-		const src = y * stride + 1
-		const dst = y * rowBytes
-		for (let x = 0; x < rowBytes; x += 1) {
-			const raw = bytes[src + x] ?? 0
-			const a = x >= bpp ? (out[dst + x - bpp] ?? 0) : 0
-			const b = y > 0 ? (out[dst - rowBytes + x] ?? 0) : 0
-			const c = y > 0 && x >= bpp ? (out[dst - rowBytes + x - bpp] ?? 0) : 0
-			if (filterType === 0) {
-				out[dst + x] = raw
-			} else if (filterType === 1) {
-				out[dst + x] = (raw + a) & 0xff
-			} else if (filterType === 2) {
-				out[dst + x] = (raw + b) & 0xff
-			} else if (filterType === 3) {
-				out[dst + x] = (raw + ((a + b) >> 1)) & 0xff
-			} else {
-				const p = a + b - c
-				const pa = Math.abs(p - a)
-				const pb = Math.abs(p - b)
-				const pc = Math.abs(p - c)
-				const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c
-				out[dst + x] = (raw + pr) & 0xff
-			}
-		}
+		throw error
 	}
-	return out
 }
 
 /**
@@ -2046,156 +1702,6 @@ export function readPDFTrueTypeCoordinates(
 		coords[i] = acc * invEm
 	}
 	return [coords, pos]
-}
-
-/**
- * Runs an 8x8 JPEG inverse discrete cosine transform over quantized DCT coefficients.
- *
- * @param coeffs - 64 quantized coefficients in row-major order
- * @param quant - 64 quantization table entries in the same order
- * @returns 64 level-shifted samples clamped to `0..255` in row-major order
- *
- * @example
- * ```ts
- * computePDFJPEGIDCTBlock(new Int16Array(64), new Int32Array(64).fill(1))[0] // 128
- * ```
- */
-export function computePDFJPEGIDCTBlock(
-	coeffs: Int16Array,
-	quant: Int32Array,
-): Uint8Array<ArrayBuffer> {
-	const c0 = 2217
-	const c1 = -7567
-	const c2 = 3135
-	const c3 = 4816
-	const c4 = 1223
-	const c5 = 8410
-	const c6 = 12586
-	const c7 = 6149
-	const c8 = -3685
-	const c9 = -10497
-	const c10 = -8034
-	const c11 = -1597
-	const columns: number[] = new Array<number>(64).fill(0)
-	for (let col = 0; col < 8; col += 1) {
-		const s0 = (coeffs[col] ?? 0) * (quant[col] ?? 1)
-		const s1 = (coeffs[col + 8] ?? 0) * (quant[col + 8] ?? 1)
-		const s2 = (coeffs[col + 16] ?? 0) * (quant[col + 16] ?? 1)
-		const s3 = (coeffs[col + 24] ?? 0) * (quant[col + 24] ?? 1)
-		const s4 = (coeffs[col + 32] ?? 0) * (quant[col + 32] ?? 1)
-		const s5 = (coeffs[col + 40] ?? 0) * (quant[col + 40] ?? 1)
-		const s6 = (coeffs[col + 48] ?? 0) * (quant[col + 48] ?? 1)
-		const s7 = (coeffs[col + 56] ?? 0) * (quant[col + 56] ?? 1)
-		if (s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0) {
-			const dc = s0 * 4
-			columns[col] = dc
-			columns[col + 8] = dc
-			columns[col + 16] = dc
-			columns[col + 24] = dc
-			columns[col + 32] = dc
-			columns[col + 40] = dc
-			columns[col + 48] = dc
-			columns[col + 56] = dc
-			continue
-		}
-		const rotated = (s2 + s6) * c0
-		const even2 = rotated + s6 * c1
-		const even3 = rotated + s2 * c2
-		const even0 = (s0 + s4) * 4096
-		const even1 = (s0 - s4) * 4096
-		const x0 = even0 + even3
-		const x1 = even1 + even2
-		const x2 = even1 - even2
-		const x3 = even0 - even3
-		const shared = (s7 + s3 + s5 + s1) * c3
-		const p1 = shared + (s7 + s1) * c8
-		const p2 = shared + (s5 + s3) * c9
-		const p3 = (s7 + s3) * c10
-		const p4 = (s5 + s1) * c11
-		const t0 = s7 * c4 + p1 + p3
-		const t1 = s5 * c5 + p2 + p4
-		const t2 = s3 * c6 + p2 + p3
-		const t3 = s1 * c7 + p1 + p4
-		columns[col] = Math.floor((x0 + 512 + t3) / 1024)
-		columns[col + 56] = Math.floor((x0 + 512 - t3) / 1024)
-		columns[col + 8] = Math.floor((x1 + 512 + t2) / 1024)
-		columns[col + 48] = Math.floor((x1 + 512 - t2) / 1024)
-		columns[col + 16] = Math.floor((x2 + 512 + t1) / 1024)
-		columns[col + 40] = Math.floor((x2 + 512 - t1) / 1024)
-		columns[col + 24] = Math.floor((x3 + 512 + t0) / 1024)
-		columns[col + 32] = Math.floor((x3 + 512 - t0) / 1024)
-	}
-	const samples = new Uint8ClampedArray(64)
-	const bias = 65_536 + 128 * 131_072
-	for (let row = 0; row < 8; row += 1) {
-		const rowOff = row * 8
-		const s0 = columns[rowOff] ?? 0
-		const s1 = columns[rowOff + 1] ?? 0
-		const s2 = columns[rowOff + 2] ?? 0
-		const s3 = columns[rowOff + 3] ?? 0
-		const s4 = columns[rowOff + 4] ?? 0
-		const s5 = columns[rowOff + 5] ?? 0
-		const s6 = columns[rowOff + 6] ?? 0
-		const s7 = columns[rowOff + 7] ?? 0
-		const rotated = (s2 + s6) * c0
-		const even2 = rotated + s6 * c1
-		const even3 = rotated + s2 * c2
-		const even0 = (s0 + s4) * 4096
-		const even1 = (s0 - s4) * 4096
-		const x0 = even0 + even3
-		const x1 = even1 + even2
-		const x2 = even1 - even2
-		const x3 = even0 - even3
-		const shared = (s7 + s3 + s5 + s1) * c3
-		const p1 = shared + (s7 + s1) * c8
-		const p2 = shared + (s5 + s3) * c9
-		const p3 = (s7 + s3) * c10
-		const p4 = (s5 + s1) * c11
-		const t0 = s7 * c4 + p1 + p3
-		const t1 = s5 * c5 + p2 + p4
-		const t2 = s3 * c6 + p2 + p3
-		const t3 = s1 * c7 + p1 + p4
-		samples[rowOff] = Math.floor((x0 + bias + t3) / 131_072)
-		samples[rowOff + 7] = Math.floor((x0 + bias - t3) / 131_072)
-		samples[rowOff + 1] = Math.floor((x1 + bias + t2) / 131_072)
-		samples[rowOff + 6] = Math.floor((x1 + bias - t2) / 131_072)
-		samples[rowOff + 2] = Math.floor((x2 + bias + t1) / 131_072)
-		samples[rowOff + 5] = Math.floor((x2 + bias - t1) / 131_072)
-		samples[rowOff + 3] = Math.floor((x3 + bias + t0) / 131_072)
-		samples[rowOff + 4] = Math.floor((x3 + bias - t0) / 131_072)
-	}
-	return new Uint8Array(samples.buffer)
-}
-
-/**
- * Picks the near and far chroma plane rows an output row blends for upsampling.
- *
- * @param y - Output row
- * @param scaleY - Chroma plane height divided by luma plane height
- * @param planeH - Chroma plane height in rows
- * @returns The nearest row and the neighboring row to blend with; both equal when no blend applies
- *
- * @example
- * ```ts
- * computePDFChromaRowPair(3, 0.5, 8) // [1, 2]
- * ```
- */
-export function computePDFChromaRowPair(
-	y: number,
-	scaleY: number,
-	planeH: number,
-): readonly [nearRow: number, farRow: number] {
-	if (scaleY >= 1) {
-		const row = Math.min(planeH - 1, Math.floor(y))
-		return [row, row]
-	}
-	if (scaleY === 0.5) {
-		const near = Math.min(planeH - 1, y >> 1)
-		const far = y === 0 ? 0 : y % 2 === 0 ? Math.max(0, near - 1) : Math.min(planeH - 1, near + 1)
-		return [near, far]
-	}
-	const row = Math.min(planeH - 1, Math.floor(y * scaleY))
-	return [row, row]
 }
 
 /**
@@ -2734,65 +2240,6 @@ export function compositePDFImageIntoStrip(
 			}
 		}
 	}
-}
-
-/**
- * Reads LSB-first bits from a deflate stream, refusing a read past the stream end.
- *
- * @param bytes - Deflate stream bytes
- * @param position - Bit offset of the first bit
- * @param count - Number of bits to read
- * @returns The bits as an unsigned integer
- * @throws {@link PDFError} With `FORMAT` when the read passes the end of the stream
- *
- * @example
- * ```ts
- * readPDFInflateBits(Uint8Array.of(0b101), 0, 3) // 5
- * ```
- */
-export function readPDFInflateBits(bytes: Uint8Array, position: number, count: number): number {
-	if (position + count > bytes.length * 8) {
-		throw new PDFError(
-			`Deflate stream truncated at bit ${position} reading ${count} bits of ${bytes.length * 8}.`,
-			{ code: 'FORMAT', context: { position, count, length: bytes.length } },
-		)
-	}
-	return peekPDFInflateBits(bytes, position, count)
-}
-
-/**
- * Reads the next Huffman table entry `(symbol << 4) | bitLength` at a bit offset.
- *
- * @param bytes - Deflate stream bytes
- * @param position - Bit offset of the code
- * @param table - Lookup table indexed by the next `log2(table.length)` bits
- * @returns The table entry for the code at `position`
- * @throws {@link PDFError} With `FORMAT` when the code is undefined or runs past the end of the stream
- *
- * @example
- * ```ts
- * readPDFInflateSymbol(Uint8Array.of(0), 0, Int32Array.of((7 << 4) | 1, (9 << 4) | 1)) // 113
- * ```
- */
-export function readPDFInflateSymbol(
-	bytes: Uint8Array,
-	position: number,
-	table: Int32Array,
-): number {
-	const entry = table[peekPDFInflateBits(bytes, position, 31 - Math.clz32(table.length))] ?? 0
-	if ((entry & 15) === 0) {
-		throw new PDFError(`Deflate stream holds undefined Huffman code at bit ${position}.`, {
-			code: 'FORMAT',
-			context: { position },
-		})
-	}
-	if (position + (entry & 15) > bytes.length * 8) {
-		throw new PDFError(`Deflate stream truncated inside Huffman code at bit ${position}.`, {
-			code: 'FORMAT',
-			context: { position, length: bytes.length },
-		})
-	}
-	return entry
 }
 
 /**

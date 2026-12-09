@@ -7,23 +7,13 @@ import type {
 	PDFStreamDecoderOptions,
 } from '../types.js'
 import { isArray } from '@orkestrel/contract'
-import {
-	PDF_INFLATE_CODE_ORDER,
-	PDF_INFLATE_DISTANCE_CODES,
-	PDF_INFLATE_FIXED_DISTANCE_LENGTHS,
-	PDF_INFLATE_FIXED_LITERAL_LENGTHS,
-	PDF_INFLATE_LENGTH_CODES,
-} from '../constants.js'
+import { createInflateDecoder, isImageError } from '@orkestrel/image'
 import { PDFError } from '../errors.js'
 import {
 	applyPDFPNGPredictor,
 	applyPDFTIFFPredictor,
-	buildPDFInflateTable,
-	growPDFInflateOutput,
 	readPDFBigEndianBits,
 	readPDFDecodePolicy,
-	readPDFInflateBits,
-	readPDFInflateSymbol,
 } from '../helpers.js'
 import { parsePDFHexDigit } from '../parsers.js'
 import { isPDFName } from '../validators.js'
@@ -104,7 +94,7 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 		const parameters = readPDFDecodePolicy(rawParameters)
 		const name = filter.value
 		if (name === 'FlateDecode' || name === 'Fl') {
-			return this.#applyPredictor(this.#inflateZlib(data), parameters)
+			return this.#applyPredictor(this.#decodeFlate(data), parameters)
 		}
 		if (name === 'LZWDecode' || name === 'LZW') {
 			return this.#applyPredictor(this.#decodeLZW(data, parameters?.earlyChange ?? 1), parameters)
@@ -123,232 +113,8 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 		return Math.min(this.#limits.bytes, ratioCap)
 	}
 
-	// Inflates one uncompressed RFC 1951 stored deflate block while enforcing `limit` before allocation.
-	#inflateStored(
-		bytes: Uint8Array,
-		position: number,
-		history: Uint8Array<ArrayBuffer>,
-		limit: number,
-	): readonly [position: number, output: Uint8Array<ArrayBuffer>] {
-		const start = Math.ceil(position / 8)
-		const size = readPDFInflateBits(bytes, start * 8, 16)
-		const check = readPDFInflateBits(bytes, start * 8 + 16, 16)
-		if (check !== (size ^ 0xffff)) {
-			throw new PDFError(`Deflate stored block length ${size} and complement ${check} mismatch.`, {
-				code: 'FORMAT',
-				context: { size, check },
-			})
-		}
-		if (history.length + size > limit) {
-			throw new PDFError(
-				`Decompressed stream exceeded limit of ${limit} bytes in stored block (${history.length + size} bytes).`,
-				{ code: 'LIMIT', context: { bytes: history.length + size, limit } },
-			)
-		}
-		const end = start + 4 + size
-		if (end > bytes.length) {
-			throw new PDFError(
-				`Deflate stored block of ${size} bytes runs past stream length ${bytes.length}.`,
-				{ code: 'FORMAT', context: { size, length: bytes.length } },
-			)
-		}
-		const output = new Uint8Array(history.length + size)
-		output.set(history)
-		output.set(bytes.subarray(start + 4, end), history.length)
-		return [end * 8, output]
-	}
-
-	// Reads an RFC 1951 dynamic Huffman block's literal/length and distance tables.
-	#readInflateTables(
-		bytes: Uint8Array,
-		position: number,
-	): readonly [position: number, literals: Int32Array, distances: Int32Array] {
-		const literalCount = readPDFInflateBits(bytes, position, 5) + 257
-		const distanceCount = readPDFInflateBits(bytes, position + 5, 5) + 1
-		const codeCount = readPDFInflateBits(bytes, position + 10, 4) + 4
-		const codes = buildPDFInflateTable(
-			Array.from({ length: 19 }, (_, symbol) => {
-				const rank = PDF_INFLATE_CODE_ORDER.findIndex((entry) => entry === symbol)
-				return rank < codeCount ? readPDFInflateBits(bytes, position + 14 + rank * 3, 3) : 0
-			}),
-		)
-		const total = literalCount + distanceCount
-		const lengths = new Uint8Array(total)
-		const tableStart = position + 14 + codeCount * 3
-		let cursor = tableStart
-		let filled = 0
-		for (let at = tableStart; at < bytes.length * 8; at = cursor) {
-			const entry = readPDFInflateSymbol(bytes, at, codes)
-			const symbol = entry >>> 4
-			cursor = at + (entry & 15)
-			if (symbol < 16) {
-				lengths[filled] = symbol
-				filled += 1
-			} else {
-				const extra = symbol === 16 ? 2 : symbol === 17 ? 3 : 7
-				const repeat = (symbol === 18 ? 11 : 3) + readPDFInflateBits(bytes, cursor, extra)
-				cursor += extra
-				if ((symbol === 16 && filled === 0) || filled + repeat > total) {
-					throw new PDFError(
-						`Deflate dynamic Huffman code lengths overflow at ${filled}/${total}.`,
-						{
-							code: 'FORMAT',
-							context: { filled, repeat, total },
-						},
-					)
-				}
-				const value = symbol === 16 ? (lengths[filled - 1] ?? 0) : 0
-				for (let index = 0; index < repeat; index += 1) {
-					lengths[filled + index] = value
-				}
-				filled += repeat
-			}
-			if (filled === total) {
-				return [
-					cursor,
-					buildPDFInflateTable(lengths.subarray(0, literalCount)),
-					buildPDFInflateTable(lengths.subarray(literalCount)),
-				]
-			}
-		}
-		throw new PDFError('Deflate dynamic Huffman code lengths ended prematurely.', {
-			code: 'FORMAT',
-			context: { filled, total },
-		})
-	}
-
-	// Inflates one Huffman-coded deflate block, throwing `LIMIT` mid-stream before exceeding `limit`.
-	#inflateBlock(
-		bytes: Uint8Array,
-		position: number,
-		literals: Int32Array,
-		distances: Int32Array,
-		history: Uint8Array<ArrayBuffer>,
-		limit: number,
-	): readonly [position: number, output: Uint8Array<ArrayBuffer>] {
-		const initialSize = Math.min(
-			limit,
-			Math.max(history.length, Math.min(limit, Math.max(1024, history.length * 2))),
-		)
-		const initialOutput = new Uint8Array(initialSize)
-		initialOutput.set(history)
-		let cursor = position
-		let output: Uint8Array<ArrayBuffer> = initialOutput
-		let end = history.length
-		for (let at = position; at < bytes.length * 8; at = cursor) {
-			const entry = readPDFInflateSymbol(bytes, at, literals)
-			const symbol = entry >>> 4
-			cursor = at + (entry & 15)
-			if (symbol === 256) return [cursor, output.slice(0, end)]
-			if (symbol < 256) {
-				if (end + 1 > limit) {
-					throw new PDFError(`Decompressed stream exceeded limit of ${limit} bytes.`, {
-						code: 'LIMIT',
-						context: { bytes: end + 1, limit },
-					})
-				}
-				output = growPDFInflateOutput(output, end, 1, limit)
-				output[end] = symbol
-				end += 1
-			} else {
-				const [base, extra] = PDF_INFLATE_LENGTH_CODES[symbol - 257] ?? [0, -1]
-				if (base === undefined || extra === undefined || extra < 0) {
-					throw new PDFError(`Deflate stream holds invalid length symbol ${symbol}.`, {
-						code: 'FORMAT',
-						context: { symbol, position: cursor },
-					})
-				}
-				const size = base + readPDFInflateBits(bytes, cursor, extra)
-				cursor += extra
-				const code = readPDFInflateSymbol(bytes, cursor, distances)
-				cursor += code & 15
-				const [start, more] = PDF_INFLATE_DISTANCE_CODES[code >>> 4] ?? [0, -1]
-				if (start === undefined || more === undefined || more < 0) {
-					throw new PDFError(`Deflate stream holds invalid distance symbol ${code >>> 4}.`, {
-						code: 'FORMAT',
-						context: { symbol: code >>> 4, position: cursor },
-					})
-				}
-				const distance = start + readPDFInflateBits(bytes, cursor, more)
-				cursor += more
-				if (distance > end) {
-					throw new PDFError(
-						`Deflate back-reference distance ${distance} precedes start of ${end}-byte output.`,
-						{ code: 'FORMAT', context: { distance, written: end } },
-					)
-				}
-				if (end + size > limit) {
-					throw new PDFError(
-						`Decompressed stream exceeded limit of ${limit} bytes (${end + size} bytes).`,
-						{ code: 'LIMIT', context: { bytes: end + size, limit } },
-					)
-				}
-				output = growPDFInflateOutput(output, end, size, limit)
-				for (let index = 0; index < size; index += 1) {
-					output[end + index] = output[end + index - distance] ?? 0
-				}
-				end += size
-			}
-		}
-		throw new PDFError('Deflate stream ended before end-of-block symbol.', {
-			code: 'FORMAT',
-			context: { position: cursor },
-		})
-	}
-
-	// Inflates an RFC 1951 raw deflate stream while enforcing byte and expansion-ratio limits mid-stream.
-	#inflateRaw(bytes: Uint8Array, limit: number): Uint8Array<ArrayBuffer> {
-		const fixedLiterals = buildPDFInflateTable(PDF_INFLATE_FIXED_LITERAL_LENGTHS)
-		const fixedDistances = buildPDFInflateTable(PDF_INFLATE_FIXED_DISTANCE_LENGTHS)
-		let position = 0
-		let output: Uint8Array<ArrayBuffer> = new Uint8Array(0)
-		for (let at = 0; at < bytes.length * 8; at = position) {
-			const final = readPDFInflateBits(bytes, at, 1)
-			const block = readPDFInflateBits(bytes, at + 1, 2)
-			if (block === 3) {
-				throw new PDFError(`Deflate stream holds reserved block type 3 at bit ${at}.`, {
-					code: 'FORMAT',
-					context: { position: at },
-				})
-			}
-			if (block === 0) {
-				const [after, inflated] = this.#inflateStored(bytes, at + 3, output, limit)
-				position = after
-				output = inflated
-			} else if (block === 1) {
-				const [after, inflated] = this.#inflateBlock(
-					bytes,
-					at + 3,
-					fixedLiterals,
-					fixedDistances,
-					output,
-					limit,
-				)
-				position = after
-				output = inflated
-			} else {
-				const [start, literals, distances] = this.#readInflateTables(bytes, at + 3)
-				const [after, inflated] = this.#inflateBlock(
-					bytes,
-					start,
-					literals,
-					distances,
-					output,
-					limit,
-				)
-				position = after
-				output = inflated
-			}
-			if (final === 1) return output
-		}
-		throw new PDFError('Deflate stream holds no final block.', {
-			code: 'FORMAT',
-			context: { length: bytes.length },
-		})
-	}
-
-	// Inflates an RFC 1950 zlib stream while enforcing byte and expansion-ratio limits mid-stream.
-	#inflateZlib(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+	// Validates the RFC 1950 zlib header and inflates the stream through `@orkestrel/image` under caps.
+	#decodeFlate(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 		const method = bytes[0] ?? 0
 		const flags = bytes[1] ?? 0
 		if (
@@ -363,7 +129,19 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 				{ code: 'FORMAT', context: { method, flags, length: bytes.length } },
 			)
 		}
-		return this.#inflateRaw(bytes.subarray(2), this.#computeStreamLimit(bytes.length))
+		const limit = this.#computeStreamLimit(bytes.length)
+		try {
+			return createInflateDecoder(bytes, { limit, checksum: false }).decompress()
+		} catch (error) {
+			if (isImageError(error)) {
+				throw new PDFError(error.message, {
+					code: error.code === 'LIMIT' ? 'LIMIT' : 'FORMAT',
+					...(error.context !== undefined ? { context: error.context } : {}),
+					cause: error,
+				})
+			}
+			throw error
+		}
 	}
 
 	// Decodes a PDF `ASCIIHexDecode` byte stream up to its `>` marker under configured limits.
@@ -552,7 +330,13 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 					{ code: 'LIMIT', context: { bytes: outPos + entryLen, limit } },
 				)
 			}
-			out = growPDFInflateOutput(out, outPos, entryLen, limit)
+			if (outPos + entryLen > out.length) {
+				const grown = new Uint8Array(
+					Math.min(limit, Math.max(out.length * 2, outPos + entryLen, 64)),
+				)
+				grown.set(out.subarray(0, outPos))
+				out = grown
+			}
 			const walkStart = isSpecial ? prevCode : code
 			const walkLen = isSpecial ? entryLen - 1 : entryLen
 			let cur = walkStart

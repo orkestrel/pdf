@@ -141,4 +141,27 @@ describe('PDFStreamDecoder', () => {
 			captureThrown(() => decoder.decode(buildFilteredStream('FlateDecode', compressed, bad))),
 		).toMatchObject({ code: 'UNSUPPORTED' })
 	})
+
+	it('refuses invalid RFC 1950 zlib headers including CINFO past 7, FDICT, and truncated deflate streams with FORMAT', () => {
+		// 0x88 has CINFO=8 (> 7) and CM=8; (0x88 * 256 + 0x1c) % 31 === 0 with FDICT clear.
+		const overWindow = captureThrown(() =>
+			decoder.decode(buildFilteredStream('FlateDecode', Uint8Array.of(0x88, 0x1c, 0x03, 0x00))),
+		)
+		expect(isPDFError(overWindow)).toBe(true)
+		expect(overWindow).toMatchObject({ code: 'FORMAT' })
+
+		// 0x78 0x3f has valid checksum mod 31 but sets FDICT (bit 5).
+		const presetDict = captureThrown(() =>
+			decoder.decode(buildFilteredStream('FlateDecode', Uint8Array.of(0x78, 0x3f, 0x03, 0x00))),
+		)
+		expect(isPDFError(presetDict)).toBe(true)
+		expect(presetDict).toMatchObject({ code: 'FORMAT' })
+
+		// Valid zlib header followed by a truncated deflate block.
+		const truncated = captureThrown(() =>
+			decoder.decode(buildFilteredStream('FlateDecode', Uint8Array.of(0x78, 0x01, 0x00))),
+		)
+		expect(isPDFError(truncated)).toBe(true)
+		expect(truncated).toMatchObject({ code: 'FORMAT' })
+	})
 })

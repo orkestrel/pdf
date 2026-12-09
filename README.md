@@ -27,7 +27,7 @@ npm install @orkestrel/pdf
 The package runs under these conditions:
 
 - Node.js ^22.18.0 || >= 24.4.0
-- Runtime dependencies: `@orkestrel/codec`, `@orkestrel/contract`, `@orkestrel/queue`, and `@orkestrel/worker`
+- Runtime dependencies: `@orkestrel/codec`, `@orkestrel/contract`, `@orkestrel/image`, `@orkestrel/queue`, and `@orkestrel/worker`
 - ESM and CommonJS builds ship for the core (`.`) and server (`./server`) entry points; an ESM build ships for the browser (`./browser`) entry point
 
 ## Usage
@@ -120,7 +120,7 @@ PNG buffers back instead of copying them.
 
 For the full surface — the byte sources, `createPDFDocument` and the page handle, the strip-streaming
 `PDFPageRenderer` with its `strips`, `render`, and `scan` methods, the `PDFPageAnalyzer` with its
-`text` and `profile` methods, `computePDFGrid`, `encodePDFPNG`, the worker jobs and their
+`text` and `profile` methods, `computePDFGrid`, the worker jobs and their
 support matrix, the `PDFError` refusals, and usage patterns — see [`guides/pdf.md`](guides/pdf.md).
 
 ## Package

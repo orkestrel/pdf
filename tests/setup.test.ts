@@ -14,7 +14,6 @@ import {
 	buildSyntheticJPEGFrame,
 	buildUnsupportedFilterPDF,
 	buildXRefStreamPDF,
-	computeReferenceCosineIDCTBlock,
 	createFailingSource,
 	createRangeFetchStub,
 	decodeRGB24PNGForTest,
@@ -22,7 +21,7 @@ import {
 	encodeASCIIBytes,
 	readPDFTextSample,
 } from './setup.js'
-import { encodePDFPNG } from '@src/core'
+import { encodePNGStream } from '@orkestrel/image'
 
 describe('shared PDF test setup builders', () => {
 	it('builds a valid classic blank PDF that opens cleanly', async () => {
@@ -78,11 +77,8 @@ describe('shared PDF test setup builders', () => {
 		expect(buildMinimalCFFFont().length).toBeGreaterThan(20)
 		expect(buildMinimalGrayJPEG().slice(0, 2)).toStrictEqual(Uint8Array.of(0xff, 0xd8))
 		expect(buildSyntheticJPEGFrame(8, 8, 3).slice(0, 2)).toStrictEqual(Uint8Array.of(0xff, 0xd8))
-		expect(computeReferenceCosineIDCTBlock(new Int16Array(64), new Int32Array(64).fill(1))[0]).toBe(
-			128,
-		)
 		const pixels = Uint8Array.of(10, 20, 30, 40, 50, 60)
-		const png = await encodePDFPNG(2, 1, pixels)
+		const png = await encodePNGStream(2, 1, [{ width: 2, height: 1, samples: pixels }])
 		expect(decodeRGB24PNGForTest(png)).toStrictEqual({ width: 2, height: 1, pixels })
 	})
 })

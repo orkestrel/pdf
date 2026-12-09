@@ -25,6 +25,7 @@ const optimizeDeps = {
 		'@orkestrel/test/browser',
 		'@orkestrel/codec',
 		'@orkestrel/contract',
+		'@orkestrel/image',
 		'@orkestrel/queue',
 		'@orkestrel/worker',
 		'@orkestrel/worker/browser',

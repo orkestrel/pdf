@@ -25,7 +25,9 @@ import type {
 	PDFTextState,
 } from '../types.js'
 import { isFiniteNumber } from '@orkestrel/contract'
+import { createJPEGDecoder, encodePNGStream, isImageError } from '@orkestrel/image'
 import {
+	PDF_DEFAULT_LIMIT_POLICY,
 	PDF_FORM_DEPTH_LIMIT,
 	PDF_GRAPHICS_DEPTH_LIMIT,
 	PDF_SCAN_BLOCKING_OPERATORS,
@@ -34,7 +36,6 @@ import {
 	PDF_WINANSI_UNICODE,
 } from '../constants.js'
 import { PDFError } from '../errors.js'
-import { PDFJPEGDecoder } from '../filters/PDFJPEGDecoder.js'
 import { PDFFontProgram } from '../fonts/PDFFontProgram.js'
 import {
 	advancePDFScan,
@@ -48,7 +49,6 @@ import {
 	compositePDFImageIntoStrip,
 	computePDFPageTransform,
 	describePDFReceivedValue,
-	encodePDFPNG,
 	extractPDFStandardContours,
 	findPDFLastNumber,
 	flattenPDFCubic,
@@ -245,7 +245,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			channels: 3,
 			pixels,
 			peak: width * Math.min(this.#rows, height) * 3,
-			png: () => encodePDFPNG(width, height, pixels, signal),
+			png: () => this.#encodePNG(width, height, pixels, signal),
 		}
 	}
 
@@ -322,7 +322,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			Math.abs(imageCtm[5]) < 0.5
 
 		if (isDirectJpeg && cropMatchesImage) {
-			const decoded = new PDFJPEGDecoder(xobjEntry.raw).decode()
+			const decoded = this.#decodeJPEG(xobjEntry.raw)
 			return {
 				format: 'jpeg',
 				width: decoded.width,
@@ -416,7 +416,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			isPDFName(firstFilter) &&
 			(firstFilter.value === 'DCTDecode' || firstFilter.value === 'DCT')
 		) {
-			const decodedJpeg = new PDFJPEGDecoder(stream.raw).decode()
+			const decodedJpeg = this.#decodeJPEG(stream.raw)
 			if (smaskData === undefined && maskColorRange === undefined) return decodedJpeg
 			return buildPDFDecodedImage(
 				decodedJpeg.rgb,
@@ -493,9 +493,75 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			isPDFName(filters[0]) &&
 			(filters[0].value === 'DCTDecode' || filters[0].value === 'DCT')
 		) {
-			return new PDFJPEGDecoder(stream.raw).decode().rgb
+			return this.#decodeJPEG(stream.raw).rgb
 		}
 		return this.#document.decode(stream)
+	}
+
+	// Decodes one embedded `DCTDecode` JPEG stream through `@orkestrel/image` under document bounds.
+	#decodeJPEG(bytes: Uint8Array): PDFDecodedImage {
+		try {
+			const decoded = createJPEGDecoder(bytes, {
+				complete: false,
+				fallback: 'cmyk',
+				limits: {
+					side: PDF_DEFAULT_LIMIT_POLICY.extent,
+					bytes: PDF_DEFAULT_LIMIT_POLICY.stream.bytes,
+				},
+			}).decode()
+			return {
+				width: decoded.width,
+				height: decoded.height,
+				rgb: decoded.samples,
+			}
+		} catch (error) {
+			if (isImageError(error)) {
+				throw new PDFError(error.message, {
+					code:
+						error.code === 'LIMIT'
+							? 'LIMIT'
+							: error.code === 'UNSUPPORTED'
+								? 'UNSUPPORTED'
+								: 'FORMAT',
+					...(error.context !== undefined ? { context: error.context } : {}),
+					cause: error,
+				})
+			}
+			throw error
+		}
+	}
+
+	// Encodes an RGB24 raster into PNG bytes in strip-sized chunks through `@orkestrel/image`.
+	async #encodePNG(
+		width: number,
+		height: number,
+		pixels: Uint8Array,
+		signal?: AbortSignal,
+	): Promise<Uint8Array<ArrayBuffer>> {
+		checkPDFSignal(signal, 'Encoding PNG')
+		const stride = width * 3
+		const step = this.#rows
+		const strips = Array.from({ length: Math.ceil(height / step) }, (_, index) => {
+			const start = index * step
+			const rows = Math.min(step, height - start)
+			return {
+				width,
+				height: rows,
+				samples: pixels.subarray(start * stride, (start + rows) * stride),
+			}
+		})
+		try {
+			return await encodePNGStream(width, height, strips, signal)
+		} catch (error) {
+			if (isImageError(error)) {
+				throw new PDFError(error.message, {
+					code: error.code === 'ABORT' ? 'ABORT' : error.code === 'LIMIT' ? 'LIMIT' : 'FORMAT',
+					...(error.context !== undefined ? { context: error.context } : {}),
+					cause: error,
+				})
+			}
+			throw error
+		}
 	}
 
 	async #interpretStream(

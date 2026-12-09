@@ -1,6 +1,7 @@
 import {
 	createPDFDocument,
 	createPDFPageRenderer,
+	isPDFError,
 	PDF_GRAPHICS_DEPTH_LIMIT,
 	PDFPageRenderer,
 } from '@src/core'
@@ -11,7 +12,9 @@ import {
 	buildMinimalGrayJPEG,
 	buildMinimalTrueTypeSFNT,
 	buildPDFStreamObject,
+	buildScannedPDF,
 	buildSimpleBlankPDF,
+	buildSyntheticJPEGFrame,
 	captureThrown,
 	decodeRGB24PNGForTest,
 	deflateZlibWeb,
@@ -527,5 +530,278 @@ describe('PDFPageRenderer', () => {
 			[255, 0, 0],
 			[255, 255, 255],
 		])
+	})
+
+	it('decodes 3-component YCbCr, 4-component CMYK, progressive, and DRI restart JPEGs through DCTDecode', async () => {
+		const progressive = Uint8Array.of(
+			0xff,
+			0xd8,
+			0xff,
+			0xdb,
+			0x00,
+			0x43,
+			0x00,
+			...Array.from({ length: 64 }, () => 1),
+			0xff,
+			0xc2,
+			0x00,
+			0x0b,
+			0x08,
+			0x00,
+			0x08,
+			0x00,
+			0x08,
+			0x01,
+			0x01,
+			0x11,
+			0x00,
+			0xff,
+			0xc4,
+			0x00,
+			0x14,
+			0x00,
+			0x01,
+			...Array.from({ length: 16 }, () => 0),
+			0xff,
+			0xc4,
+			0x00,
+			0x14,
+			0x10,
+			0x01,
+			...Array.from({ length: 16 }, () => 0),
+			0xff,
+			0xda,
+			0x00,
+			0x08,
+			0x01,
+			0x01,
+			0x00,
+			0x00,
+			0x00,
+			0x00,
+			0x00,
+			0xff,
+			0xda,
+			0x00,
+			0x08,
+			0x01,
+			0x01,
+			0x00,
+			0x01,
+			0x3f,
+			0x00,
+			0x00,
+			0xff,
+			0xd9,
+		)
+		const restarted = Uint8Array.of(
+			0xff,
+			0xd8,
+			0xff,
+			0xdb,
+			0x00,
+			0x43,
+			0x00,
+			...Array.from({ length: 64 }, () => 1),
+			0xff,
+			0xc0,
+			0x00,
+			0x0b,
+			0x08,
+			0x00,
+			0x08,
+			0x00,
+			0x10,
+			0x01,
+			0x01,
+			0x11,
+			0x00,
+			0xff,
+			0xdd,
+			0x00,
+			0x04,
+			0x00,
+			0x01,
+			0xff,
+			0xc4,
+			0x00,
+			0x14,
+			0x00,
+			0x01,
+			...Array.from({ length: 16 }, () => 0),
+			0xff,
+			0xc4,
+			0x00,
+			0x14,
+			0x10,
+			0x01,
+			...Array.from({ length: 16 }, () => 0),
+			0xff,
+			0xda,
+			0x00,
+			0x08,
+			0x01,
+			0x01,
+			0x00,
+			0x00,
+			0x3f,
+			0x00,
+			0x00,
+			0xff,
+			0xd0,
+			0x00,
+			0xff,
+			0xd9,
+		)
+		const cases = [
+			{ bytes: buildSyntheticJPEGFrame(8, 8, 3), width: 8, rgb: [128, 128, 128] },
+			{ bytes: buildSyntheticJPEGFrame(8, 8, 4), width: 8, rgb: [64, 64, 64] },
+			{ bytes: progressive, width: 8, rgb: [128, 128, 128] },
+			{ bytes: restarted, width: 16, rgb: [128, 128, 128] },
+		] as const
+		for (const item of cases) {
+			const pdf = buildClassicPDF(
+				[
+					{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+					{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+					{
+						id: 3,
+						body: encodeASCIIBytes(
+							`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${item.width} 8] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>`,
+						),
+					},
+					buildPDFStreamObject(
+						4,
+						`/Type /XObject /Subtype /Image /Width ${item.width} /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode`,
+						item.bytes,
+					),
+					buildPDFStreamObject(5, '', encodeASCIIBytes(`q ${item.width} 0 0 8 0 0 cm /Im1 Do Q`)),
+				],
+				1,
+			)
+			const page = await (await createPDFDocument(pdf)).page(0)
+			const scanned = await createPDFPageRenderer(page).scan()
+			expect(scanned?.format).toBe('jpeg')
+			expect([scanned?.width, scanned?.height]).toStrictEqual([item.width, 8])
+			expect(Array.from(scanned?.pixels.subarray(0, 3) ?? [])).toStrictEqual(item.rgb)
+			const raster = await createPDFPageRenderer(page, { width: item.width, height: 8 }).render()
+			expect(Array.from(raster.pixels.subarray(0, 3))).toStrictEqual(item.rgb)
+		}
+	})
+
+	it('refuses malformed, unsupported, and oversized DCTDecode JPEGs with FORMAT, UNSUPPORTED, and LIMIT', async () => {
+		const malformed: readonly Uint8Array[] = [
+			Uint8Array.of(0, 1, 2, 3),
+			Uint8Array.of(0xff, 0xd8, 0xff, 0xd9),
+			buildSyntheticJPEGFrame(8, 8, 1, 0x11, true),
+			buildSyntheticJPEGFrame(0, 8, 1),
+			buildSyntheticJPEGFrame(8, 0, 1),
+			buildSyntheticJPEGFrame(8, 8, 0),
+			buildSyntheticJPEGFrame(8, 8, 5),
+		]
+		for (const payload of malformed) {
+			const page = await (await createPDFDocument(buildScannedPDF('DCTDecode', payload))).page(0)
+			const err = await createPDFPageRenderer(page, { width: 8, height: 8 })
+				.render()
+				.catch((reason: unknown) => reason)
+			expect(isPDFError(err)).toBe(true)
+			expect(err).toMatchObject({ code: 'FORMAT' })
+		}
+
+		const unsupported: readonly Uint8Array[] = [
+			Uint8Array.of(
+				0xff,
+				0xd8,
+				0xff,
+				0xc0,
+				0x00,
+				0x0b,
+				0x0c,
+				0x00,
+				0x08,
+				0x00,
+				0x08,
+				0x01,
+				0x01,
+				0x11,
+				0x00,
+				0xff,
+				0xd9,
+			),
+			Uint8Array.of(
+				0xff,
+				0xd8,
+				0xff,
+				0xc3,
+				0x00,
+				0x0b,
+				0x08,
+				0x00,
+				0x08,
+				0x00,
+				0x08,
+				0x01,
+				0x01,
+				0x11,
+				0x00,
+				0xff,
+				0xd9,
+			),
+			Uint8Array.of(
+				0xff,
+				0xd8,
+				0xff,
+				0xc9,
+				0x00,
+				0x0b,
+				0x08,
+				0x00,
+				0x08,
+				0x00,
+				0x08,
+				0x01,
+				0x01,
+				0x11,
+				0x00,
+				0xff,
+				0xd9,
+			),
+		]
+		for (const payload of unsupported) {
+			const page = await (await createPDFDocument(buildScannedPDF('DCTDecode', payload))).page(0)
+			const err = await createPDFPageRenderer(page, { width: 8, height: 8 })
+				.render()
+				.catch((reason: unknown) => reason)
+			expect(isPDFError(err)).toBe(true)
+			expect(err).toMatchObject({ code: 'UNSUPPORTED' })
+		}
+
+		const oversized: readonly Uint8Array[] = [
+			buildSyntheticJPEGFrame(65_535, 65_535, 4),
+			buildSyntheticJPEGFrame(20_001, 1, 1),
+			buildSyntheticJPEGFrame(1, 20_001, 1),
+			buildSyntheticJPEGFrame(5000, 5000, 1),
+			buildSyntheticJPEGFrame(4700, 4700, 4, 0x44),
+		]
+		for (const payload of oversized) {
+			const page = await (await createPDFDocument(buildScannedPDF('DCTDecode', payload))).page(0)
+			const err = await createPDFPageRenderer(page, { width: 8, height: 8 })
+				.render()
+				.catch((reason: unknown) => reason)
+			expect(isPDFError(err)).toBe(true)
+			expect(err).toMatchObject({ code: 'LIMIT' })
+		}
+	})
+
+	it('refuses raster.png with ABORT when the signal aborts after rendering', async () => {
+		const page = await (await createPDFDocument(buildSimpleBlankPDF())).page(0)
+		const controller = new AbortController()
+		const raster = await createPDFPageRenderer(page, { width: 8, height: 8 }).render(
+			controller.signal,
+		)
+		controller.abort(new Error('Stop PNG'))
+		const err = await raster.png().catch((reason: unknown) => reason)
+		expect(isPDFError(err)).toBe(true)
+		expect(err).toMatchObject({ code: 'ABORT' })
 	})
 })

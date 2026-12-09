@@ -65,7 +65,6 @@ await new GuideCommand({
 		createPDFJobSource,
 		createPDFPageAnalyzer,
 		createPDFPageRenderer,
-		encodePDFPNG,
 		executePDFJob,
 		inferPDFPageCategory,
 		PDF_DEFAULT_PAGE_THRESHOLD,
@@ -84,7 +83,6 @@ await new GuideCommand({
 		PDFError,
 		PDFFontProgram,
 		PDFStreamDecoder,
-		PDFJPEGDecoder,
 		PDFInMemorySource,
 		PDFMeteredSource,
 		transformPDFPoint,
@@ -323,8 +321,6 @@ await new GuideCommand({
 			expect(raster.peak).toBe(3072)
 			const png = await raster.png()
 			expect(png.slice(0, 4)).toEqual(Uint8Array.of(137, 80, 78, 71))
-			const encoded = await encodePDFPNG(raster.width, raster.height, raster.pixels)
-			expect(encoded.length === png.length).toBe(true)
 		})
 
 		it('scans a JPEG page and answers undefined for a vector page in the scan fence', async () => {
@@ -461,16 +457,13 @@ await new GuideCommand({
 			}
 		})
 
-		it('decodes a Flate stream, a JPEG, and a glyph outline in the decoders fence', async () => {
+		it('decodes a Flate stream and a glyph outline in the decoders fence', async () => {
 			const flateStream = buildFilteredStream(
 				'FlateDecode',
 				await deflateZlibWeb(encodeASCIIBytes('hello pdf')),
 			)
 			const decoder = new PDFStreamDecoder({ limits: PDF_DEFAULT_LIMIT_POLICY.stream })
 			expect(new TextDecoder().decode(decoder.decode(flateStream))).toBe('hello pdf')
-
-			const decoded = new PDFJPEGDecoder(buildMinimalGrayJPEG()).decode()
-			expect(decoded.rgb.length === decoded.width * decoded.height * 3).toBe(true)
 
 			const font = {
 				composite: false,

@@ -6,7 +6,6 @@ import type {
 	PDFObject,
 	PDFOutline,
 	PDFResolvedFont,
-	PDFRasterStrip,
 } from '@src/core'
 import {
 	accumulatePDFScanlineCoverage,
@@ -22,21 +21,15 @@ import {
 	buildPDFCircleContour,
 	buildPDFClipRegion,
 	buildPDFDecodedImage,
-	buildPDFInflateTable,
-	buildPDFJPEGHuffmanTable,
 	compositePDFImageIntoStrip,
 	computePDFCFFSubroutineBias,
-	computePDFChromaRowPair,
-	computePDFJPEGIDCTBlock,
 	computePDFPageTransform,
 	colorToPDFRGB,
 	dashPDFContours,
 	decryptPDFType1Cipher,
-	extendPDFJPEGValue,
 	findPDFCMapRunEnd,
 	computePDFGridSides,
 	groupPDFContentTokens,
-	growPDFInflateOutput,
 	intersectPDFBox,
 	invertPDFMatrix,
 	measurePDFContours,
@@ -44,8 +37,6 @@ import {
 	normalizePDFRotate,
 	readPDFNumberSlice,
 	rasterizePDFContoursIntoStrip,
-	readPDFInflateBits,
-	readPDFInflateSymbol,
 	findPDFLastNumber,
 	readPDFTrueTypeCoordinates,
 	scanPDFCMapTokens,
@@ -53,12 +44,10 @@ import {
 	checkPDFBox,
 	PDF_SCAN_INITIAL,
 	PDF_SCAN_BLOCKING_OPERATORS,
-	peekPDFInflateBits,
 	readPDFBigEndianBits,
 	resolvePDFCIDGlyphId,
 	resolvePDFDashStart,
 	transformPDFPoint,
-	buildPDFPNGChunk,
 	buildPDFRangeHeaders,
 	buildPDFSourceError,
 	checkPDFLimitGroup,
@@ -66,10 +55,8 @@ import {
 	checkPDFSignal,
 	checkPDFSourcePiece,
 	checkPDFSourceSize,
-	computePDFCRC32,
 	computePDFGrid,
 	computePDFPieces,
-	encodePDFPNG,
 	PDF_DEFAULT_LIMIT_POLICY,
 	PDF_PIECE_LIMIT,
 	PDFError,
@@ -167,9 +154,7 @@ import {
 	buildMinimalTrueTypeSFNT,
 	buildPDFStreamObject,
 	captureThrown,
-	computeReferenceCosineIDCTBlock,
 	createRangeFetchStub,
-	decodeRGB24PNGForTest,
 	encodeASCIIBytes,
 } from '../../setup.js'
 
@@ -339,22 +324,6 @@ describe('computePDFGrid', () => {
 		expect(captureThrown(() => computePDFGrid(612, 792, { tokens: 0 }))).toMatchObject({
 			code: 'FORMAT',
 		})
-	})
-})
-
-describe('encodePDFPNG', () => {
-	it('encodes RGB24 pixels into a round-trippable PNG with a valid CRC-32', async () => {
-		expect(computePDFCRC32(encodeASCIIBytes('IEND'))).toBe(0xae426082)
-		const width = 96
-		const height = 160
-		const pixels = Uint8Array.from({ length: width * height * 3 }, (_, idx) => (idx * 37) & 255)
-		const decoded = decodeRGB24PNGForTest(await encodePDFPNG(width, height, pixels))
-		expect([decoded.width, decoded.height]).toStrictEqual([width, height])
-		expect(decoded.pixels).toStrictEqual(pixels)
-	})
-
-	it('refuses a pixel buffer whose length mismatches the size with FORMAT', async () => {
-		await expect(encodePDFPNG(2, 2, new Uint8Array(3))).rejects.toMatchObject({ code: 'FORMAT' })
 	})
 })
 
@@ -627,68 +596,6 @@ describe('PDF grid and render sizing', () => {
 	})
 })
 
-describe('PDF PNG chunk and strip encoding', () => {
-	it('frames a chunk with its length, type, payload, and CRC-32', () => {
-		expect(buildPDFPNGChunk('IEND', new Uint8Array(0))).toStrictEqual(
-			Uint8Array.of(0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82),
-		)
-		const chunk = buildPDFPNGChunk('tEXt', Uint8Array.of(1, 2, 3))
-		expect(chunk.length).toBe(15)
-		expect(new DataView(chunk.buffer).getUint32(0, false)).toBe(3)
-	})
-
-	it('chains a CRC-32 across a seed so a split buffer matches the whole', () => {
-		const whole = encodeASCIIBytes('IEND-chain')
-		expect(computePDFCRC32(whole.subarray(4), computePDFCRC32(whole.subarray(0, 4)))).toBe(
-			computePDFCRC32(whole),
-		)
-	})
-
-	it('encodes a strip sequence equal to the one-buffer encoding and refuses a mismatched strip with FORMAT', async () => {
-		const pixels = Uint8Array.from({ length: 2 * 4 * 3 }, (_, index) => index * 11)
-		const strips: PDFRasterStrip[] = [0, 2].map((y) => ({
-			y,
-			width: 2,
-			height: 2,
-			channels: 3,
-			pixels: pixels.slice(y * 6, (y + 2) * 6),
-			peak: 12,
-		}))
-		expect(await encodePDFPNG(2, 4, strips)).toStrictEqual(await encodePDFPNG(2, 4, pixels))
-		const narrow: PDFRasterStrip[] = [
-			{ y: 0, width: 1, height: 1, channels: 3, pixels: new Uint8Array(3), peak: 3 },
-		]
-		await expect(encodePDFPNG(2, 4, narrow)).rejects.toMatchObject({ code: 'FORMAT' })
-	})
-
-	it('rejects with ABORT and settles the compressor when the signal aborts between strips', async () => {
-		const controller = new AbortController()
-		const strip: PDFRasterStrip = {
-			y: 0,
-			width: 2,
-			height: 2,
-			channels: 3,
-			pixels: new Uint8Array(12),
-			peak: 12,
-		}
-		const strips: Iterable<PDFRasterStrip> = [0, 1, 2].values().map((index) => {
-			if (index === 1) controller.abort()
-			return strip
-		})
-		await expect(encodePDFPNG(2, 6, strips, controller.signal)).rejects.toMatchObject({
-			code: 'ABORT',
-		})
-	})
-
-	it('refuses a non-positive size with FORMAT and an aborted signal with ABORT', async () => {
-		await expect(encodePDFPNG(0, 1, new Uint8Array(0))).rejects.toMatchObject({ code: 'FORMAT' })
-		await expect(encodePDFPNG(1, 1.5, new Uint8Array(3))).rejects.toMatchObject({ code: 'FORMAT' })
-		await expect(encodePDFPNG(1, 1, new Uint8Array(3), AbortSignal.abort())).rejects.toMatchObject({
-			code: 'ABORT',
-		})
-	})
-})
-
 describe('PDF byte scanning helpers', () => {
 	it('skips whitespace and comments up to the next token and stays put on a token', () => {
 		expect(advancePDFTrivia(encodeASCIIBytes('  %note\r\n \t/X'), 0)).toBe(11)
@@ -838,41 +745,15 @@ describe('advancePDFScan', () => {
 	})
 })
 
-describe('deflate helpers', () => {
-	it('peeks least-significant-bit-first bits and pads past the end with zero', () => {
-		expect(peekPDFInflateBits(Uint8Array.of(0b10110101), 0, 3)).toBe(5)
-		expect(peekPDFInflateBits(Uint8Array.of(0b10110101), 3, 5)).toBe(22)
-		expect(peekPDFInflateBits(Uint8Array.of(0xff), 4, 8)).toBe(15)
-	})
-
+describe('bit scanning helpers', () => {
 	it('reads most-significant-bit-first bits for LZW codes', () => {
 		expect(readPDFBigEndianBits(Uint8Array.of(0b10110101), 0, 3)).toBe(5)
 		expect(readPDFBigEndianBits(Uint8Array.of(0b10110101), 3, 5)).toBe(21)
 		expect(readPDFBigEndianBits(Uint8Array.of(0xff), 4, 9)).toBe(0b111100000)
 	})
-
-	it('builds a canonical Huffman table and refuses an oversubscribed one with FORMAT', () => {
-		expect(Array.from(buildPDFInflateTable([1, 1]))).toStrictEqual([1, 17])
-		expect(Array.from(buildPDFInflateTable([2, 1, 0, 2]))).toStrictEqual([
-			(1 << 4) | 1,
-			(0 << 4) | 2,
-			(1 << 4) | 1,
-			(3 << 4) | 2,
-		])
-		expect(captureThrown(() => buildPDFInflateTable([1, 1, 1]))).toMatchObject({ code: 'FORMAT' })
-	})
-
-	it('returns the buffer when it fits, grows it to the limit, and keeps the written bytes', () => {
-		const output = Uint8Array.of(1, 2, 3, 4)
-		expect(growPDFInflateOutput(output, 2, 2, 100)).toBe(output)
-		const grown = growPDFInflateOutput(output, 4, 1, 1024)
-		expect(grown.length).toBe(64)
-		expect(Array.from(grown.subarray(0, 4))).toStrictEqual([1, 2, 3, 4])
-		expect(growPDFInflateOutput(output, 4, 1, 10).length).toBe(10)
-	})
 })
 
-describe('font and image helpers', () => {
+describe('font helpers', () => {
 	it('picks the CFF subroutine bias at each size boundary', () => {
 		expect(computePDFCFFSubroutineBias(0)).toBe(107)
 		expect(computePDFCFFSubroutineBias(1239)).toBe(107)
@@ -899,26 +780,6 @@ describe('font and image helpers', () => {
 		])
 		expect(decryptPDFType1Cipher(Uint8Array.of(0, 0, 0, 0), 55_665, 4)).toHaveLength(0)
 		expect(decryptPDFType1Cipher(Uint8Array.of(0, 0, 0), 55_665, 1)).toHaveLength(2)
-	})
-
-	it('extends JPEG magnitudes into signed coefficients', () => {
-		expect(extendPDFJPEGValue(0, 0)).toBe(0)
-		expect(extendPDFJPEGValue(0, 1)).toBe(-1)
-		expect(extendPDFJPEGValue(1, 1)).toBe(1)
-		expect(extendPDFJPEGValue(0b01, 2)).toBe(-2)
-		expect(extendPDFJPEGValue(0b10, 2)).toBe(2)
-	})
-
-	it('builds a JPEG Huffman table with fast entries, code bounds, and offsets', () => {
-		const table = buildPDFJPEGHuffmanTable(Uint8Array.of(0, 2), Uint8Array.of(5, 9))
-		expect(table.fast[0]).toBe((5 << 4) | 2)
-		expect(table.fast[63]).toBe((5 << 4) | 2)
-		expect(table.fast[64]).toBe((9 << 4) | 2)
-		expect(table.fast[128]).toBe(-1)
-		expect(table.codes).toStrictEqual([0, 1])
-		expect(table.limits[2]).toBe(1)
-		expect(table.limits[1]).toBe(-1)
-		expect(Array.from(table.values)).toStrictEqual([5, 9])
 	})
 })
 
@@ -1035,6 +896,9 @@ describe('applyPDFPNGPredictor', () => {
 			...[5, 10, 15],
 			...[6, 11, 16],
 		])
+		expect(
+			Array.from(applyPDFPNGPredictor(Uint8Array.of(0, 10, 20, 30, 1, 99), { columns: 3 })),
+		).toStrictEqual([10, 20, 30])
 	})
 
 	it('refuses an unknown row filter type and invalid geometry with FORMAT', () => {
@@ -1285,98 +1149,6 @@ describe('font and image leaf helpers', () => {
 		)
 		expect(Array.from(repeat)).toStrictEqual([0, 0])
 		expect(stay).toBe(0)
-	})
-
-	it('inverts an 8x8 DCT block into level-shifted samples', () => {
-		const ones = new Int32Array(64).fill(1)
-		expect(
-			Array.from(computePDFJPEGIDCTBlock(new Int16Array(64), ones)).every((v) => v === 128),
-		).toBe(true)
-		const dc = new Int16Array(64)
-		dc[0] = 8
-		expect(Array.from(computePDFJPEGIDCTBlock(dc, ones)).every((v) => v === 129)).toBe(true)
-		const horizontal = new Int16Array(64)
-		horizontal[1] = 64
-		const block = computePDFJPEGIDCTBlock(horizontal, ones)
-		expect(block).toHaveLength(64)
-		expect(block[0]).toBeGreaterThan(128)
-		expect(block[7]).toBeLessThan(128)
-		expect(Array.from(block.subarray(0, 8))).toStrictEqual(Array.from(block.subarray(56, 64)))
-	})
-
-	it('matches an independent float64 cosine 2D IDCT within 1 LSB across frequency patterns', () => {
-		const quant = Int32Array.from({ length: 64 }, (_, idx) => 1 + (idx % 7))
-		const dcOnly = new Int16Array(64)
-		dcOnly[0] = 180
-
-		const horizontal = new Int16Array(64)
-		horizontal[0] = 30
-		horizontal[1] = 45
-		horizontal[3] = -22
-
-		const vertical = new Int16Array(64)
-		vertical[0] = -25
-		vertical[8] = 50
-		vertical[24] = -18
-
-		const checkerboard = new Int16Array(64)
-		checkerboard[63] = 140
-
-		const mixed = Int16Array.from({ length: 64 }, (_, idx) => {
-			const term = ((idx * 37 + 13) % 41) - 20
-			return idx === 0 ? 110 : idx % 3 === 0 ? term : 0
-		})
-
-		for (const coeffs of [dcOnly, horizontal, vertical, checkerboard, mixed]) {
-			const actual = computePDFJPEGIDCTBlock(coeffs, quant)
-			const expected = computeReferenceCosineIDCTBlock(coeffs, quant)
-			const maxDiff = Math.max(
-				...Array.from(actual, (sample, idx) => Math.abs(sample - (expected[idx] ?? 0))),
-			)
-			expect(maxDiff).toBeLessThanOrEqual(1)
-		}
-	})
-
-	it('clamps IDCT output to 0..255 and avoids 32-bit wraparound on large Int32Array quantizers', () => {
-		const ones = new Int32Array(64).fill(1)
-		const under = new Int16Array(64)
-		under[0] = -2000
-		expect(Array.from(computePDFJPEGIDCTBlock(under, ones)).every((v) => v === 0)).toBe(true)
-
-		const over = new Int16Array(64)
-		over[0] = 2000
-		expect(Array.from(computePDFJPEGIDCTBlock(over, ones)).every((v) => v === 255)).toBe(true)
-
-		const largeQuant = new Int32Array(64).fill(1_000_000)
-		const largePos = new Int16Array(64)
-		largePos[0] = 1000
-		expect(Array.from(computePDFJPEGIDCTBlock(largePos, largeQuant)).every((v) => v === 255)).toBe(
-			true,
-		)
-
-		const largeNeg = new Int16Array(64)
-		largeNeg[0] = -1000
-		expect(Array.from(computePDFJPEGIDCTBlock(largeNeg, largeQuant)).every((v) => v === 0)).toBe(
-			true,
-		)
-
-		const largeMixed = new Int16Array(64)
-		largeMixed[0] = 32_767
-		largeMixed[8] = 100
-		const max16Quant = new Int32Array(64).fill(65_535)
-		expect(
-			Array.from(computePDFJPEGIDCTBlock(largeMixed, max16Quant)).every((v) => v === 255),
-		).toBe(true)
-	})
-
-	it('picks the near and far chroma rows for each subsampling scale', () => {
-		expect(computePDFChromaRowPair(3, 1, 8)).toStrictEqual([3, 3])
-		expect(computePDFChromaRowPair(20, 1, 8)).toStrictEqual([7, 7])
-		expect(computePDFChromaRowPair(0, 0.5, 8)).toStrictEqual([0, 0])
-		expect(computePDFChromaRowPair(3, 0.5, 8)).toStrictEqual([1, 2])
-		expect(computePDFChromaRowPair(4, 0.5, 8)).toStrictEqual([2, 1])
-		expect(computePDFChromaRowPair(15, 0.5, 8)).toStrictEqual([7, 7])
-		expect(computePDFChromaRowPair(10, 0.25, 8)).toStrictEqual([2, 2])
 	})
 })
 
@@ -1855,27 +1627,6 @@ describe('compositePDFImageIntoStrip', () => {
 		compositePDFImageIntoStrip([2, 0, 0, 2, 0, 0], { ...red, width: 0 }, 1, [], 4, 0, 2, untouched)
 		compositePDFImageIntoStrip([2, 0, 0, 2, 0, 0], red, 0, [], 4, 0, 2, untouched)
 		expect(untouched.every((byte) => byte === 255)).toBe(true)
-	})
-})
-
-describe('readPDFInflateBits and readPDFInflateSymbol', () => {
-	it('reads least-significant-bit-first bits and refuses a read past the stream end with FORMAT', () => {
-		expect(readPDFInflateBits(Uint8Array.of(0b101), 0, 3)).toBe(5)
-		expect(readPDFInflateBits(Uint8Array.of(0xff, 0x01), 4, 9)).toBe(0x01f)
-		expect(captureThrown(() => readPDFInflateBits(Uint8Array.of(1), 4, 8))).toMatchObject({
-			code: 'FORMAT',
-		})
-	})
-
-	it('reads a table entry and refuses an undefined or truncated code with FORMAT', () => {
-		const table = Int32Array.of((7 << 4) | 1, 0)
-		expect(readPDFInflateSymbol(Uint8Array.of(0), 0, table)).toBe((7 << 4) | 1)
-		expect(captureThrown(() => readPDFInflateSymbol(Uint8Array.of(1), 0, table))).toMatchObject({
-			code: 'FORMAT',
-		})
-		expect(captureThrown(() => readPDFInflateSymbol(new Uint8Array(0), 0, table))).toMatchObject({
-			code: 'FORMAT',
-		})
 	})
 })
 
