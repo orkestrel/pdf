@@ -2,9 +2,14 @@ import { createPDFDocument, createPDFHTTPSource } from '@src/core'
 import { createPDFFileSource, PDFFileSource } from '@src/server'
 import { createScratch } from '@orkestrel/test/server'
 import { writeFileSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { buildLargeMultiPagePDF, startRangeFixtureServer } from '../../../setupServer.js'
+import {
+	buildLargeMultiPagePDF,
+	startRangeFixtureServer,
+	wrapShortReadHandle,
+} from '../../../setupServer.js'
 
 describe('PDFFileSource', () => {
 	it('reads positioned ranges selectively under 10% of a large multi-page PDF and destroys cleanly', async () => {
@@ -74,6 +79,29 @@ describe('PDFFileSource', () => {
 			expect(server.requests[0]).toBe('bytes=0-0')
 		} finally {
 			await server.close()
+		}
+	})
+
+	it('reads 1-byte short chunks iteratively without stack overflow and caches read-ahead blocks', async () => {
+		const scratch = createScratch({ prefix: 'pdf-short-reads-' })
+		const filePath = join(scratch.path, 'short.bin')
+		const payload = Uint8Array.from({ length: 5000 }, (_, i) => i & 255)
+		writeFileSync(filePath, payload)
+		const handle = await open(filePath, 'r')
+		const readCalls: number[] = []
+		const wrapped = wrapShortReadHandle(handle, 1, (position) => readCalls.push(position))
+		const source = new PDFFileSource(wrapped, { size: payload.length, piece: 5000 })
+		try {
+			const full = await source.read(0, payload.length)
+			expect(full).toStrictEqual(payload)
+			const callsAfterFirst = readCalls.length
+			expect(callsAfterFirst).toBe(payload.length)
+			const slice = await source.read(100, 64)
+			expect(slice).toStrictEqual(payload.slice(100, 164))
+			expect(readCalls.length).toBe(callsAfterFirst)
+		} finally {
+			await source.destroy()
+			scratch.destroy()
 		}
 	})
 })

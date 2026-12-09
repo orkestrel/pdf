@@ -281,4 +281,99 @@ describe('PDFPageAnalyzer', () => {
 		const thrown = captureThrown(() => createPDFPageAnalyzer(page, { layout: { word: -1 } }))
 		expect(isPDFError(thrown) ? thrown.code : undefined).toBe('FORMAT')
 	})
+
+	it('preserves tight-font spaces, keeps Tc tracked headings intact, separates drop-cap lines, excludes off-crop glyphs, and skips unused font/xobject streams', async () => {
+		// Font F1 has a narrow space width (80/1000 = 0.08 em < 0.15 em default word threshold) and an unused FontFile2 stream.
+		const widths = Array.from({ length: 96 }, (_, idx) => (idx === 0 ? 80 : 600)).join(' ')
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R 9 0 R 11 0 R] /Count 3 >>') },
+				// Page 0: tight-font explicit space + Tc tracked heading + unused FontFile2 & unused XObject.
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Resources << /Font << /F1 4 0 R >> /XObject << /Unused 7 0 R >> >> /Contents 8 0 R >>',
+					),
+				},
+				{
+					id: 4,
+					body: encodeASCIIBytes(
+						`<< /Type /Font /Subtype /TrueType /BaseFont /Tight /FirstChar 32 /LastChar 127 /Widths [${widths}] /Encoding /WinAnsiEncoding /FontDescriptor 5 0 R >>`,
+					),
+				},
+				{
+					id: 5,
+					body: encodeASCIIBytes('<< /Type /FontDescriptor /FontName /Tight /FontFile2 6 0 R >>'),
+				},
+				buildPDFStreamObject(6, '', new Uint8Array(32_768).fill(65)),
+				buildPDFStreamObject(
+					7,
+					'/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8',
+					new Uint8Array(64 * 64 * 3).fill(128),
+				),
+				buildPDFStreamObject(
+					8,
+					'',
+					encodeASCIIBytes(
+						'BT /F1 12 Tf 20 160 Td (Hello world) Tj 0 -30 Td 3 Tc (ANNUAL REPORT) Tj ET',
+					),
+				),
+				// Page 1: 36pt drop cap spanning three 10pt body lines.
+				{
+					id: 9,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 10 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					10,
+					'',
+					encodeASCIIBytes(
+						'BT /F1 36 Tf 1 0 0 1 20 128 Tm (T) Tj /F1 10 Tf 1 0 0 1 50 150 Tm (he quick) Tj 0 -12 Td (brown fox) Tj 0 -12 Td (jumps over) Tj ET',
+					),
+				),
+				// Page 2: off-crop glyph outside /CropBox [50 50 200 150] plus in-crop visible and Tr 3 OCR text.
+				{
+					id: 11,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /CropBox [50 50 200 150] /Resources << /Font << /F1 4 0 R >> >> /Contents 12 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					12,
+					'',
+					encodeASCIIBytes(
+						'BT /F1 10 Tf 1 0 0 1 5 100 Tm (OUTSIDE) Tj 1 0 0 1 60 100 Tm (INSIDE) Tj 3 Tr 0 -14 Td (OCR) Tj ET',
+					),
+				),
+			],
+			1,
+		)
+		const doc = await createPDFDocument(pdf)
+		const p0 = await doc.page(0)
+		const bytesBefore = doc.reads.bytes
+		const t0 = await createPDFPageAnalyzer(p0).text()
+		// Unused 32 KiB FontFile2 and 12 KiB image XObject must NOT be fetched by text().
+		expect(doc.reads.bytes - bytesBefore).toBeLessThan(8192)
+		expect(renderPDFText(t0)).toBe('Hello world\n\nANNUAL REPORT')
+
+		const t1 = await createPDFPageAnalyzer(await doc.page(1)).text()
+		const lines1 = t1.blocks.flatMap((block) => block.lines)
+		expect(lines1.some((line) => line.includes('he quick'))).toBe(true)
+		expect(lines1.some((line) => line.includes('brown fox'))).toBe(true)
+		expect(lines1.some((line) => line.includes('jumps over'))).toBe(true)
+		expect(lines1.some((line) => line.includes('he quick') && line.includes('brown fox'))).toBe(
+			false,
+		)
+
+		const a2 = createPDFPageAnalyzer(await doc.page(2))
+		const t2 = await a2.text()
+		const prof2 = await a2.profile()
+		expect(renderPDFText(t2)).toBe('INSIDE\nOCR')
+		expect(renderPDFText(t2)).not.toContain('OUTSIDE')
+		// Only INSIDE (6) + OCR (3) = 9 glyphs inside crop box; hidden = 3.
+		expect(prof2.glyphs).toBe(9)
+		expect(prof2.hidden).toBe(3)
+	})
 })

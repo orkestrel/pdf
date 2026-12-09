@@ -7,6 +7,7 @@ import {
 	deflateZlibWeb,
 	encodeASCIIBytes,
 	encodeLZWTest,
+	packLZWCodes,
 } from '../../../setup.js'
 
 describe('PDFStreamDecoder', () => {
@@ -163,5 +164,74 @@ describe('PDFStreamDecoder', () => {
 		)
 		expect(isPDFError(truncated)).toBe(true)
 		expect(truncated).toMatchObject({ code: 'FORMAT' })
+	})
+
+	it('decodes independent ISO 32000-1 hand-packed LZW vectors across 9->10 and 10->11 bit boundaries for EarlyChange 1 and 0', () => {
+		for (const earlyChange of [1, 0] as const) {
+			// Per ISO 32000-1 §7.4.4.2: decoder table starts at nextCode=258 and bumps after adding entry
+			// (1 << codeBits) - 1 - earlyChange, that is after 254 (EC=1) or 255 (EC=0) 9-bit codes,
+			// then after 512 10-bit codes (crossing 1023/1024) into 11-bit codes.
+			const nineCount = earlyChange === 1 ? 254 : 255
+			const tenCount = 512
+			const elevenLiterals = [65, 66, 67, 68]
+			const codeList: Array<readonly [code: number, width: number]> = [[256, 9]]
+			const expected: number[] = []
+			for (let i = 0; i < nineCount; i += 1) {
+				const lit = (i * 7 + 13) & 255
+				codeList.push([lit, 9])
+				expected.push(lit)
+			}
+			for (let i = 0; i < tenCount; i += 1) {
+				const lit = (i * 11 + 29) & 255
+				codeList.push([lit, 10])
+				expected.push(lit)
+			}
+			for (const lit of elevenLiterals) {
+				codeList.push([lit, 11])
+				expected.push(lit)
+			}
+			codeList.push([257, 11])
+			const packed = packLZWCodes(codeList)
+			const parms = new Map<string, PDFObject>([['EarlyChange', earlyChange]])
+			const decoded = decoder.decode(buildFilteredStream('LZWDecode', packed, parms))
+			expect(decoded).toStrictEqual(Uint8Array.from(expected))
+		}
+	})
+
+	it('enforces a single pipelineLimit across multi-filter chains and caps chain length at 8', async () => {
+		// 2-stage Flate bomb: 2 MB zeros -> ~2 KiB -> ~45 bytes; pipelineLimit (~90 KiB) stops it,
+		// whereas per-stage recomputation (~2 KiB * 2000 = 4 MB) would allow the full 2 MB expansion.
+		const stage1 = await deflateZlibWeb(new Uint8Array(2_000_000))
+		const stage2 = await deflateZlibWeb(stage1)
+		const bombDecoder = new PDFStreamDecoder({
+			limits: { bytes: 10_000_000, ratio: 2000, floor: 1024 },
+		})
+		const bombStream: PDFStream = {
+			category: 'stream',
+			dictionary: new Map<string, PDFObject>([
+				[
+					'Filter',
+					[
+						{ category: 'name', value: 'FlateDecode' },
+						{ category: 'name', value: 'FlateDecode' },
+					],
+				],
+			]),
+			raw: stage2,
+		}
+		expect(captureThrown(() => bombDecoder.decode(bombStream))).toMatchObject({ code: 'LIMIT' })
+
+		// 9-stage filter chain refused with LIMIT.
+		const deepChain: PDFStream = {
+			category: 'stream',
+			dictionary: new Map<string, PDFObject>([
+				[
+					'Filter',
+					Array.from({ length: 9 }, () => ({ category: 'name' as const, value: 'ASCIIHexDecode' })),
+				],
+			]),
+			raw: encodeASCIIBytes('41>'),
+		}
+		expect(captureThrown(() => decoder.decode(deepChain))).toMatchObject({ code: 'LIMIT' })
 	})
 })

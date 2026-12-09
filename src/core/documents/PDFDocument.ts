@@ -69,8 +69,13 @@ export class PDFDocument implements PDFDocumentInterface {
 	readonly #decoder: PDFStreamDecoder
 	readonly #signal: AbortSignal | undefined
 	readonly #objectCache = new Map<number, PDFObject>()
-	readonly #objectStreamCache = new Map<number, ReadonlyMap<number, Uint8Array<ArrayBuffer>>>()
+	readonly #objectStreamCache = new Map<
+		number,
+		{ readonly slices: ReadonlyMap<number, Uint8Array<ArrayBuffer>>; readonly bytes: number }
+	>()
+	readonly #verifiedParents = new Set<number>()
 	readonly #pageCache = new Map<number, PDFPage>()
+	#objectStreamBytes = 0
 	#opening: Promise<void> | undefined = undefined
 	#xref: ReadonlyMap<number, PDFXRefEntry> | undefined = undefined
 	#state: PDFDocumentState | undefined = undefined
@@ -331,7 +336,7 @@ export class PDFDocument implements PDFDocumentInterface {
 		}
 		const decoded = this.#decoder.decode(stmObj)
 		const slices = readPDFObjectStreamSlices(decoded, nVal, firstVal)
-		this.#writeCachedObjectStream(streamId, slices)
+		this.#writeCachedObjectStream(streamId, slices, decoded.byteLength)
 		return slices
 	}
 
@@ -365,13 +370,7 @@ export class PDFDocument implements PDFDocumentInterface {
 				context: { id: nodeRef.id },
 			})
 		}
-		await this.#verifyParentChain(
-			nodeRef.id,
-			node.get('Parent'),
-			new Set<number>([nodeRef.id]),
-			0,
-			signal,
-		)
+		await this.#verifyParentChain(nodeRef.id, node.get('Parent'), signal)
 		const nextInherited = await this.#mergeInherited(node, inherited, signal)
 		const rawKids = node.get('Kids')
 		const kids = isPDFReference(rawKids) ? await this.resolve(rawKids, signal) : rawKids
@@ -499,47 +498,51 @@ export class PDFDocument implements PDFDocumentInterface {
 				)
 	}
 
-	// Walks the `/Parent` chain from `parent` upward, refusing cycles, non-references, and chains deeper than the page-tree limit.
+	// Walks the `/Parent` chain from `parent` upward in O(depth), caching verified ancestors and refusing cycles or depth overflows.
 	async #verifyParentChain(
 		nodeId: number,
-		parent: PDFObject | undefined,
-		seen: ReadonlySet<number>,
-		hop: number,
+		initialParent: PDFObject | undefined,
 		signal: AbortSignal | undefined,
 	): Promise<void> {
-		if (parent === undefined || parent === null) return
-		if (hop > this.#limits.depth.pages) {
-			throw new PDFError(`PDF /Parent chain exceeded depth limit of ${this.#limits.depth.pages}.`, {
-				code: 'LIMIT',
-				context: { id: nodeId },
-			})
+		if (this.#verifiedParents.has(nodeId)) return
+		const seen = new Set<number>([nodeId])
+		const chain: number[] = [nodeId]
+		let current: PDFObject | undefined = initialParent
+		for (let hop = 0; current !== undefined && current !== null; hop += 1) {
+			if (hop > this.#limits.depth.pages) {
+				throw new PDFError(
+					`PDF /Parent chain exceeded depth limit of ${this.#limits.depth.pages}.`,
+					{
+						code: 'LIMIT',
+						context: { id: nodeId },
+					},
+				)
+			}
+			if (!isPDFReference(current)) {
+				throw new PDFError(`PDF /Pages node ${nodeId} carries non-reference /Parent.`, {
+					code: 'FORMAT',
+					context: { id: nodeId },
+				})
+			}
+			if (seen.has(current.id)) {
+				throw new PDFError(`Cyclic /Parent pointer at object ${current.id}.`, {
+					code: 'CYCLE',
+					context: { id: current.id },
+				})
+			}
+			if (this.#verifiedParents.has(current.id)) break
+			seen.add(current.id)
+			chain.push(current.id)
+			const parentDict = await this.resolve(current, signal)
+			if (!isPDFDictionary(parentDict)) {
+				throw new PDFError(`PDF /Parent object ${current.id} is not a dictionary.`, {
+					code: 'FORMAT',
+					context: { id: current.id },
+				})
+			}
+			current = parentDict.get('Parent')
 		}
-		if (!isPDFReference(parent)) {
-			throw new PDFError(`PDF /Pages node ${nodeId} carries non-reference /Parent.`, {
-				code: 'FORMAT',
-				context: { id: nodeId },
-			})
-		}
-		if (seen.has(parent.id)) {
-			throw new PDFError(`Cyclic /Parent pointer at object ${parent.id}.`, {
-				code: 'CYCLE',
-				context: { id: parent.id },
-			})
-		}
-		const parentDict = await this.resolve(parent, signal)
-		if (!isPDFDictionary(parentDict)) {
-			throw new PDFError(`PDF /Parent object ${parent.id} is not a dictionary.`, {
-				code: 'FORMAT',
-				context: { id: parent.id },
-			})
-		}
-		return this.#verifyParentChain(
-			nodeId,
-			parentDict.get('Parent'),
-			new Set(seen).add(parent.id),
-			hop + 1,
-			signal,
-		)
+		for (const id of chain) this.#verifiedParents.add(id)
 	}
 
 	async #mergeInherited(
@@ -592,21 +595,37 @@ export class PDFDocument implements PDFDocumentInterface {
 	}
 
 	#readCachedObjectStream(id: number): ReadonlyMap<number, Uint8Array<ArrayBuffer>> | undefined {
-		const value = this.#objectStreamCache.get(id)
-		if (value === undefined) return undefined
+		const entry = this.#objectStreamCache.get(id)
+		if (entry === undefined) return undefined
 		this.#objectStreamCache.delete(id)
-		this.#objectStreamCache.set(id, value)
-		return value
+		this.#objectStreamCache.set(id, entry)
+		return entry.slices
 	}
 
-	#writeCachedObjectStream(id: number, value: ReadonlyMap<number, Uint8Array<ArrayBuffer>>): void {
-		if (this.#objectStreamCache.has(id)) this.#objectStreamCache.delete(id)
-		while (this.#objectStreamCache.size >= PDF_OBJECT_STREAM_CACHE_LIMIT) {
-			const oldest = this.#objectStreamCache.keys().next().value
-			if (oldest === undefined) break
-			this.#objectStreamCache.delete(oldest)
+	#writeCachedObjectStream(
+		id: number,
+		slices: ReadonlyMap<number, Uint8Array<ArrayBuffer>>,
+		bytes: number,
+	): void {
+		const existing = this.#objectStreamCache.get(id)
+		if (existing !== undefined) {
+			this.#objectStreamCache.delete(id)
+			this.#objectStreamBytes -= existing.bytes
 		}
-		this.#objectStreamCache.set(id, value)
+		if (bytes > this.#limits.stream.bytes) return
+		while (
+			this.#objectStreamCache.size >= PDF_OBJECT_STREAM_CACHE_LIMIT ||
+			(this.#objectStreamCache.size > 0 &&
+				this.#objectStreamBytes + bytes > this.#limits.stream.bytes)
+		) {
+			const oldestKey = this.#objectStreamCache.keys().next().value
+			if (oldestKey === undefined) break
+			const oldest = this.#objectStreamCache.get(oldestKey)
+			this.#objectStreamCache.delete(oldestKey)
+			if (oldest !== undefined) this.#objectStreamBytes -= oldest.bytes
+		}
+		this.#objectStreamCache.set(id, { slices, bytes })
+		this.#objectStreamBytes += bytes
 	}
 
 	// Reads an indirect object at `offset` from `source`, growing the read window if truncated before `endobj`.

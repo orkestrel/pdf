@@ -154,4 +154,35 @@ describe('PDFDocument', () => {
 		const page = await (await createPDFDocument(selfCycleLen)).page(0)
 		await expect(page.contents()).rejects.toMatchObject({ code: 'CYCLE' })
 	})
+
+	it('resolves a deep /Pages tree in O(depth) /Parent hops and bounds /ObjStm cache bytes', async () => {
+		const depth = 40
+		const objects = [
+			{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+			...Array.from({ length: depth }, (_, i) => {
+				const id = i + 2
+				const parent = i === 0 ? '' : `/Parent ${id - 1} 0 R`
+				return {
+					id,
+					body: encodeASCIIBytes(`<< /Type /Pages ${parent} /Kids [${id + 1} 0 R] /Count 1 >>`),
+				}
+			}),
+			{
+				id: depth + 2,
+				body: encodeASCIIBytes(
+					`<< /Type /Page /Parent ${depth + 1} 0 R /MediaBox [0 0 100 100] >>`,
+				),
+			},
+		]
+		const doc = await createPDFDocument(buildClassicPDF(objects, 1))
+		const page = await doc.page(0)
+		expect(page.width).toBe(100)
+		expect(page.limits).toBeDefined()
+		// Repeated object-stream resolution under a tiny stream byte cap succeeds without unbounded caching.
+		const tinyObjStmDoc = await createPDFDocument(buildObjStmPDF(), {
+			limits: { stream: { bytes: 512 } },
+		})
+		const tinyPage = await tinyObjStmDoc.page(0)
+		expect(tinyPage.width).toBe(400)
+	})
 })

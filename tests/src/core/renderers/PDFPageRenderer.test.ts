@@ -1,6 +1,7 @@
 import {
 	createPDFDocument,
 	createPDFPageRenderer,
+	executePDFJob,
 	isPDFError,
 	PDF_GRAPHICS_DEPTH_LIMIT,
 	PDFPageRenderer,
@@ -14,11 +15,13 @@ import {
 	buildPDFStreamObject,
 	buildScannedPDF,
 	buildSimpleBlankPDF,
+	buildSolidBaselineJPEG,
 	buildSyntheticJPEGFrame,
 	captureThrown,
 	decodeRGB24PNGForTest,
 	deflateZlibWeb,
 	encodeASCIIBytes,
+	joinPDFBytes,
 } from '../../../setup.js'
 
 // A PFA Type 1 program whose glyph `A` calls a subroutine; the eexec section is hex encoded.
@@ -803,5 +806,448 @@ describe('PDFPageRenderer', () => {
 		const err = await raster.png().catch((reason: unknown) => reason)
 		expect(isPDFError(err)).toBe(true)
 		expect(err).toMatchObject({ code: 'ABORT' })
+	})
+
+	it('enforces document limits on oversized XObjects, truncated XObjects, render(), and #decodeJPEG', async () => {
+		// Oversized 65536x65536 0-byte XObject throws PDFError('LIMIT'), never V8 RangeError.
+		const hugeXObjPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 16] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 65536 /Height 65536 /ColorSpace /DeviceRGB /BitsPerComponent 8',
+					new Uint8Array(0),
+				),
+				buildPDFStreamObject(5, '', encodeASCIIBytes('q 16 0 0 16 0 0 cm /Im1 Do Q')),
+			],
+			1,
+		)
+		const hugePage = await (await createPDFDocument(hugeXObjPdf)).page(0)
+		await expect(
+			createPDFPageRenderer(hugePage, { width: 16, height: 16 }).render(),
+		).rejects.toMatchObject({ code: 'LIMIT' })
+		const jobOutcome = await executePDFJob(
+			{ operation: 'render', source: { via: 'bytes', bytes: hugeXObjPdf }, index: 0 },
+			hugeXObjPdf,
+		)
+		expect(jobOutcome).toMatchObject({ operation: 'render', code: 'LIMIT' })
+
+		// Truncated non-DCT XObject throws PDFError('FORMAT').
+		const truncPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 16] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 40 /Height 40 /ColorSpace /DeviceRGB /BitsPerComponent 8',
+					new Uint8Array(10),
+				),
+				buildPDFStreamObject(5, '', encodeASCIIBytes('q 16 0 0 16 0 0 cm /Im1 Do Q')),
+			],
+			1,
+		)
+		const truncPage = await (await createPDFDocument(truncPdf)).page(0)
+		await expect(
+			createPDFPageRenderer(truncPage, { width: 16, height: 16 }).render(),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+
+		// Oversized render() throws PDFError('LIMIT'), never RangeError.
+		const blankPage = await (await createPDFDocument(buildSimpleBlankPDF())).page(0)
+		await expect(
+			new PDFPageRenderer(blankPage, { width: 30_000, height: 30_000, rows: 64 }).render(),
+		).rejects.toMatchObject({ code: 'LIMIT' })
+
+		// Document limits are forwarded into #decodeJPEG (8x8 JPEG needs 192 RGB bytes > limit 64).
+		const dctPdf = buildScannedPDF('DCTDecode', buildMinimalGrayJPEG())
+		const tightDoc = await createPDFDocument(dctPdf, {
+			limits: { extent: 100, stream: { bytes: 64 } },
+		})
+		const tightPage = await tightDoc.page(0)
+		await expect(
+			createPDFPageRenderer(tightPage, { width: 8, height: 8 }).render(),
+		).rejects.toMatchObject({ code: 'LIMIT' })
+	})
+
+	it('applies explicit /Mask polarity and /Decode, /SMask bpc/DCT/Decode/Matte, chained /DCTDecode, and non-APP14 CMYK /Decode', async () => {
+		// 1) Explicit 1-bit /Mask: 0 = opaque, 1 = masked; /Decode [1 0] flips it.
+		const maskPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2 1] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 6 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask 5 0 R',
+					Uint8Array.of(255, 0, 0, 255, 0, 0),
+				),
+				buildPDFStreamObject(
+					5,
+					'/Type /XObject /Subtype /Image /ImageMask true /Width 2 /Height 1 /BitsPerComponent 1',
+					Uint8Array.of(0x40), // bits 0, 1
+				),
+				buildPDFStreamObject(6, '', encodeASCIIBytes('q 2 0 0 1 0 0 cm /Im1 Do Q')),
+				buildPDFStreamObject(
+					7,
+					'/Type /XObject /Subtype /Image /ImageMask true /Width 2 /Height 1 /BitsPerComponent 1 /Decode [1 0]',
+					Uint8Array.of(0x40),
+				),
+				{
+					id: 8,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2 1] /Resources << /XObject << /Im2 9 0 R >> >> /Contents 10 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					9,
+					'/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Mask 7 0 R',
+					Uint8Array.of(255, 0, 0, 255, 0, 0),
+				),
+				buildPDFStreamObject(10, '', encodeASCIIBytes('q 2 0 0 1 0 0 cm /Im2 Do Q')),
+			],
+			1,
+		)
+		const maskDoc = await createPDFDocument(maskPdf)
+		const rMask = await createPDFPageRenderer(await maskDoc.page(0), {
+			width: 2,
+			height: 1,
+		}).render()
+		expect(Array.from(rMask.pixels)).toStrictEqual([255, 0, 0, 255, 255, 255])
+		const rInvMask = await createPDFPageRenderer(await maskDoc.page(1), {
+			width: 2,
+			height: 1,
+		}).render()
+		expect(Array.from(rInvMask.pixels)).toStrictEqual([255, 255, 255, 255, 0, 0])
+
+		// 2) /SMask with /Matte [0 0 0] un-premultiplies halo-free over white, plus 4-bit SMask and DCT SMask.
+		const smaskDct = buildSolidBaselineJPEG([128])
+		const mattePdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2 1] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 6 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 5 0 R',
+					Uint8Array.of(128, 0, 0, 128, 0, 0),
+				),
+				buildPDFStreamObject(
+					5,
+					'/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 4 /Matte [0 0 0]',
+					Uint8Array.of(0x88), // 4-bit 8/15 ~= 0.533 alpha
+				),
+				buildPDFStreamObject(6, '', encodeASCIIBytes('q 2 0 0 1 0 0 cm /Im1 Do Q')),
+				{
+					id: 7,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im2 8 0 R >> >> /Contents 10 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					8,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 9 0 R',
+					new Uint8Array(8 * 8 * 3).fill(0),
+				),
+				buildPDFStreamObject(
+					9,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode',
+					smaskDct,
+				),
+				buildPDFStreamObject(10, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im2 Do Q')),
+			],
+			1,
+		)
+		const matteDoc = await createPDFDocument(mattePdf)
+		const rMatte = await createPDFPageRenderer(await matteDoc.page(0), {
+			width: 2,
+			height: 1,
+		}).render()
+		// Un-premultiplied red (240..255, 0, 0) at ~0.533 alpha over white -> R ~= 255 (halo would be ~191).
+		expect(rMatte.pixels[0]).toBeGreaterThanOrEqual(245)
+		expect(rMatte.pixels[1]).toBeGreaterThanOrEqual(110)
+		expect(rMatte.pixels[1]).toBeLessThanOrEqual(135)
+		const rDctSmask = await createPDFPageRenderer(await matteDoc.page(1), {
+			width: 8,
+			height: 8,
+		}).render()
+		expect(rDctSmask.pixels[0]).toBeGreaterThanOrEqual(125)
+		expect(rDctSmask.pixels[0]).toBeLessThanOrEqual(130)
+
+		// 3) Chained [/FlateDecode /DCTDecode], Grayscale /Decode [1 0], non-APP14 CMYK /Decode, & Gray/CMYK color-key /Mask.
+		const blackGrayJpeg = buildSolidBaselineJPEG([0])
+		const flatedBlackJpeg = await deflateZlibWeb(blackGrayJpeg)
+		const whiteCmykJpeg = buildSolidBaselineJPEG([0, 0, 0, 0]) // non-APP14 0% ink = WHITE
+		const dctChainPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{
+					id: 2,
+					body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R 6 0 R 9 0 R 12 0 R] /Count 4 >>'),
+				},
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter [/FlateDecode /DCTDecode] /Decode [1 0]',
+					flatedBlackJpeg,
+				),
+				buildPDFStreamObject(5, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im1 Do Q')),
+				{
+					id: 6,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im2 7 0 R >> >> /Contents 8 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					7,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode',
+					whiteCmykJpeg,
+				),
+				buildPDFStreamObject(8, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im2 Do Q')),
+				{
+					id: 9,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im3 10 0 R >> >> /Contents 11 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					10,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Mask [0 10]',
+					blackGrayJpeg,
+				),
+				buildPDFStreamObject(11, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im3 Do Q')),
+				{
+					id: 12,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im4 13 0 R >> >> /Contents 14 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					13,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0] /Mask [0 10 0 10 0 10 0 10]',
+					whiteCmykJpeg,
+				),
+				buildPDFStreamObject(14, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im4 Do Q')),
+			],
+			1,
+		)
+		const dctChainDoc = await createPDFDocument(dctChainPdf)
+		// Page 0: Flate+DCT black gray inverted by /Decode [1 0] -> white (255, 255, 255).
+		const p0 = await createPDFPageRenderer(await dctChainDoc.page(0), {
+			width: 8,
+			height: 8,
+		}).render()
+		expect(Array.from(p0.pixels.subarray(0, 3))).toStrictEqual([255, 255, 255])
+		// Page 1: non-APP14 CMYK (0,0,0,0) default /Decode -> white (255, 255, 255), NOT black (0,0,0).
+		const p1 = await createPDFPageRenderer(await dctChainDoc.page(1), {
+			width: 8,
+			height: 8,
+		}).render()
+		expect(Array.from(p1.pixels.subarray(0, 3))).toStrictEqual([255, 255, 255])
+		// Page 2: gray DCT with color-key /Mask [0 10] masks black -> background white (255, 255, 255).
+		const p2 = await createPDFPageRenderer(await dctChainDoc.page(2), {
+			width: 8,
+			height: 8,
+		}).render()
+		expect(Array.from(p2.pixels.subarray(0, 3))).toStrictEqual([255, 255, 255])
+		// Page 3: CMYK DCT inverted to black by /Decode [1 0 ...], but masked by 4-comp color-key -> white.
+		const p3 = await createPDFPageRenderer(await dctChainDoc.page(3), {
+			width: 8,
+			height: 8,
+		}).render()
+		expect(Array.from(p3.pixels.subarray(0, 3))).toStrictEqual([255, 255, 255])
+	})
+
+	it('isolates Form XObject /F1 glyph outlines from page /F1 and closes per-subpath compound strokes independently', async () => {
+		// Build a second CFF font whose glyph 'A' occupies the RIGHT half (x: 500..900) instead of left (x: 0..500).
+		const nameIndex = Uint8Array.of(0, 1, 1, 1, 2, 66)
+		const cs0 = Uint8Array.of(14)
+		// 500 0 rmoveto 400 hlineto 700 vlineto -400 hlineto endchar
+		const cs1 = Uint8Array.of(248, 136, 139, 21, 248, 36, 6, 249, 80, 7, 252, 36, 6, 14)
+		const csIndex = Uint8Array.of(
+			0,
+			2,
+			1,
+			1,
+			1 + cs0.length,
+			1 + cs0.length + cs1.length,
+			...cs0,
+			...cs1,
+		)
+		const charset = Uint8Array.of(0, 0, 34)
+		const strIndex = Uint8Array.of(0, 0)
+		const gsubrIndex = Uint8Array.of(0, 0)
+		const topDict = Uint8Array.of(162, 15, 165, 17)
+		const topIndex = Uint8Array.of(0, 1, 1, 1, 1 + topDict.length, ...topDict)
+		const rightCff = joinPDFBytes([
+			Uint8Array.of(1, 0, 4, 1),
+			nameIndex,
+			topIndex,
+			strIndex,
+			gsubrIndex,
+			charset,
+			csIndex,
+		])
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R 12 0 R] /Count 2 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 60] /Resources << /Font << /F1 4 0 R >> /XObject << /Fm1 7 0 R >> >> /Contents 11 0 R >>',
+					),
+				},
+				{
+					id: 4,
+					body: encodeASCIIBytes(
+						'<< /Type /Font /Subtype /Type1 /BaseFont /LeftCFF /Encoding /WinAnsiEncoding /FontDescriptor 5 0 R >>',
+					),
+				},
+				{
+					id: 5,
+					body: encodeASCIIBytes('<< /Type /FontDescriptor /FontName /LeftCFF /FontFile3 6 0 R >>'),
+				},
+				buildPDFStreamObject(6, '/Subtype /Type1C', buildMinimalCFFFont()),
+				buildPDFStreamObject(
+					7,
+					'/Type /XObject /Subtype /Form /BBox [0 0 120 60] /Resources << /Font << /F1 8 0 R >> >>',
+					encodeASCIIBytes('BT /F1 40 Tf 60 10 Td (A) Tj ET'),
+				),
+				{
+					id: 8,
+					body: encodeASCIIBytes(
+						'<< /Type /Font /Subtype /Type1 /BaseFont /RightCFF /Encoding /WinAnsiEncoding /FontDescriptor 9 0 R >>',
+					),
+				},
+				{
+					id: 9,
+					body: encodeASCIIBytes(
+						'<< /Type /FontDescriptor /FontName /RightCFF /FontFile3 10 0 R >>',
+					),
+				},
+				buildPDFStreamObject(10, '/Subtype /Type1C', rightCff),
+				buildPDFStreamObject(11, '', encodeASCIIBytes('BT /F1 40 Tf 0 10 Td (A) Tj ET /Fm1 Do')),
+				// Page 1: compound path `re` (closed) followed by open `m l S` -> 4th side of rect stays closed!
+				{
+					id: 12,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 30] /Contents 13 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					13,
+					'',
+					encodeASCIIBytes('0 0 0 RG 2 w 5 5 20 20 re 35 15 m 55 15 l S'),
+				),
+			],
+			1,
+		)
+		const doc = await createPDFDocument(pdf)
+		const glyphRaster = await createPDFPageRenderer(await doc.page(0), {
+			width: 120,
+			height: 60,
+		}).render()
+		// Page /F1 draws left half at x=10 (dark); Form /F1 draws right half at x=60+28=88 (dark) and x=65 (white!).
+		expect(glyphRaster.pixels[(35 * 120 + 10) * 3]).toBe(0)
+		expect(glyphRaster.pixels[(35 * 120 + 65) * 3]).toBe(255)
+		expect(glyphRaster.pixels[(35 * 120 + 88) * 3]).toBe(0)
+
+		const strokeRaster = await createPDFPageRenderer(await doc.page(1), {
+			width: 60,
+			height: 30,
+		}).render()
+		// Left vertical edge of `5 5 20 20 re` (x=5, y=15) MUST be stroked dark even though `m l` followed!
+		expect(strokeRaster.pixels[(15 * 60 + 5) * 3]).toBe(0)
+	})
+
+	it('scans 300-DPI Letter pages by CropBox points with Tr 3 OCR, [/DCTDecode] array filter, and Form XObject unwrap', async () => {
+		const jpeg300 = buildSyntheticJPEGFrame(64, 80, 1)
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R 6 0 R 9 0 R] /Count 3 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /Font << /F1 12 0 R >> >> /Contents 5 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 64 /Height 80 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter [/DCTDecode]',
+					jpeg300,
+				),
+				buildPDFStreamObject(
+					5,
+					'',
+					encodeASCIIBytes(
+						'q 612 0 0 792 0 0 cm /Im0 Do Q BT 3 Tr /F1 12 Tf 10 100 Td (OCR) Tj ET',
+					),
+				),
+				// Page 1: wrapped inside a single Form XObject.
+				{
+					id: 6,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Fm0 7 0 R >> >> /Contents 8 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					7,
+					'/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> >>',
+					encodeASCIIBytes('q 612 0 0 792 0 0 cm /Im0 Do Q'),
+				),
+				buildPDFStreamObject(8, '', encodeASCIIBytes('/Fm0 Do')),
+				// Page 2: transparent gs ca=0.5 rejects direct jpeg passthrough and falls back to raw.
+				{
+					id: 9,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> /ExtGState << /GS1 10 0 R >> >> /Contents 11 0 R >>',
+					),
+				},
+				{ id: 10, body: encodeASCIIBytes('<< /Type /ExtGState /ca 0.5 >>') },
+				buildPDFStreamObject(11, '', encodeASCIIBytes('q /GS1 gs 612 0 0 792 0 0 cm /Im0 Do Q')),
+				{
+					id: 12,
+					body: encodeASCIIBytes('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+				},
+			],
+			1,
+		)
+		const doc = await createPDFDocument(pdf)
+		const scan0 = await createPDFPageRenderer(await doc.page(0)).scan()
+		expect(scan0?.format).toBe('jpeg')
+		expect([scan0?.width, scan0?.height]).toStrictEqual([64, 80])
+		const scan1 = await createPDFPageRenderer(await doc.page(1)).scan()
+		expect(scan1?.format).toBe('jpeg')
+		expect([scan1?.width, scan1?.height]).toStrictEqual([64, 80])
+		const scan2 = await createPDFPageRenderer(await doc.page(2)).scan()
+		expect(scan2?.format).toBe('raw')
 	})
 })

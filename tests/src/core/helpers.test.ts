@@ -21,6 +21,7 @@ import {
 	buildPDFCircleContour,
 	buildPDFClipRegion,
 	buildPDFDecodedImage,
+	buildPDFRasterStream,
 	compositePDFImageIntoStrip,
 	computePDFCFFSubroutineBias,
 	computePDFPageTransform,
@@ -156,6 +157,7 @@ import {
 	captureThrown,
 	createRangeFetchStub,
 	encodeASCIIBytes,
+	singlePDFStripStream,
 } from '../../setup.js'
 
 // A simple font with explicit widths for the text walk, and a composite font with a /ToUnicode map.
@@ -738,6 +740,33 @@ describe('advancePDFScan', () => {
 		expect(cleared.numbers).toHaveLength(0)
 	})
 
+	it('caps numeric operands to the last six and allows Tr 3 invisible OCR text while blocking visible text', () => {
+		const manyNumbers: readonly PDFContentToken[] = Array.from({ length: 100 }, (_, index) => ({
+			category: 'number',
+			value: index,
+		}))
+		const numState = manyNumbers.reduce(advancePDFScan, PDF_SCAN_INITIAL)
+		expect(numState.numbers).toStrictEqual([94, 95, 96, 97, 98, 99])
+
+		const ocrTokens: readonly PDFContentToken[] = [
+			{ category: 'number', value: 3 },
+			{ category: 'operator', value: 'Tr' },
+			{ category: 'operator', value: 'Tj' },
+			{ category: 'name', value: 'Im0' },
+			{ category: 'operator', value: 'Do' },
+		]
+		const ocrState = ocrTokens.reduce(advancePDFScan, PDF_SCAN_INITIAL)
+		expect(ocrState.blocked).toBeUndefined()
+		expect(ocrState.count).toBe(1)
+
+		const visibleTokens: readonly PDFContentToken[] = [
+			{ category: 'number', value: 0 },
+			{ category: 'operator', value: 'Tr' },
+			{ category: 'operator', value: 'Tj' },
+		]
+		expect(visibleTokens.reduce(advancePDFScan, PDF_SCAN_INITIAL).blocked).toBe(true)
+	})
+
 	it('lists the text-showing and path-painting operators', () => {
 		expect(PDF_SCAN_BLOCKING_OPERATORS).toContain('Tj')
 		expect(PDF_SCAN_BLOCKING_OPERATORS).toContain('b*')
@@ -1287,8 +1316,8 @@ describe('buildPDFDecodedImage', () => {
 		)
 		expect(soft.alpha).toStrictEqual(Uint8Array.of(128, 128))
 		const binary = buildPDFDecodedImage(
-			Uint8Array.of(10),
-			1,
+			Uint8Array.of(10, 20),
+			2,
 			1,
 			gray,
 			8,
@@ -1297,13 +1326,13 @@ describe('buildPDFDecodedImage', () => {
 			[0, 0, 0],
 			undefined,
 			{
-				width: 1,
+				width: 2,
 				height: 1,
-				samples: Uint8Array.of(3),
+				samples: Uint8Array.of(0, 1),
 				binary: true,
 			},
 		)
-		expect(binary.alpha).toStrictEqual(Uint8Array.of(255))
+		expect(binary.alpha).toStrictEqual(Uint8Array.of(255, 0))
 	})
 
 	it('decodes 16-bit samples from their high byte', () => {
@@ -1358,6 +1387,73 @@ describe('strokePDFContours', () => {
 		expect(miter[1]).toHaveLength(4)
 		expect(bevel[1]).toHaveLength(3)
 		expect(round[1]?.length).toBeGreaterThan(4)
+	})
+
+	it('applies ISO miter limit correctly (miters a 170 degree gentle bend and bevels a 10 degree spike) and respects per-subpath closed flags', () => {
+		// Gentle 170-degree interior bend: turn = 10 deg, 1/sin(85 deg) = 1.0038 <= 10 -> miter quad (4 pts).
+		const gentleAngle = (10 * Math.PI) / 180
+		const gentle = strokePDFContours(
+			[
+				[
+					[0, 0],
+					[20, 0],
+					[20 + 20 * Math.cos(gentleAngle), 20 * Math.sin(gentleAngle)],
+				],
+			],
+			4,
+			0,
+			0,
+			10,
+			[],
+			0,
+			false,
+		)
+		expect(gentle).toHaveLength(3)
+		expect(gentle[1]).toHaveLength(4)
+
+		// Sharp 10-degree interior spike: turn = 170 deg, 1/sin(5 deg) = 11.47 > 10 -> bevel triangle (3 pts).
+		const spikeAngle = (170 * Math.PI) / 180
+		const spike = strokePDFContours(
+			[
+				[
+					[0, 0],
+					[20, 0],
+					[20 + 20 * Math.cos(spikeAngle), 20 * Math.sin(spikeAngle)],
+				],
+			],
+			4,
+			0,
+			0,
+			10,
+			[],
+			0,
+			false,
+		)
+		expect(spike).toHaveLength(3)
+		expect(spike[1]).toHaveLength(3)
+
+		// Compound path: first contour closed (3 sides + 3 joins = 6), second open (1 side = 1).
+		const compound = strokePDFContours(
+			[
+				[
+					[0, 0],
+					[10, 0],
+					[10, 10],
+				],
+				[
+					[20, 0],
+					[30, 0],
+				],
+			],
+			2,
+			0,
+			2,
+			10,
+			[],
+			0,
+			[true, false],
+		)
+		expect(compound).toHaveLength(7)
 	})
 
 	it('falls back to a bevel when the miter ratio exceeds the limit', () => {
@@ -1595,6 +1691,99 @@ describe('compositePDFImageIntoStrip', () => {
 			clear,
 		)
 		expect(clear.every((byte) => byte === 255)).toBe(true)
+	})
+
+	it('honors polygon clips, intersects overlapping fractional rectClips, and box-averages minified checkerboards', () => {
+		// Circular polygon clip over a 32x32 red image leaves corners white and center red.
+		const circle = Array.from({ length: 32 }, (_, idx) => {
+			const angle = (idx / 32) * Math.PI * 2
+			return [16 + 10 * Math.cos(angle), 16 + 10 * Math.sin(angle)] as const
+		})
+		const polyClip = buildPDFClipRegion([circle], 'nonzero')
+		if (polyClip === undefined) throw new Error('expected polygon clip')
+		const polyStrip = new Uint8Array(32 * 32 * 3).fill(255)
+		compositePDFImageIntoStrip(
+			[32, 0, 0, 32, 0, 0],
+			red,
+			1,
+			[polyClip],
+			32,
+			0,
+			32,
+			polyStrip,
+			new Float32Array(32),
+		)
+		expect(polyStrip.slice(0, 3)).toStrictEqual(Uint8Array.of(255, 255, 255))
+		const centerOff = (16 * 32 + 16) * 3
+		expect(polyStrip.slice(centerOff, centerOff + 3)).toStrictEqual(Uint8Array.of(255, 0, 0))
+
+		// Two identical fractional rectClips intersect to 0.7 coverage on column 10 (not 0.7 * 0.7 = 0.49).
+		const rectClip = buildPDFClipRegion(
+			[
+				[
+					[10.3, 0],
+					[20, 0],
+					[20, 10],
+					[10.3, 10],
+				],
+			],
+			'nonzero',
+		)
+		if (rectClip === undefined) throw new Error('expected rect clip')
+		const rectStrip = new Uint8Array(24 * 10 * 3).fill(255)
+		compositePDFImageIntoStrip(
+			[24, 0, 0, 10, 0, 0],
+			{ width: 1, height: 1, rgb: Uint8Array.of(0, 0, 0) },
+			1,
+			[rectClip, rectClip],
+			24,
+			0,
+			10,
+			rectStrip,
+		)
+		expect(rectStrip[(5 * 24 + 10) * 3]).toBeLessThanOrEqual(80)
+
+		// 256x256 1px B/W checkerboard downscaled into 64x64 box-averages to mid-gray ~128.
+		const checkerRgb = new Uint8Array(256 * 256 * 3)
+		for (let y = 0; y < 256; y += 1) {
+			for (let x = 0; x < 256; x += 1) {
+				const v = ((x + y) & 1) === 0 ? 0 : 255
+				const off = (y * 256 + x) * 3
+				checkerRgb[off] = v
+				checkerRgb[off + 1] = v
+				checkerRgb[off + 2] = v
+			}
+		}
+		const downStrip = new Uint8Array(64 * 64 * 3).fill(255)
+		compositePDFImageIntoStrip(
+			[64, 0, 0, 64, 0, 0],
+			{ width: 256, height: 256, rgb: checkerRgb },
+			1,
+			[],
+			64,
+			0,
+			64,
+			downStrip,
+		)
+		const sampleOff = (32 * 64 + 32) * 3
+		expect(downStrip[sampleOff]).toBeGreaterThanOrEqual(127)
+		expect(downStrip[sampleOff]).toBeLessThanOrEqual(129)
+	})
+
+	it('maps PDFRasterStrip windows through buildPDFRasterStream', async () => {
+		const strips = singlePDFStripStream({
+			y: 0,
+			width: 2,
+			height: 1,
+			channels: 3,
+			pixels: Uint8Array.of(1, 2, 3, 4, 5, 6),
+			peak: 6,
+		})
+		const rasters = []
+		for await (const raster of buildPDFRasterStream(strips)) rasters.push(raster)
+		expect(rasters).toStrictEqual([
+			{ width: 2, height: 1, samples: Uint8Array.of(1, 2, 3, 4, 5, 6) },
+		])
 	})
 
 	it('stays inside its clip region and skips a singular matrix, an empty image, or zero alpha', () => {

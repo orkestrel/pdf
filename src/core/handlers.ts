@@ -1,6 +1,9 @@
 import type { PDFJob, PDFJobOutcome, PDFSourceInput } from './types.js'
+import { encodePNGStream, isImageError } from '@orkestrel/image'
+import { PDF_DEFAULT_LIMIT_POLICY } from './constants.js'
+import { PDFError } from './errors.js'
 import { createPDFDocument, createPDFPageAnalyzer, createPDFPageRenderer } from './factories.js'
-import { checkPDFSignal, compactPDFBytes } from './helpers.js'
+import { buildPDFRasterStream, checkPDFSignal, compactPDFBytes } from './helpers.js'
 import { parsePDFJobRefusal } from './parsers.js'
 
 /**
@@ -56,14 +59,50 @@ export async function executePDFJob(
 				}
 			}
 			case 'png': {
-				const raster = await createPDFPageRenderer(page, job.render).render(signal)
-				const png = await raster.png()
-				return {
-					operation: 'png',
-					index,
-					width: raster.width,
-					height: raster.height,
-					png: compactPDFBytes(png),
+				const renderer = createPDFPageRenderer(page, job.render)
+				const pageLimits = page.limits ?? PDF_DEFAULT_LIMIT_POLICY
+				const pixelByteBudget = Math.min(1_073_741_824, pageLimits.stream.bytes * 4)
+				if (
+					renderer.width > pageLimits.extent ||
+					renderer.height > pageLimits.extent ||
+					renderer.width * renderer.height * 3 > pixelByteBudget
+				) {
+					throw new PDFError(
+						`Encoding PDF PNG requires ${renderer.width}x${renderer.height} pixels, exceeding the configured limit.`,
+						{
+							code: 'LIMIT',
+							context: {
+								width: renderer.width,
+								height: renderer.height,
+								extent: pageLimits.extent,
+								budget: pixelByteBudget,
+							},
+						},
+					)
+				}
+				try {
+					const png = await encodePNGStream(
+						renderer.width,
+						renderer.height,
+						buildPDFRasterStream(renderer.strips(signal)),
+						signal,
+					)
+					return {
+						operation: 'png',
+						index,
+						width: renderer.width,
+						height: renderer.height,
+						png: compactPDFBytes(png),
+					}
+				} catch (error) {
+					if (isImageError(error)) {
+						throw new PDFError(error.message, {
+							code: error.code === 'ABORT' ? 'ABORT' : error.code === 'LIMIT' ? 'LIMIT' : 'FORMAT',
+							...(error.context !== undefined ? { context: error.context } : {}),
+							cause: error,
+						})
+					}
+					throw error
 				}
 			}
 			case 'scan': {

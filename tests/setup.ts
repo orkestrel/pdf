@@ -1,4 +1,10 @@
-import type { PDFObject, PDFSourceInput, PDFSourceInterface, PDFStream } from '@src/core'
+import type {
+	PDFObject,
+	PDFRasterStrip,
+	PDFSourceInput,
+	PDFSourceInterface,
+	PDFStream,
+} from '@src/core'
 import { encodeUTF8 } from '@orkestrel/codec'
 import { createPDFDocument, PDF_DEFAULT_LIMIT_POLICY, PDFStreamDecoder } from '@src/core'
 
@@ -435,7 +441,7 @@ export function encodeLZWTest(bytes: Uint8Array, earlyChange: 0 | 1): Uint8Array
 				table.set(combined, nextCode)
 				nextCode += 1
 			}
-			if (codeBits < 12 && nextCode === (1 << codeBits) - earlyChange) {
+			if (codeBits < 12 && nextCode === (1 << codeBits) + 1 - earlyChange) {
 				codeBits += 1
 			}
 			current = ch
@@ -834,4 +840,104 @@ export function buildSyntheticJPEGFrame(
 		0xff,
 		0xd9,
 	)
+}
+
+/** Builds an 8x8 solid-color baseline JPEG with exact per-channel byte values (0 or 128 or 255) and optional Adobe APP14 transform. */
+export function buildSolidBaselineJPEG(
+	channels: readonly number[],
+	adobeTransform?: number,
+): Uint8Array<ArrayBuffer> {
+	const count = channels.length
+	const qTable = new Uint8Array(64).fill(8)
+	const sofLen = 8 + count * 3
+	const sof: number[] = [0xff, 0xc0, (sofLen >>> 8) & 0xff, sofLen & 0xff, 8, 0, 8, 0, 8, count]
+	for (let c = 0; c < count; c += 1) sof.push(c + 1, 0x11, 0)
+	const app14: readonly number[] =
+		adobeTransform === undefined
+			? []
+			: [0xff, 0xee, 0x00, 0x0e, 65, 100, 111, 98, 101, 0, 0, 100, 0, 0, 0, adobeTransform]
+	// DC Huffman table: 1-bit code 0 -> cat 0 (diff 0 -> 128), 1-bit code 1 -> cat 8 (8 bits -> -255..+255).
+	const dhtDC: readonly number[] = [
+		0xff, 0xc4, 0x00, 0x15, 0x00, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8,
+	]
+	// AC Huffman table: 1-bit code 0 -> EOB (0x00).
+	const dhtAC: readonly number[] = [
+		0xff, 0xc4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	]
+	const sosLen = 6 + count * 2
+	const sos: number[] = [0xff, 0xda, (sosLen >>> 8) & 0xff, sosLen & 0xff, count]
+	for (let c = 0; c < count; c += 1) sos.push(c + 1, 0x00)
+	sos.push(0x00, 0x3f, 0x00)
+	const bits: number[] = []
+	for (const val of channels) {
+		const diff = val - 128
+		if (diff === 0) {
+			bits.push(0)
+		} else {
+			bits.push(1)
+			const mag = diff > 0 ? diff : diff + 255
+			for (let b = 7; b >= 0; b -= 1) bits.push((mag >>> b) & 1)
+		}
+		bits.push(0) // AC EOB
+	}
+	const entropy: number[] = []
+	for (let i = 0; i < bits.length; i += 8) {
+		let byte = 0
+		for (let b = 0; b < 8; b += 1) byte = (byte << 1) | (bits[i + b] ?? 0)
+		entropy.push(byte)
+		if (byte === 0xff) entropy.push(0x00)
+	}
+	return Uint8Array.of(
+		0xff,
+		0xd8,
+		...app14,
+		0xff,
+		0xdb,
+		0x00,
+		0x43,
+		0x00,
+		...qTable,
+		...sof,
+		...dhtDC,
+		...dhtAC,
+		...sos,
+		...entropy,
+		0xff,
+		0xd9,
+	)
+}
+
+/** Packs MSB-first variable-width LZW code sequences into a byte array. */
+export function packLZWCodes(
+	codes: ReadonlyArray<readonly [code: number, width: number]>,
+): Uint8Array<ArrayBuffer> {
+	const totalBits = codes.reduce((sum, [, width]) => sum + width, 0)
+	const packed = new Uint8Array(Math.ceil(totalBits / 8))
+	let outIdx = 0
+	let bitBuf = 0
+	let bitCount = 0
+	for (let idx = 0; idx < codes.length; idx += 1) {
+		const entry = codes[idx]
+		if (entry === undefined) continue
+		const [code, width] = entry
+		bitBuf = (bitBuf << width) | code
+		bitCount += width
+		for (let remain = bitCount; remain >= 8; remain -= 8) {
+			packed[outIdx] = (bitBuf >>> (remain - 8)) & 0xff
+			outIdx += 1
+			bitCount = remain - 8
+		}
+		bitBuf &= (1 << bitCount) - 1
+	}
+	if (bitCount > 0) {
+		packed[outIdx] = (bitBuf << (8 - bitCount)) & 0xff
+	}
+	return packed
+}
+
+/** Yields one `PDFRasterStrip` asynchronously for streaming helper tests. */
+export async function* singlePDFStripStream(
+	strip: PDFRasterStrip,
+): AsyncGenerator<PDFRasterStrip, void, undefined> {
+	yield strip
 }

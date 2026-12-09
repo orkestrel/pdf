@@ -108,33 +108,35 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 		return this.#extractType1Outline(type1, name)
 	}
 
-	// Executes a single CFF Type 2 charstring byte slice, recursively invoking subroutines up to depth 16.
+	// Executes a single CFF Type 2 charstring byte slice, recursively invoking subroutines up to depth 16 under a shared step budget.
 	#execType2Slice(
 		font: PDFCFFFont,
 		localSubrs: ReadonlyArray<Uint8Array<ArrayBuffer>>,
 		bytes: Uint8Array,
-		initial: readonly number[],
+		stack: number[],
 		segments: PDFOutlineSegment[],
 		state: { x: number; y: number; open: boolean; hasWidth: boolean; nStems: number },
+		budget: { steps: number },
 		depth: number,
 	): PDFCharstringOutcome {
-		if (depth > 16) return { done: true, stack: initial }
+		if (depth > 16) return { done: true, stack }
 		let pos = 0
-		let stack = initial
 		for (let at = 0; at < bytes.length; at = pos) {
+			if (budget.steps >= 8192) return { done: true, stack }
+			budget.steps += 1
 			const b0 = bytes[at] ?? 0
 			if (b0 >= 32 && b0 <= 246) {
-				stack = [...stack, b0 - 139]
+				if (stack.length < 48) stack.push(b0 - 139)
 				pos += 1
 			} else if (b0 >= 247 && b0 <= 250 && pos + 1 < bytes.length) {
-				stack = [...stack, (b0 - 247) * 256 + (bytes[pos + 1] ?? 0) + 108]
+				if (stack.length < 48) stack.push((b0 - 247) * 256 + (bytes[pos + 1] ?? 0) + 108)
 				pos += 2
 			} else if (b0 >= 251 && b0 <= 254 && pos + 1 < bytes.length) {
-				stack = [...stack, -(b0 - 251) * 256 - (bytes[pos + 1] ?? 0) - 108]
+				if (stack.length < 48) stack.push(-(b0 - 251) * 256 - (bytes[pos + 1] ?? 0) - 108)
 				pos += 2
 			} else if (b0 === 28 && pos + 2 < bytes.length) {
 				const raw = ((bytes[pos + 1] ?? 0) << 8) | (bytes[pos + 2] ?? 0)
-				stack = [...stack, raw >= 0x8000 ? raw - 0x10000 : raw]
+				if (stack.length < 48) stack.push(raw >= 0x8000 ? raw - 0x10000 : raw)
 				pos += 3
 			} else if (b0 === 255 && pos + 4 < bytes.length) {
 				const raw =
@@ -142,120 +144,129 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					((bytes[pos + 2] ?? 0) << 16) |
 					((bytes[pos + 3] ?? 0) << 8) |
 					(bytes[pos + 4] ?? 0)
-				stack = [...stack, (raw | 0) / 65_536]
+				if (stack.length < 48) stack.push((raw | 0) / 65_536)
 				pos += 5
 			} else if (b0 === 12 && pos + 1 < bytes.length) {
 				const b1 = bytes[pos + 1] ?? 0
 				pos += 2
-				const top = stack.at(-1)
-				const below = stack.at(-2)
 				if (b1 === 12) {
-					stack = [...stack.slice(0, -2), (top ?? 1) === 0 ? 0 : (below ?? 0) / (top ?? 1)]
+					const top = stack.pop() ?? 1
+					const below = stack.pop() ?? 0
+					if (stack.length < 48) stack.push(top === 0 ? 0 : below / top)
 				} else if (b1 === 9) {
-					stack = [...stack.slice(0, -1), Math.abs(top ?? 0)]
+					const top = stack.pop() ?? 0
+					if (stack.length < 48) stack.push(Math.abs(top))
 				} else if (b1 === 10) {
-					stack = [...stack.slice(0, -2), (below ?? 0) + (top ?? 0)]
+					const top = stack.pop() ?? 0
+					const below = stack.pop() ?? 0
+					if (stack.length < 48) stack.push(below + top)
 				} else if (b1 === 11) {
-					stack = [...stack.slice(0, -2), (below ?? 0) - (top ?? 0)]
+					const top = stack.pop() ?? 0
+					const below = stack.pop() ?? 0
+					if (stack.length < 48) stack.push(below - top)
 				} else if (b1 === 14) {
-					stack = [...stack.slice(0, -1), -(top ?? 0)]
+					const top = stack.pop() ?? 0
+					if (stack.length < 48) stack.push(-top)
 				} else if (b1 === 24) {
-					stack = [...stack.slice(0, -2), (below ?? 0) * (top ?? 0)]
+					const top = stack.pop() ?? 0
+					const below = stack.pop() ?? 0
+					if (stack.length < 48) stack.push(below * top)
 				} else if (b1 === 26) {
-					stack = [...stack.slice(0, -1), Math.sqrt(Math.max(0, top ?? 0))]
+					const top = stack.pop() ?? 0
+					if (stack.length < 48) stack.push(Math.sqrt(Math.max(0, top)))
 				} else if (b1 === 18) {
-					stack = stack.slice(0, -1)
+					stack.pop()
 				} else if (b1 === 27) {
-					stack = [...stack, top ?? 0]
+					const top = stack.at(-1) ?? 0
+					if (stack.length < 48) stack.push(top)
 				} else if (b1 === 28) {
-					stack = [...stack.slice(0, -2), top ?? 0, below ?? 0]
+					const top = stack.pop() ?? 0
+					const below = stack.pop() ?? 0
+					if (stack.length < 48) stack.push(top)
+					if (stack.length < 48) stack.push(below)
 				} else if (b1 === 34 && stack.length >= 7) {
-					const vals = stack.slice(0, 7)
-					const p1x = state.x + (vals[0] ?? 0)
+					const p1x = state.x + (stack[0] ?? 0)
 					const p1y = state.y
-					const p2x = p1x + (vals[1] ?? 0)
-					const p2y = p1y + (vals[2] ?? 0)
-					const p3x = p2x + (vals[3] ?? 0)
+					const p2x = p1x + (stack[1] ?? 0)
+					const p2y = p1y + (stack[2] ?? 0)
+					const p3x = p2x + (stack[3] ?? 0)
 					const p3y = p2y
-					const p4x = p3x + (vals[4] ?? 0)
+					const p4x = p3x + (stack[4] ?? 0)
 					const p4y = p3y
-					const p5x = p4x + (vals[5] ?? 0)
+					const p5x = p4x + (stack[5] ?? 0)
 					const p5y = state.y
-					const p6x = p5x + (vals[6] ?? 0)
+					const p6x = p5x + (stack[6] ?? 0)
 					const p6y = state.y
 					segments.push({ command: 'C', x1: p1x, y1: p1y, x2: p2x, y2: p2y, x: p3x, y: p3y })
 					segments.push({ command: 'C', x1: p4x, y1: p4y, x2: p5x, y2: p5y, x: p6x, y: p6y })
 					state.x = p6x
 					state.y = p6y
-					stack = []
+					stack.length = 0
 				} else if (b1 === 35 && stack.length >= 13) {
-					const vals = stack.slice(0, 13)
-					const p1x = state.x + (vals[0] ?? 0)
-					const p1y = state.y + (vals[1] ?? 0)
-					const p2x = p1x + (vals[2] ?? 0)
-					const p2y = p1y + (vals[3] ?? 0)
-					const p3x = p2x + (vals[4] ?? 0)
-					const p3y = p2y + (vals[5] ?? 0)
-					const p4x = p3x + (vals[6] ?? 0)
-					const p4y = p3y + (vals[7] ?? 0)
-					const p5x = p4x + (vals[8] ?? 0)
-					const p5y = p4y + (vals[9] ?? 0)
-					const p6x = p5x + (vals[10] ?? 0)
-					const p6y = p5y + (vals[11] ?? 0)
+					const p1x = state.x + (stack[0] ?? 0)
+					const p1y = state.y + (stack[1] ?? 0)
+					const p2x = p1x + (stack[2] ?? 0)
+					const p2y = p1y + (stack[3] ?? 0)
+					const p3x = p2x + (stack[4] ?? 0)
+					const p3y = p2y + (stack[5] ?? 0)
+					const p4x = p3x + (stack[6] ?? 0)
+					const p4y = p3y + (stack[7] ?? 0)
+					const p5x = p4x + (stack[8] ?? 0)
+					const p5y = p4y + (stack[9] ?? 0)
+					const p6x = p5x + (stack[10] ?? 0)
+					const p6y = p5y + (stack[11] ?? 0)
 					segments.push({ command: 'C', x1: p1x, y1: p1y, x2: p2x, y2: p2y, x: p3x, y: p3y })
 					segments.push({ command: 'C', x1: p4x, y1: p4y, x2: p5x, y2: p5y, x: p6x, y: p6y })
 					state.x = p6x
 					state.y = p6y
-					stack = []
+					stack.length = 0
 				} else if (b1 === 36 && stack.length >= 9) {
-					const vals = stack.slice(0, 9)
-					const p1x = state.x + (vals[0] ?? 0)
-					const p1y = state.y + (vals[1] ?? 0)
-					const p2x = p1x + (vals[2] ?? 0)
-					const p2y = p1y + (vals[3] ?? 0)
-					const p3x = p2x + (vals[4] ?? 0)
+					const p1x = state.x + (stack[0] ?? 0)
+					const p1y = state.y + (stack[1] ?? 0)
+					const p2x = p1x + (stack[2] ?? 0)
+					const p2y = p1y + (stack[3] ?? 0)
+					const p3x = p2x + (stack[4] ?? 0)
 					const p3y = p2y
-					const p4x = p3x + (vals[5] ?? 0)
+					const p4x = p3x + (stack[5] ?? 0)
 					const p4y = p3y
-					const p5x = p4x + (vals[6] ?? 0)
-					const p5y = p4y + (vals[7] ?? 0)
-					const p6x = p5x + (vals[8] ?? 0)
+					const p5x = p4x + (stack[6] ?? 0)
+					const p5y = p4y + (stack[7] ?? 0)
+					const p6x = p5x + (stack[8] ?? 0)
 					const p6y = state.y
 					segments.push({ command: 'C', x1: p1x, y1: p1y, x2: p2x, y2: p2y, x: p3x, y: p3y })
 					segments.push({ command: 'C', x1: p4x, y1: p4y, x2: p5x, y2: p5y, x: p6x, y: p6y })
 					state.x = p6x
 					state.y = p6y
-					stack = []
+					stack.length = 0
 				} else if (b1 === 37 && stack.length >= 11) {
-					const vals = stack.slice(0, 11)
-					const p1x = state.x + (vals[0] ?? 0)
-					const p1y = state.y + (vals[1] ?? 0)
-					const p2x = p1x + (vals[2] ?? 0)
-					const p2y = p1y + (vals[3] ?? 0)
-					const p3x = p2x + (vals[4] ?? 0)
-					const p3y = p2y + (vals[5] ?? 0)
-					const p4x = p3x + (vals[6] ?? 0)
-					const p4y = p3y + (vals[7] ?? 0)
-					const p5x = p4x + (vals[8] ?? 0)
-					const p5y = p4y + (vals[9] ?? 0)
+					const p1x = state.x + (stack[0] ?? 0)
+					const p1y = state.y + (stack[1] ?? 0)
+					const p2x = p1x + (stack[2] ?? 0)
+					const p2y = p1y + (stack[3] ?? 0)
+					const p3x = p2x + (stack[4] ?? 0)
+					const p3y = p2y + (stack[5] ?? 0)
+					const p4x = p3x + (stack[6] ?? 0)
+					const p4y = p3y + (stack[7] ?? 0)
+					const p5x = p4x + (stack[8] ?? 0)
+					const p5y = p4y + (stack[9] ?? 0)
 					const dxSum = p5x - state.x
 					const dySum = p5y - state.y
-					const p6x = Math.abs(dxSum) > Math.abs(dySum) ? p5x + (vals[10] ?? 0) : state.x
-					const p6y = Math.abs(dxSum) > Math.abs(dySum) ? state.y : p5y + (vals[10] ?? 0)
+					const p6x = Math.abs(dxSum) > Math.abs(dySum) ? p5x + (stack[10] ?? 0) : state.x
+					const p6y = Math.abs(dxSum) > Math.abs(dySum) ? state.y : p5y + (stack[10] ?? 0)
 					segments.push({ command: 'C', x1: p1x, y1: p1y, x2: p2x, y2: p2y, x: p3x, y: p3y })
 					segments.push({ command: 'C', x1: p4x, y1: p4y, x2: p5x, y2: p5y, x: p6x, y: p6y })
 					state.x = p6x
 					state.y = p6y
-					stack = []
+					stack.length = 0
 				} else {
-					stack = []
+					stack.length = 0
 				}
 			} else {
 				pos += 1
 				if (b0 === 10 || b0 === 29) {
 					const subrs = b0 === 10 ? localSubrs : font.subroutines.global
-					const sub = subrs[(stack.at(-1) ?? 0) + computePDFCFFSubroutineBias(subrs.length)]
-					stack = stack.slice(0, -1)
+					const subIdx = (stack.pop() ?? 0) + computePDFCFFSubroutineBias(subrs.length)
+					const sub = subrs[subIdx]
 					if (sub !== undefined) {
 						const called = this.#execType2Slice(
 							font,
@@ -264,59 +275,60 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 							stack,
 							segments,
 							state,
+							budget,
 							depth + 1,
 						)
-						stack = called.stack
 						if (called.done) return { done: true, stack }
 					}
 				} else if (b0 === 11) {
 					return { done: false, stack }
 				} else if (b0 === 14) {
 					if (state.open) segments.push({ command: 'Z' })
-					return { done: true, stack: [] }
+					stack.length = 0
+					return { done: true, stack }
 				} else if (b0 === 1 || b0 === 3 || b0 === 18 || b0 === 23) {
-					if (!state.hasWidth && stack.length % 2 === 1) stack = stack.slice(1)
+					const base = !state.hasWidth && stack.length % 2 === 1 ? 1 : 0
 					state.hasWidth = true
-					state.nStems += stack.length >>> 1
-					stack = []
+					state.nStems += (stack.length - base) >>> 1
+					stack.length = 0
 				} else if (b0 === 19 || b0 === 20) {
-					if (!state.hasWidth && stack.length % 2 === 1) stack = stack.slice(1)
+					const base = !state.hasWidth && stack.length % 2 === 1 ? 1 : 0
 					state.hasWidth = true
-					state.nStems += stack.length >>> 1
-					stack = []
+					state.nStems += (stack.length - base) >>> 1
+					stack.length = 0
 					pos += Math.ceil(state.nStems / 8)
 				} else if (b0 === 21) {
-					if (!state.hasWidth && stack.length > 2) stack = stack.slice(1)
+					const base = !state.hasWidth && stack.length > 2 ? 1 : 0
 					state.hasWidth = true
 					if (state.open) segments.push({ command: 'Z' })
-					state.x += stack[0] ?? 0
-					state.y += stack[1] ?? 0
+					state.x += stack[base] ?? 0
+					state.y += stack[base + 1] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack = []
+					stack.length = 0
 				} else if (b0 === 22) {
-					if (!state.hasWidth && stack.length > 1) stack = stack.slice(1)
+					const base = !state.hasWidth && stack.length > 1 ? 1 : 0
 					state.hasWidth = true
 					if (state.open) segments.push({ command: 'Z' })
-					state.x += stack[0] ?? 0
+					state.x += stack[base] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack = []
+					stack.length = 0
 				} else if (b0 === 4) {
-					if (!state.hasWidth && stack.length > 1) stack = stack.slice(1)
+					const base = !state.hasWidth && stack.length > 1 ? 1 : 0
 					state.hasWidth = true
 					if (state.open) segments.push({ command: 'Z' })
-					state.y += stack[0] ?? 0
+					state.y += stack[base] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack = []
+					stack.length = 0
 				} else if (b0 === 5) {
 					for (let i = 0; i + 1 < stack.length; i += 2) {
 						state.x += stack[i] ?? 0
 						state.y += stack[i + 1] ?? 0
 						segments.push({ command: 'L', x: state.x, y: state.y })
 					}
-					stack = []
+					stack.length = 0
 				} else if (b0 === 6 || b0 === 7) {
 					for (let i = 0; i < stack.length; i += 1) {
 						const isHoriz = b0 === 6 ? i % 2 === 0 : i % 2 === 1
@@ -324,7 +336,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						else state.y += stack[i] ?? 0
 						segments.push({ command: 'L', x: state.x, y: state.y })
 					}
-					stack = []
+					stack.length = 0
 				} else if (b0 === 8) {
 					for (let i = 0; i + 5 < stack.length; i += 6) {
 						const x1 = state.x + (stack[i] ?? 0)
@@ -337,7 +349,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						state.x = x3
 						state.y = y3
 					}
-					stack = []
+					stack.length = 0
 				} else if (b0 === 24) {
 					const curveEnd = Math.floor((stack.length - 2) / 6) * 6
 					for (let i = 0; i < curveEnd; i += 6) {
@@ -356,7 +368,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						state.y += stack[curveEnd + 1] ?? 0
 						segments.push({ command: 'L', x: state.x, y: state.y })
 					}
-					stack = []
+					stack.length = 0
 				} else if (b0 === 25) {
 					const lineEnd = Math.floor((stack.length - 6) / 2) * 2
 					for (let i = 0; i < lineEnd; i += 2) {
@@ -375,7 +387,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						state.x = x3
 						state.y = y3
 					}
-					stack = []
+					stack.length = 0
 				} else if (b0 === 26 || b0 === 27) {
 					const hasStartDx = stack.length % 4 === 1
 					const startOffset = hasStartDx ? 1 : 0
@@ -391,7 +403,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						state.x = x3
 						state.y = y3
 					}
-					stack = []
+					stack.length = 0
 				} else if (b0 === 30 || b0 === 31) {
 					const startHoriz = b0 === 31
 					for (let stepIdx = 0; stepIdx * 4 + 3 < stack.length; stepIdx += 1) {
@@ -410,9 +422,9 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 						state.y = y3
 						if (isLast) break
 					}
-					stack = []
+					stack.length = 0
 				} else {
-					stack = []
+					stack.length = 0
 				}
 			}
 		}
@@ -430,7 +442,8 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 				: font.subroutines.local
 		const segments: PDFOutlineSegment[] = []
 		const state = { x: 0, y: 0, open: false, hasWidth: false, nStems: 0 }
-		this.#execType2Slice(font, localSubrs, charBytes, [], segments, state, 0)
+		const budget = { steps: 0 }
+		this.#execType2Slice(font, localSubrs, charBytes, [], segments, state, budget, 0)
 		const [a, b, c, d, e, f] = font.fontMatrix
 		return segments.map((seg) => {
 			if (seg.command === 'Z') return seg
@@ -452,29 +465,31 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 		})
 	}
 
-	// Executes a Type 1 charstring byte slice into outline segments.
+	// Executes a Type 1 charstring byte slice into outline segments under a shared step budget.
 	#execType1Slice(
 		font: PDFType1Font,
 		bytes: Uint8Array,
-		initial: readonly number[],
+		stack: number[],
 		psStack: number[],
 		segments: PDFOutlineSegment[],
 		state: { x: number; y: number; open: boolean },
+		budget: { steps: number },
 		depth: number,
 	): PDFCharstringOutcome {
-		if (depth > 16) return { done: true, stack: initial }
+		if (depth > 16) return { done: true, stack }
 		let pos = 0
-		let stack = initial
 		for (let at = 0; at < bytes.length; at = pos) {
+			if (budget.steps >= 8192) return { done: true, stack }
+			budget.steps += 1
 			const b0 = bytes[at] ?? 0
 			if (b0 >= 32 && b0 <= 246) {
-				stack = [...stack, b0 - 139]
+				if (stack.length < 48) stack.push(b0 - 139)
 				pos += 1
 			} else if (b0 >= 247 && b0 <= 250 && pos + 1 < bytes.length) {
-				stack = [...stack, (b0 - 247) * 256 + (bytes[pos + 1] ?? 0) + 108]
+				if (stack.length < 48) stack.push((b0 - 247) * 256 + (bytes[pos + 1] ?? 0) + 108)
 				pos += 2
 			} else if (b0 >= 251 && b0 <= 254 && pos + 1 < bytes.length) {
-				stack = [...stack, -(b0 - 251) * 256 - (bytes[pos + 1] ?? 0) - 108]
+				if (stack.length < 48) stack.push(-(b0 - 251) * 256 - (bytes[pos + 1] ?? 0) - 108)
 				pos += 2
 			} else if (b0 === 255 && pos + 4 < bytes.length) {
 				const raw =
@@ -482,7 +497,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					((bytes[pos + 2] ?? 0) << 16) |
 					((bytes[pos + 3] ?? 0) << 8) |
 					(bytes[pos + 4] ?? 0)
-				stack = [...stack, raw | 0]
+				if (stack.length < 48) stack.push(raw | 0)
 				pos += 5
 			} else if (b0 === 12 && pos + 1 < bytes.length) {
 				const b1 = bytes[pos + 1] ?? 0
@@ -490,33 +505,33 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 				if (b1 === 7) {
 					state.x = stack[0] ?? 0
 					state.y = stack[1] ?? 0
-					stack = []
+					stack.length = 0
 				} else if (b1 === 12) {
-					const num2 = stack.at(-1) ?? 1
-					const num1 = stack.at(-2) ?? 0
-					stack = [...stack.slice(0, -2), num2 === 0 ? 0 : num1 / num2]
+					const num2 = stack.pop() ?? 1
+					const num1 = stack.pop() ?? 0
+					if (stack.length < 48) stack.push(num2 === 0 ? 0 : num1 / num2)
 				} else if (b1 === 16) {
-					const otherSubr = stack.at(-1) ?? 0
-					const rest = stack.slice(0, -2)
-					const count = Math.max(0, Math.trunc(stack.at(-2) ?? 0) || 0)
-					const cut = Math.max(0, rest.length - count)
-					const args = rest.slice(cut, cut + count)
-					stack = [...rest.slice(0, cut), ...rest.slice(cut + count)]
+					const otherSubr = stack.pop() ?? 0
+					const count = Math.max(0, Math.trunc(stack.pop() ?? 0) || 0)
+					const cut = Math.max(0, stack.length - count)
+					const args = stack.splice(cut, count)
 					if (otherSubr === 0 && args.length >= 3) {
-						psStack.push(args[0] ?? 0, args[1] ?? 0)
+						if (psStack.length < 48) psStack.push(args[0] ?? 0)
+						if (psStack.length < 48) psStack.push(args[1] ?? 0)
 					} else {
-						for (let k = args.length - 1; k >= 0; k -= 1) psStack.push(args[k] ?? 0)
+						for (let k = args.length - 1; k >= 0; k -= 1) {
+							if (psStack.length < 48) psStack.push(args[k] ?? 0)
+						}
 					}
 				} else if (b1 === 17) {
-					stack = [...stack, psStack.pop() ?? 0]
+					if (stack.length < 48) stack.push(psStack.pop() ?? 0)
 				} else {
-					stack = []
+					stack.length = 0
 				}
 			} else {
 				pos += 1
 				if (b0 === 10) {
-					const sub = font.subroutines[stack.at(-1) ?? 0]
-					stack = stack.slice(0, -1)
+					const sub = font.subroutines[stack.pop() ?? 0]
 					if (sub !== undefined) {
 						const called = this.#execType1Slice(
 							font,
@@ -525,55 +540,56 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 							psStack,
 							segments,
 							state,
+							budget,
 							depth + 1,
 						)
-						stack = called.stack
 						if (called.done) return { done: true, stack }
 					}
 				} else if (b0 === 11) {
 					return { done: false, stack }
 				} else if (b0 === 14) {
 					if (state.open) segments.push({ command: 'Z' })
-					return { done: true, stack: [] }
+					stack.length = 0
+					return { done: true, stack }
 				} else if (b0 === 9) {
 					if (state.open) {
 						segments.push({ command: 'Z' })
 						state.open = false
 					}
-					stack = []
+					stack.length = 0
 				} else if (b0 === 13) {
 					state.x = stack[0] ?? 0
 					state.y = 0
-					stack = []
+					stack.length = 0
 				} else if (b0 === 21) {
 					state.x += stack[0] ?? 0
 					state.y += stack[1] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack = []
+					stack.length = 0
 				} else if (b0 === 22) {
 					state.x += stack[0] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack = []
+					stack.length = 0
 				} else if (b0 === 4) {
 					state.y += stack[0] ?? 0
 					segments.push({ command: 'M', x: state.x, y: state.y })
 					state.open = true
-					stack = []
+					stack.length = 0
 				} else if (b0 === 5) {
 					state.x += stack[0] ?? 0
 					state.y += stack[1] ?? 0
 					segments.push({ command: 'L', x: state.x, y: state.y })
-					stack = []
+					stack.length = 0
 				} else if (b0 === 6) {
 					state.x += stack[0] ?? 0
 					segments.push({ command: 'L', x: state.x, y: state.y })
-					stack = []
+					stack.length = 0
 				} else if (b0 === 7) {
 					state.y += stack[0] ?? 0
 					segments.push({ command: 'L', x: state.x, y: state.y })
-					stack = []
+					stack.length = 0
 				} else if (b0 === 8) {
 					const x1 = state.x + (stack[0] ?? 0)
 					const y1 = state.y + (stack[1] ?? 0)
@@ -584,7 +600,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					segments.push({ command: 'C', x1, y1, x2, y2, x: x3, y: y3 })
 					state.x = x3
 					state.y = y3
-					stack = []
+					stack.length = 0
 				} else if (b0 === 30) {
 					const x1 = state.x
 					const y1 = state.y + (stack[0] ?? 0)
@@ -595,7 +611,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					segments.push({ command: 'C', x1, y1, x2, y2, x: x3, y: y3 })
 					state.x = x3
 					state.y = y3
-					stack = []
+					stack.length = 0
 				} else if (b0 === 31) {
 					const x1 = state.x + (stack[0] ?? 0)
 					const y1 = state.y
@@ -606,9 +622,9 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 					segments.push({ command: 'C', x1, y1, x2, y2, x: x3, y: y3 })
 					state.x = x3
 					state.y = y3
-					stack = []
+					stack.length = 0
 				} else {
-					stack = []
+					stack.length = 0
 				}
 			}
 		}
@@ -622,7 +638,8 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 		const psStack: number[] = []
 		const segments: PDFOutlineSegment[] = []
 		const state = { x: 0, y: 0, open: false }
-		this.#execType1Slice(font, bytes, [], psStack, segments, state, 0)
+		const budget = { steps: 0 }
+		this.#execType1Slice(font, bytes, [], psStack, segments, state, budget, 0)
 		const [a, b, c, d, e, f] = font.fontMatrix
 		return segments.map((seg) => {
 			if (seg.command === 'Z') return seg

@@ -56,6 +56,13 @@ describe('executePDFJob', () => {
 		expect(outcome.png.slice(0, 4)).toEqual(Uint8Array.of(137, 80, 78, 71))
 		expect(outcome.png.buffer.byteLength).toBe(outcome.png.byteLength)
 		expect(collectPDFJobBuffers(outcome)).toEqual([outcome.png.buffer])
+		// Oversized PNG job resolves cleanly as a LIMIT PDFJobRefusal instead of throwing RangeError.
+		const refused = await executePDFJob(
+			{ operation: 'png', source, index: 0, render: { width: 30_000, height: 30_000 } },
+			bytes,
+		)
+		expect(refused).toMatchObject({ operation: 'png', code: 'LIMIT' })
+		expect(isPDFJobRefusal(refused)).toBe(true)
 	})
 
 	it('scans the JPEG of a scanned page and answers undefined for a vector page', async () => {

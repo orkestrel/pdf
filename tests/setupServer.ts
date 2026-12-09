@@ -1,4 +1,5 @@
 import type { Server } from 'node:http'
+import type { PDFFileHandleInterface } from '@src/server'
 import type { PDFFixtureObject } from './setup.js'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
@@ -103,4 +104,34 @@ export async function startRangeFixtureServer(bytes: Uint8Array): Promise<RangeF
 			})
 		},
 	}
+}
+
+function createShortReader(
+	target: PDFFileHandleInterface,
+	maxBytes: number,
+	onRead?: (position: number) => void,
+) {
+	return (
+		buffer: NodeJS.ArrayBufferView,
+		offset?: number | null,
+		length?: number | null,
+		position?: number | null,
+	) => {
+		if (typeof position === 'number') onRead?.(position)
+		const capped = typeof length === 'number' ? Math.min(length, maxBytes) : length
+		return target.read(buffer, offset, capped, position)
+	}
+}
+
+export function wrapShortReadHandle(
+	handle: PDFFileHandleInterface,
+	maxBytes: number,
+	onRead?: (position: number) => void,
+): PDFFileHandleInterface {
+	const reader = createShortReader(handle, maxBytes, onRead)
+	return new Proxy(handle, {
+		get(target, property, receiver): unknown {
+			return property === 'read' ? reader : Reflect.get(target, property, receiver)
+		},
+	})
 }

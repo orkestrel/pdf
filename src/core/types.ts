@@ -416,6 +416,8 @@ export interface PDFPageInterface {
 	readonly dictionary: PDFDictionary
 	/** Holds the owning PDF document used to resolve indirect resources and streams. */
 	readonly document: PDFDocumentInterface
+	/** Holds the document safety caps applied to this page, when provided. */
+	readonly limits?: PDFLimitPolicy
 	/**
 	 * Resolves the page's effective `/Resources` dictionary, inheriting from `/Pages` ancestors.
 	 *
@@ -829,6 +831,16 @@ export interface PDFScanState {
 	readonly numbers: readonly number[]
 	/** Holds the last name operand read since the last operator, or `undefined`. */
 	readonly last: string | undefined
+	/** Holds whether a blocking path-painting or visible text-showing operator appeared. */
+	readonly blocked?: boolean
+	/** Holds the active text rendering mode (`Tr`), defaulting to `0`. */
+	readonly renderMode?: number
+	/** Holds the text rendering modes saved by `q` and not yet restored by `Q`. */
+	readonly modeStack?: readonly number[]
+	/** Holds whether a clipping operator (`W` or `W*`) appeared. */
+	readonly clipped?: boolean
+	/** Holds the `/ExtGState` resource names applied by `gs` operators. */
+	readonly extGStates?: readonly string[]
 }
 
 /**
@@ -978,8 +990,10 @@ export interface PDFImageMask {
 	readonly height: number
 	/** Holds one 8-bit alpha sample per mask pixel, row-major. */
 	readonly samples: Uint8Array
-	/** If `true`, any non-zero sample is fully opaque; if `false` or absent, the sample is the alpha. */
+	/** If `true`, sample `0` is opaque (`255`) and any non-zero sample is transparent (`0`), matching PDF explicit `/Mask` polarity; if `false` or absent, the sample is the alpha. */
 	readonly binary?: boolean
+	/** Holds optional `/Matte` pre-blending color components in the parent image's color space (`0..1`) to un-premultiply. */
+	readonly matte?: readonly number[]
 }
 
 /**
@@ -1403,6 +1417,8 @@ export interface PDFTextRun {
 	readonly size: number
 	/** If `true`, the text paints nothing (invisible rendering mode `3`); if `false`, it shows, clipping mode `7` included. */
 	readonly hidden: boolean
+	/** Holds extra character spacing (`Tc`) in page points applied after this glyph, when positive. */
+	readonly tracking?: number
 }
 
 /**

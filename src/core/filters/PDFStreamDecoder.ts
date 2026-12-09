@@ -70,23 +70,37 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 			}
 			return new Uint8Array(stream.raw)
 		}
+		if (filters.length > 8) {
+			throw new PDFError(`PDF stream /Filter chain length ${filters.length} exceeds limit of 8.`, {
+				code: 'LIMIT',
+				context: { filters: filters.length, limit: 8 },
+			})
+		}
 		const rawParameters = stream.dictionary.get('DecodeParms')
 		const parameterList: readonly PDFObject[] = isArray(rawParameters)
 			? rawParameters
 			: rawParameters !== undefined
 				? [rawParameters]
 				: []
-		return filters.reduce<Uint8Array<ArrayBuffer>>(
-			(data, filter, index) => this.#applyFilter(data, filter, parameterList[index]),
-			new Uint8Array(stream.raw),
-		)
+		const pipelineLimit = this.#computeStreamLimit(stream.raw.length)
+		const firstFilter = filters[0]
+		if (firstFilter === undefined) return new Uint8Array(stream.raw)
+		let current = this.#applyFilter(stream.raw, firstFilter, parameterList[0], pipelineLimit)
+		for (let index = 1; index < filters.length; index += 1) {
+			const filter = filters[index]
+			if (filter !== undefined) {
+				current = this.#applyFilter(current, filter, parameterList[index], pipelineLimit)
+			}
+		}
+		return current
 	}
 
 	// Applies one `/Filter` stage and its `/DecodeParms` predictor to the bytes of the previous stage.
 	#applyFilter(
-		data: Uint8Array<ArrayBuffer>,
+		data: Uint8Array,
 		filter: PDFObject,
 		rawParameters: PDFObject | undefined,
+		limit: number,
 	): Uint8Array<ArrayBuffer> {
 		if (!isPDFName(filter)) {
 			throw new PDFError('PDF stream /Filter entry must be a name.', { code: 'FORMAT' })
@@ -94,13 +108,16 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 		const parameters = readPDFDecodePolicy(rawParameters)
 		const name = filter.value
 		if (name === 'FlateDecode' || name === 'Fl') {
-			return this.#applyPredictor(this.#decodeFlate(data), parameters)
+			return this.#applyPredictor(this.#decodeFlate(data, limit), parameters)
 		}
 		if (name === 'LZWDecode' || name === 'LZW') {
-			return this.#applyPredictor(this.#decodeLZW(data, parameters?.earlyChange ?? 1), parameters)
+			return this.#applyPredictor(
+				this.#decodeLZW(data, parameters?.earlyChange ?? 1, limit),
+				parameters,
+			)
 		}
-		if (name === 'ASCIIHexDecode' || name === 'AHx') return this.#decodeASCIIHex(data)
-		if (name === 'ASCII85Decode' || name === 'A85') return this.#decodeASCII85(data)
+		if (name === 'ASCIIHexDecode' || name === 'AHx') return this.#decodeASCIIHex(data, limit)
+		if (name === 'ASCII85Decode' || name === 'A85') return this.#decodeASCII85(data, limit)
 		throw new PDFError(`Unsupported PDF stream filter /${name}.`, {
 			code: 'UNSUPPORTED',
 			context: { filter: name },
@@ -114,7 +131,7 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 	}
 
 	// Validates the RFC 1950 zlib header and inflates the stream through `@orkestrel/image` under caps.
-	#decodeFlate(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+	#decodeFlate(bytes: Uint8Array, limit: number): Uint8Array<ArrayBuffer> {
 		const method = bytes[0] ?? 0
 		const flags = bytes[1] ?? 0
 		if (
@@ -129,7 +146,6 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 				{ code: 'FORMAT', context: { method, flags, length: bytes.length } },
 			)
 		}
-		const limit = this.#computeStreamLimit(bytes.length)
 		try {
 			return createInflateDecoder(bytes, { limit, checksum: false }).decompress()
 		} catch (error) {
@@ -145,8 +161,7 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 	}
 
 	// Decodes a PDF `ASCIIHexDecode` byte stream up to its `>` marker under configured limits.
-	#decodeASCIIHex(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
-		const limit = this.#computeStreamLimit(bytes.length)
+	#decodeASCIIHex(bytes: Uint8Array, limit: number): Uint8Array<ArrayBuffer> {
 		const nibbles: number[] = []
 		for (let index = 0; index < bytes.length; index += 1) {
 			const b = bytes[index] ?? 0
@@ -176,8 +191,7 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 	}
 
 	// Decodes a PDF `ASCII85Decode` byte stream up to its `~>` marker under configured limits.
-	#decodeASCII85(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
-		const limit = this.#computeStreamLimit(bytes.length)
+	#decodeASCII85(bytes: Uint8Array, limit: number): Uint8Array<ArrayBuffer> {
 		const out: number[] = []
 		// Appends every base-85 digit read; a full group of five closes whenever the count reaches a multiple of five.
 		const digits: number[] = []
@@ -275,7 +289,7 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 	}
 
 	// Decodes a PDF/TIFF `LZWDecode` byte stream supporting `EarlyChange` `0` and `1` under limits.
-	#decodeLZW(bytes: Uint8Array, earlyChange: number): Uint8Array<ArrayBuffer> {
+	#decodeLZW(bytes: Uint8Array, earlyChange: number, limit: number): Uint8Array<ArrayBuffer> {
 		if (earlyChange !== 0 && earlyChange !== 1) {
 			throw new PDFError(`Invalid LZW EarlyChange parameter ${String(earlyChange)}.`, {
 				code: 'FORMAT',
@@ -283,7 +297,6 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 			})
 		}
 		if (bytes.length === 0) return new Uint8Array(0)
-		const limit = this.#computeStreamLimit(bytes.length)
 		const prefix = new Int32Array(4096)
 		const suffix = new Uint8Array(4096)
 		const lengths = new Uint16Array(4096)
@@ -354,7 +367,7 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 				nextCode += 1
 			}
 			prevCode = code
-			if (codeBits < 12 && nextCode === (1 << codeBits) - 1 - earlyChange) {
+			if (codeBits < 12 && nextCode === (1 << codeBits) - earlyChange) {
 				codeBits += 1
 			}
 		}

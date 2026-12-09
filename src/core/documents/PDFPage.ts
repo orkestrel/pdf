@@ -105,6 +105,11 @@ export class PDFPage implements PDFPageInterface {
 		return this.#document
 	}
 
+	/** Holds the document safety caps applied to this page. */
+	get limits(): PDFLimitPolicy {
+		return this.#limits
+	}
+
 	/**
 	 * Resolves the page's effective `/Resources` dictionary, falling back to inherited `/Pages` resources.
 	 *

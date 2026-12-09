@@ -1,19 +1,22 @@
 import type {
 	PDFAnalysisState,
+	PDFContentStep,
 	PDFDictionary,
 	PDFDocumentInterface,
+	PDFObject,
 	PDFPageAnalysis,
 	PDFPageAnalyzerInterface,
 	PDFPageAnalyzerOptions,
 	PDFPageInterface,
 	PDFPageMark,
 	PDFPageProfile,
+	PDFResolvedFont,
 	PDFResourceBundle,
+	PDFStream,
 	PDFTextLayoutOptions,
 	PDFTextPage,
 } from '../types.js'
 import { PDF_FORM_DEPTH_LIMIT, PDF_TEXT_INITIAL } from '../constants.js'
-import { PDFFontProgram } from '../fonts/PDFFontProgram.js'
 import {
 	advancePDFAnalysis,
 	applyPDFFormMatrix,
@@ -24,11 +27,11 @@ import {
 	computePDFPageTransform,
 	groupPDFContentTokens,
 	readPDFContentTokens,
+	readPDFFont,
 	readPDFObject,
-	readPDFResources,
 	resolvePDFTextLayout,
 } from '../helpers.js'
-import { isPDFDictionary } from '../validators.js'
+import { isPDFDictionary, isPDFStream } from '../validators.js'
 
 /**
  * Extracts a page's text in geometric reading order and profiles what the page draws.
@@ -50,7 +53,16 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 	readonly #page: PDFPageInterface
 	readonly #document: PDFDocumentInterface
 	readonly #layout: Required<PDFTextLayoutOptions>
-	readonly #bundles = new WeakMap<PDFDictionary, Promise<PDFResourceBundle>>()
+	readonly #fontCaches = new WeakMap<PDFDictionary, Map<string, PDFResolvedFont>>()
+	readonly #xobjectCaches = new WeakMap<PDFDictionary, Map<string, PDFStream | null>>()
+	readonly #formCache = new WeakMap<
+		PDFStream,
+		{
+			readonly steps: readonly PDFContentStep[]
+			readonly matrix: PDFObject
+			readonly own: PDFObject
+		}
+	>()
 	#pass: Promise<PDFPageAnalysis> | undefined = undefined
 
 	/**
@@ -118,13 +130,14 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 			text: PDF_TEXT_INITIAL,
 			marks: [],
 		}
-		const marks = await this.#interpretStream(content, resources, start, 0, signal)
+		const steps = groupPDFContentTokens(readPDFContentTokens(content))
+		const marks = await this.#interpretSteps(steps, resources, start, 0, signal)
 		return computePDFPageAnalysis(marks, page.width, page.height)
 	}
 
-	// Interprets one content stream and the form XObjects it invokes into marks.
-	async #interpretStream(
-		bytes: Uint8Array,
+	// Interprets parsed content steps and the form XObjects they invoke into marks, fetching only referenced fonts and XObjects.
+	async #interpretSteps(
+		steps: readonly PDFContentStep[],
 		resources: PDFDictionary | undefined,
 		start: PDFAnalysisState,
 		depth: number,
@@ -132,31 +145,27 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 	): Promise<readonly PDFPageMark[]> {
 		if (depth > PDF_FORM_DEPTH_LIMIT) return []
 		checkPDFSignal(signal, 'Analyzing PDF page content')
-		const bundle = await this.#resolveResources(resources, signal)
-		const states: PDFAnalysisState[] = []
-		for (const step of groupPDFContentTokens(readPDFContentTokens(bytes))) {
-			states.push(advancePDFAnalysis(states.at(-1) ?? start, step, bundle))
+		const bundle = await this.#resolveReferencedResources(resources, steps, signal)
+		const collected: PDFPageMark[] = []
+		let current = start
+		for (let idx = 0; idx < steps.length; idx += 1) {
+			if ((idx & 1023) === 1023) checkPDFSignal(signal, 'Analyzing PDF page content')
+			const step = steps[idx]
+			if (step === undefined) continue
+			current = advancePDFAnalysis(current, step, bundle)
+			for (const mark of current.marks) collected.push(mark)
 		}
 		// Each mark is followed by the marks of the form it invokes, which keeps content stream order.
 		const ordered: Array<readonly PDFPageMark[]> = []
-		for (const mark of states.flatMap((state) => state.marks)) {
+		for (const mark of collected) {
 			ordered.push([mark])
 			if (mark.category !== 'form') continue
-			const matrix = await readPDFObject(
-				this.#document,
-				mark.stream.dictionary.get('Matrix'),
-				signal,
-			)
-			const own = await readPDFObject(
-				this.#document,
-				mark.stream.dictionary.get('Resources'),
-				signal,
-			)
+			const form = await this.#readForm(mark.stream, signal)
 			ordered.push(
-				await this.#interpretStream(
-					this.#document.decode(mark.stream),
-					isPDFDictionary(own) ? own : resources,
-					{ ctm: applyPDFFormMatrix(mark.ctm, matrix), stack: [], text: mark.text, marks: [] },
+				await this.#interpretSteps(
+					form.steps,
+					isPDFDictionary(form.own) ? form.own : resources,
+					{ ctm: applyPDFFormMatrix(mark.ctm, form.matrix), stack: [], text: mark.text, marks: [] },
 					depth + 1,
 					signal,
 				),
@@ -165,20 +174,80 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 		return ordered.flat()
 	}
 
-	// Reads a resource dictionary once per pass, so repeated forms reuse its fonts and images.
-	#resolveResources(
+	// Decodes, tokenizes, and caches a Form XObject stream along with its `/Matrix` and `/Resources` once per pass.
+	async #readForm(
+		stream: PDFStream,
+		signal: AbortSignal | undefined,
+	): Promise<{
+		readonly steps: readonly PDFContentStep[]
+		readonly matrix: PDFObject
+		readonly own: PDFObject
+	}> {
+		const cached = this.#formCache.get(stream)
+		if (cached !== undefined) return cached
+		const matrix = await readPDFObject(this.#document, stream.dictionary.get('Matrix'), signal)
+		const own = await readPDFObject(this.#document, stream.dictionary.get('Resources'), signal)
+		const steps = groupPDFContentTokens(readPDFContentTokens(this.#document.decode(stream)))
+		const entry = { steps, matrix, own }
+		this.#formCache.set(stream, entry)
+		return entry
+	}
+
+	// Resolves only the `/Font` (without embedded font programs) and `/XObject` entries referenced by `steps`.
+	async #resolveReferencedResources(
 		resources: PDFDictionary | undefined,
+		steps: readonly PDFContentStep[],
 		signal: AbortSignal | undefined,
 	): Promise<PDFResourceBundle> {
-		const cached = resources === undefined ? undefined : this.#bundles.get(resources)
-		if (cached !== undefined) return cached
-		const bundle = readPDFResources(
-			this.#document,
-			resources,
-			(bytes) => new PDFFontProgram(bytes),
-			signal,
-		)
-		if (resources !== undefined) this.#bundles.set(resources, bundle)
-		return bundle
+		if (resources === undefined) {
+			return { fonts: new Map(), xobjects: new Map(), states: new Map(), spaces: new Map() }
+		}
+		const usedFonts = new Set<string>()
+		const usedXObjects = new Set<string>()
+		for (const step of steps) {
+			if (step.token.category !== 'operator') continue
+			const op = step.token.value
+			if (op === 'Tf' && step.operands.length >= 2) {
+				const fontTok = step.operands.at(-2)
+				if (fontTok?.category === 'name') usedFonts.add(fontTok.value)
+			} else if (op === 'Do' && step.operands.length >= 1) {
+				const nameTok = step.operands.at(-1)
+				if (nameTok?.category === 'name') usedXObjects.add(nameTok.value)
+			}
+		}
+		const existingFonts = this.#fontCaches.get(resources)
+		const fontCache = existingFonts ?? new Map<string, PDFResolvedFont>()
+		if (existingFonts === undefined) this.#fontCaches.set(resources, fontCache)
+		const missingFonts = [...usedFonts].filter((name) => !fontCache.has(name))
+		if (missingFonts.length > 0) {
+			const fontDict = await readPDFObject(this.#document, resources.get('Font'), signal)
+			if (isPDFDictionary(fontDict)) {
+				for (const name of missingFonts) {
+					const entry = await readPDFObject(this.#document, fontDict.get(name), signal)
+					if (isPDFDictionary(entry)) {
+						fontCache.set(name, await readPDFFont(this.#document, entry, undefined, signal))
+					}
+				}
+			}
+		}
+		const existingXObjs = this.#xobjectCaches.get(resources)
+		const xobjCache = existingXObjs ?? new Map<string, PDFStream | null>()
+		if (existingXObjs === undefined) this.#xobjectCaches.set(resources, xobjCache)
+		const missingXObjs = [...usedXObjects].filter((name) => !xobjCache.has(name))
+		if (missingXObjs.length > 0) {
+			const xobjDict = await readPDFObject(this.#document, resources.get('XObject'), signal)
+			if (isPDFDictionary(xobjDict)) {
+				for (const name of missingXObjs) {
+					const entry = await readPDFObject(this.#document, xobjDict.get(name), signal)
+					xobjCache.set(name, isPDFStream(entry) ? entry : null)
+				}
+			}
+		}
+		const xobjects = new Map<string, PDFStream>()
+		for (const name of usedXObjects) {
+			const stream = xobjCache.get(name)
+			if (stream !== undefined && stream !== null) xobjects.set(name, stream)
+		}
+		return { fonts: fontCache, xobjects, states: new Map(), spaces: new Map() }
 	}
 }

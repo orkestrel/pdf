@@ -36,8 +36,10 @@ export class PDFHTTPSource implements PDFSourceInterface {
 	readonly #url: string
 	readonly #size: number
 	readonly #piece: number
+	readonly #blockSize: number
 	readonly #headers: Readonly<Record<string, string>> | undefined
 	readonly #fetch: typeof fetch
+	readonly #blocks = new Map<number, Uint8Array<ArrayBuffer>>()
 
 	/**
 	 * Creates an HTTP byte-range source over a PDF of known `size`.
@@ -65,6 +67,7 @@ export class PDFHTTPSource implements PDFSourceInterface {
 		this.#url = String(url)
 		this.#size = size
 		this.#piece = piece
+		this.#blockSize = Math.min(piece, 65_536)
 		this.#headers = headers === undefined ? undefined : Object.freeze({ ...headers })
 		this.#fetch = fetch
 	}
@@ -90,12 +93,59 @@ export class PDFHTTPSource implements PDFSourceInterface {
 		checkPDFRead(offset, length, this.#size)
 		checkPDFSignal(signal, 'The read')
 		if (length === 0) return new Uint8Array(0)
+		if (length <= this.#blockSize) return this.#readCached(offset, length, signal)
 		if (length <= this.#piece) return this.#readRange(offset, length, signal)
 		const bytes = new Uint8Array(length)
 		for (const [first, size] of computePDFPieces(offset, length, this.#piece)) {
 			bytes.set(await this.#readRange(first, size, signal), first - offset)
 		}
 		return bytes
+	}
+
+	// Serves a small read from the bounded read-ahead block cache, spanning at most two aligned blocks.
+	async #readCached(
+		offset: number,
+		length: number,
+		signal: AbortSignal | undefined,
+	): Promise<Uint8Array<ArrayBuffer>> {
+		const blockSize = this.#blockSize
+		const firstBlock = Math.floor(offset / blockSize)
+		const lastBlock = Math.floor((offset + length - 1) / blockSize)
+		if (firstBlock === lastBlock) {
+			const block = await this.#readBlock(firstBlock, signal)
+			const start = offset - firstBlock * blockSize
+			return block.slice(start, start + length)
+		}
+		const out = new Uint8Array(length)
+		const left = await this.#readBlock(firstBlock, signal)
+		const leftStart = offset - firstBlock * blockSize
+		const leftLen = left.length - leftStart
+		out.set(left.subarray(leftStart), 0)
+		const right = await this.#readBlock(lastBlock, signal)
+		out.set(right.subarray(0, length - leftLen), leftLen)
+		return out
+	}
+
+	// Reads and caches one aligned read-ahead block in LRU order up to 16 blocks.
+	async #readBlock(
+		blockIndex: number,
+		signal: AbortSignal | undefined,
+	): Promise<Uint8Array<ArrayBuffer>> {
+		const cached = this.#blocks.get(blockIndex)
+		if (cached !== undefined) {
+			this.#blocks.delete(blockIndex)
+			this.#blocks.set(blockIndex, cached)
+			return cached
+		}
+		const start = blockIndex * this.#blockSize
+		const length = Math.min(this.#blockSize, this.#size - start)
+		const block = await this.#readRange(start, length, signal)
+		if (this.#blocks.size >= 16) {
+			const oldest = this.#blocks.keys().next().value
+			if (oldest !== undefined) this.#blocks.delete(oldest)
+		}
+		this.#blocks.set(blockIndex, block)
+		return block
 	}
 
 	// Sends one byte-range request and enforces exact 206 Content-Range and body length.
