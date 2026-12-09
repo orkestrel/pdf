@@ -692,6 +692,16 @@ export function buildMinimalGrayJPEG(): Uint8Array<ArrayBuffer> {
 	)
 }
 
+function paethPredictor(a: number, b: number, c: number): number {
+	const p = a + b - c
+	const pa = Math.abs(p - a)
+	const pb = Math.abs(p - b)
+	const pc = Math.abs(p - c)
+	if (pa <= pb && pa <= pc) return a
+	if (pb <= pc) return b
+	return c
+}
+
 export function decodeRGB24PNGForTest(png: Uint8Array): {
 	readonly width: number
 	readonly height: number
@@ -740,10 +750,47 @@ export function decodeRGB24PNGForTest(png: Uint8Array): {
 		dictionary: new Map([['Filter', { category: 'name', value: 'FlateDecode' }]]),
 		raw: new Uint8Array(joinPDFBytes(idatParts)),
 	})
-	const stride = width * 3
+	const bpp = 3
+	const stride = width * bpp
 	const pixels = new Uint8Array(height * stride)
 	for (let y = 0; y < height; y += 1) {
-		pixels.set(raw.subarray(y * (1 + stride) + 1, (y + 1) * (1 + stride)), y * stride)
+		const rowOffset = y * (1 + stride)
+		const filter = raw[rowOffset] ?? 255
+		const srcOffset = rowOffset + 1
+		const dstOffset = y * stride
+		const prevOffset = (y - 1) * stride
+		if (filter === 0) {
+			pixels.set(raw.subarray(srcOffset, srcOffset + stride), dstOffset)
+		} else if (filter === 1) {
+			for (let i = 0; i < stride; i += 1) {
+				const rawByte = raw[srcOffset + i] ?? 0
+				const left = i >= bpp ? (pixels[dstOffset + i - bpp] ?? 0) : 0
+				pixels[dstOffset + i] = (rawByte + left) & 0xff
+			}
+		} else if (filter === 2) {
+			for (let i = 0; i < stride; i += 1) {
+				const rawByte = raw[srcOffset + i] ?? 0
+				const up = y > 0 ? (pixels[prevOffset + i] ?? 0) : 0
+				pixels[dstOffset + i] = (rawByte + up) & 0xff
+			}
+		} else if (filter === 3) {
+			for (let i = 0; i < stride; i += 1) {
+				const rawByte = raw[srcOffset + i] ?? 0
+				const left = i >= bpp ? (pixels[dstOffset + i - bpp] ?? 0) : 0
+				const up = y > 0 ? (pixels[prevOffset + i] ?? 0) : 0
+				pixels[dstOffset + i] = (rawByte + ((left + up) >>> 1)) & 0xff
+			}
+		} else if (filter === 4) {
+			for (let i = 0; i < stride; i += 1) {
+				const rawByte = raw[srcOffset + i] ?? 0
+				const left = i >= bpp ? (pixels[dstOffset + i - bpp] ?? 0) : 0
+				const up = y > 0 ? (pixels[prevOffset + i] ?? 0) : 0
+				const upLeft = y > 0 && i >= bpp ? (pixels[prevOffset + i - bpp] ?? 0) : 0
+				pixels[dstOffset + i] = (rawByte + paethPredictor(left, up, upLeft)) & 0xff
+			}
+		} else {
+			throw new Error(`Unsupported PNG filter type ${filter}`)
+		}
 	}
 	return { width, height, pixels }
 }

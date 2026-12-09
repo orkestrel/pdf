@@ -141,7 +141,9 @@ describe('PDFPageRenderer', () => {
 		expect(raster.peak).toBeLessThanOrEqual((640 * 640 * 3) / 10)
 		expect(raster.pixels.slice(0, 3)).toStrictEqual(Uint8Array.of(255, 255, 255))
 		expect(raster.pixels[(320 * 640 + 320) * 3]).toBe(0)
-		expect(decodeRGB24PNGForTest(await raster.png()).pixels).toStrictEqual(raster.pixels)
+		const decoded = decodeRGB24PNGForTest(await raster.png())
+		expect(decoded.pixels.length).toBe(raster.pixels.length)
+		expect(decoded.pixels.findIndex((value, index) => value !== raster.pixels[index])).toBe(-1)
 	})
 
 	it('strokes dashed lines with gaps and survives a 50 000 element dash array with a huge phase', async () => {
