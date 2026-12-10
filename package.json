@@ -1,6 +1,6 @@
 {
 	"name": "@orkestrel/pdf",
-	"version": "0.0.6",
+	"version": "0.0.7",
 	"description": "A bounded-memory PDF reader, rasterizer, and text extractor: random-access byte sources, a lazy random-access parser, strip-by-strip RGB24 rendering with a PNG encoder, reading-order text, and pooled worker jobs, in pure TypeScript for Node and the browser.",
 	"keywords": [
 		"browser",
