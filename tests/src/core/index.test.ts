@@ -95,6 +95,8 @@ describe('src core entry', () => {
 				'PDF_JOB_REFUSAL_CODES',
 				'isPDFByteArray',
 				'isPDFScannedImage',
+				'isPDFScannedJPEG',
+				'isPDFScanResult',
 				'isPDFTextPage',
 				'isPDFPageProfile',
 				'isPDFJobSource',

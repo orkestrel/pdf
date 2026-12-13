@@ -2584,6 +2584,13 @@ describe('collectPDFJobBuffers', () => {
 			collectPDFJobBuffers({
 				operation: 'scan',
 				index: 0,
+				image: { format: 'jpeg', width: 1, height: 1, jpeg },
+			}),
+		).toEqual([jpeg.buffer])
+		expect(
+			collectPDFJobBuffers({
+				operation: 'scan',
+				index: 0,
 				image: { format: 'raw', width: 1, height: 1, pixels },
 			}),
 		).toEqual([pixels.buffer])
@@ -3110,6 +3117,39 @@ describe('readPDFContentArray, readPDFInlineImage, and readPDFContentTokens', ()
 		const deep = `${'['.repeat(200_000)}${']'.repeat(200_000)}`
 		expect(readPDFContentArray(encodeASCIIBytes(deep), 0)).toBeUndefined()
 		expect(readPDFContentTokens(encodeASCIIBytes(`${deep} 1 g`))).toHaveLength(0)
+	})
+
+	it('parses signed integers, decimals, long digits, non-numeric operators, and varied operator lengths', () => {
+		const stream =
+			'0 -0 +42 -17 .5 5. +.25 -.75 123456789012345678 + - . +. -. 1..2 1e5 q cm BDC true false endobj longoperator >> ]'
+		const tokens = readPDFContentTokens(encodeASCIIBytes(stream))
+		expect(tokens).toStrictEqual([
+			{ category: 'number', value: 0 },
+			{ category: 'number', value: -0 },
+			{ category: 'number', value: 42 },
+			{ category: 'number', value: -17 },
+			{ category: 'number', value: 0.5 },
+			{ category: 'number', value: 5 },
+			{ category: 'number', value: 0.25 },
+			{ category: 'number', value: -0.75 },
+			{ category: 'number', value: 123456789012345680 },
+			{ category: 'operator', value: '+' },
+			{ category: 'operator', value: '-' },
+			{ category: 'operator', value: '.' },
+			{ category: 'operator', value: '+.' },
+			{ category: 'operator', value: '-.' },
+			{ category: 'operator', value: '1..2' },
+			{ category: 'operator', value: '1e5' },
+			{ category: 'operator', value: 'q' },
+			{ category: 'operator', value: 'cm' },
+			{ category: 'operator', value: 'BDC' },
+			{ category: 'operator', value: 'true' },
+			{ category: 'operator', value: 'false' },
+			{ category: 'operator', value: 'endobj' },
+			{ category: 'operator', value: 'longoperator' },
+			{ category: 'operator', value: '>>' },
+			{ category: 'operator', value: ']' },
+		])
 	})
 })
 

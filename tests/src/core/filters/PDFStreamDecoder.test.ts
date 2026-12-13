@@ -1,8 +1,16 @@
 import type { PDFObject, PDFStream } from '@src/core'
-import { isPDFError, PDF_DEFAULT_LIMIT_POLICY, PDFStreamDecoder } from '@src/core'
+import {
+	createPDFDocument,
+	isPDFError,
+	PDF_DEFAULT_LIMIT_POLICY,
+	PDFStreamDecoder,
+} from '@src/core'
+import { inflateNativeRaw } from '@orkestrel/image/server'
 import { describe, expect, it } from 'vitest'
 import {
+	buildClassicPDF,
 	buildFilteredStream,
+	buildPDFStreamObject,
 	captureThrown,
 	deflateZlibWeb,
 	encodeASCIIBytes,
@@ -233,5 +241,145 @@ describe('PDFStreamDecoder', () => {
 			raw: encodeASCIIBytes('41>'),
 		}
 		expect(captureThrown(() => decoder.decode(deepChain))).toMatchObject({ code: 'LIMIT' })
+	})
+
+	it('uses an injected inflate function with parity, zlib header checks, bomb limits, and non-function refusal', async () => {
+		expect(
+			captureThrown(
+				() =>
+					new PDFStreamDecoder({
+						limits: PDF_DEFAULT_LIMIT_POLICY.stream,
+						...JSON.parse('{"inflate":"not-a-function"}'),
+					}),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureThrown(
+				() =>
+					new PDFStreamDecoder({
+						limits: PDF_DEFAULT_LIMIT_POLICY.stream,
+						...Object.fromEntries([['limits', {}]]),
+					}),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+
+		const nativeDecoder = new PDFStreamDecoder({
+			limits: PDF_DEFAULT_LIMIT_POLICY.stream,
+			inflate: (bytes, limit) => inflateNativeRaw(bytes, { limit }),
+		})
+		const stored = Uint8Array.of(0x78, 0x01, 1, 2, 0, 0xfd, 0xff, 7, 9)
+		expect(nativeDecoder.decode(buildFilteredStream('FlateDecode', stored))).toStrictEqual(
+			decoder.decode(buildFilteredStream('FlateDecode', stored)),
+		)
+
+		const payload = encodeASCIIBytes('Native inflate parity '.repeat(128))
+		const compressed = await deflateZlibWeb(payload)
+		expect(nativeDecoder.decode(buildFilteredStream('FlateDecode', compressed))).toStrictEqual(
+			decoder.decode(buildFilteredStream('FlateDecode', compressed)),
+		)
+
+		// Invalid RFC 1950 header is still refused before calling the injected inflater.
+		const calls: number[] = []
+		const guardedDecoder = new PDFStreamDecoder({
+			limits: PDF_DEFAULT_LIMIT_POLICY.stream,
+			inflate: (bytes, limit) => {
+				calls.push(limit)
+				return inflateNativeRaw(bytes, { limit })
+			},
+		})
+		expect(
+			captureThrown(() =>
+				guardedDecoder.decode(
+					buildFilteredStream('FlateDecode', Uint8Array.of(0x88, 0x1c, 0x03, 0x00)),
+				),
+			),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(calls).toEqual([])
+
+		// Bomb expansion exceeds limit and maps ImageError LIMIT -> PDFError LIMIT.
+		const bomb = await deflateZlibWeb(new Uint8Array(512 * 1024))
+		const cappedNative = new PDFStreamDecoder({
+			limits: { ...PDF_DEFAULT_LIMIT_POLICY.stream, bytes: 32_768 },
+			inflate: (bytes, limit) => inflateNativeRaw(bytes, { limit }),
+		})
+		expect(
+			captureThrown(() => cappedNative.decode(buildFilteredStream('FlateDecode', bomb))),
+		).toMatchObject({
+			code: 'LIMIT',
+		})
+
+		// A custom inflater returning more than limit bytes is refused with LIMIT.
+		const overReturning = new PDFStreamDecoder({
+			limits: { bytes: 4, ratio: 10, floor: 4 },
+			inflate: () => new Uint8Array(8),
+		})
+		expect(
+			captureThrown(() => overReturning.decode(buildFilteredStream('FlateDecode', stored))),
+		).toMatchObject({ code: 'LIMIT' })
+
+		// A custom inflater returning non-byte values or throwing plain errors is refused with FORMAT.
+		const arrayReturning = new PDFStreamDecoder({
+			limits: PDF_DEFAULT_LIMIT_POLICY.stream,
+			...Object.fromEntries([['inflate', () => []]]),
+		})
+		const arrayErr = captureThrown(() =>
+			arrayReturning.decode(buildFilteredStream('FlateDecode', stored)),
+		)
+		expect(isPDFError(arrayErr)).toBe(true)
+		expect(arrayErr).toMatchObject({ code: 'FORMAT' })
+
+		const undefinedReturning = new PDFStreamDecoder({
+			limits: PDF_DEFAULT_LIMIT_POLICY.stream,
+			...Object.fromEntries([['inflate', () => undefined]]),
+		})
+		const undefinedErr = captureThrown(() =>
+			undefinedReturning.decode(buildFilteredStream('FlateDecode', stored)),
+		)
+		expect(isPDFError(undefinedErr)).toBe(true)
+		expect(undefinedErr).toMatchObject({ code: 'FORMAT' })
+
+		const throwingInflater = new PDFStreamDecoder({
+			limits: PDF_DEFAULT_LIMIT_POLICY.stream,
+			inflate: () => {
+				throw new Error('boom')
+			},
+		})
+		const thrownErr = captureThrown(() =>
+			throwingInflater.decode(buildFilteredStream('FlateDecode', stored)),
+		)
+		expect(isPDFError(thrownErr)).toBe(true)
+		expect(thrownErr).toMatchObject({
+			code: 'FORMAT',
+			cause: expect.objectContaining({ message: 'boom' }),
+		})
+	})
+
+	it('accepts stream.floor: 0 directly and through createPDFDocument FlateDecode resolution', async () => {
+		const payload = encodeASCIIBytes('Hello floor zero')
+		const compressed = await deflateZlibWeb(payload)
+		const floorZeroDecoder = new PDFStreamDecoder({
+			limits: { bytes: 1024, ratio: 10, floor: 0 },
+		})
+		expect(floorZeroDecoder.decode(buildFilteredStream('FlateDecode', compressed))).toStrictEqual(
+			payload,
+		)
+
+		const flatePdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>',
+					),
+				},
+				buildPDFStreamObject(4, '/Filter /FlateDecode', compressed),
+			],
+			1,
+		)
+		const doc = await createPDFDocument(flatePdf, { limits: { stream: { floor: 0 } } })
+		const page = await doc.page(0)
+		expect(await page.contents()).toStrictEqual(payload)
 	})
 })

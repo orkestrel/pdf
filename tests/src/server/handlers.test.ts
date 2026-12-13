@@ -4,7 +4,14 @@ import { createScratch } from '@orkestrel/test/server'
 import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { buildEncryptedPDF, buildSimpleBlankPDF } from '../../setup.js'
+import {
+	buildClassicPDF,
+	buildEncryptedPDF,
+	buildPDFStreamObject,
+	buildSimpleBlankPDF,
+	deflateZlibWeb,
+	encodeASCIIBytes,
+} from '../../setup.js'
 import { startRangeFixtureServer } from '../../setupServer.js'
 
 describe('executePDFNodeJob', () => {
@@ -92,6 +99,37 @@ describe('executePDFNodeJob', () => {
 		} finally {
 			await server.close()
 		}
+	})
+
+	it('decodes FlateDecode streams via native inflate in executePDFNodeJob', async () => {
+		const compressed = await deflateZlibWeb(
+			encodeASCIIBytes('BT /F1 18 Tf 72 700 Td (NATIVE-NODE-JOB) Tj ET'),
+		)
+		const flatePdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+					),
+				},
+				buildPDFStreamObject(4, '/Filter /FlateDecode', compressed),
+				{ id: 5, body: encodeASCIIBytes('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>') },
+			],
+			1,
+		)
+		const outcome = await executePDFNodeJob({
+			operation: 'text',
+			source: { via: 'bytes', bytes: flatePdf },
+			index: 0,
+		})
+		expect(outcome).toMatchObject({
+			operation: 'text',
+			index: 0,
+			text: { blocks: [{ lines: ['NATIVE-NODE-JOB'] }] },
+		})
 	})
 })
 

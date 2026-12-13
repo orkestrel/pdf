@@ -1252,4 +1252,344 @@ describe('PDFPageRenderer', () => {
 		const scan2 = await createPDFPageRenderer(await doc.page(2)).scan()
 		expect(scan2?.format).toBe('raw')
 	})
+
+	it('produces identical pixels from render() and strips() across partial trailing strips', async () => {
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'',
+					encodeASCIIBytes(
+						'0.2 0.6 0.9 rg\n10 10 80 80 re f\n0.9 0.1 0.2 RG\n4 w\n5 5 m 95 95 l S\n',
+					),
+				),
+			],
+			1,
+		)
+		const page = await (await createPDFDocument(pdf)).page(0)
+		const renderer = new PDFPageRenderer(page, { width: 50, height: 55, rows: 16 })
+		const rendered = await renderer.render()
+		const assembled = new Uint8Array(50 * 55 * 3)
+		for await (const strip of renderer.strips()) {
+			assembled.set(strip.pixels, strip.y * 50 * 3)
+		}
+		expect(rendered.pixels).toStrictEqual(assembled)
+	})
+
+	it('decodes 4-component YCCK (APP14 transform=2) baseline JPEG with exact ink inversion', async () => {
+		const baseCmyk = buildSolidBaselineJPEG([0, 128, 128, 0])
+		const ycck = new Uint8Array(baseCmyk.length + 16)
+		ycck.set(baseCmyk.subarray(0, 2), 0)
+		ycck.set(Uint8Array.of(0xff, 0xee, 0x00, 0x0e, 65, 100, 111, 98, 101, 0, 0, 100, 0, 0, 0, 2), 2)
+		ycck.set(baseCmyk.subarray(2), 18)
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode',
+					ycck,
+				),
+				buildPDFStreamObject(5, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im1 Do Q')),
+			],
+			1,
+		)
+		const page = await (await createPDFDocument(pdf)).page(0)
+		const raster = await createPDFPageRenderer(page, { width: 8, height: 8 }).render()
+		expect(Array.from(raster.pixels.subarray(0, 3))).toStrictEqual([0, 0, 0])
+	})
+
+	it('skips JPEG decoding on scan({ decoded: false }) for eligible JPEGs and preserves raw fallback', async () => {
+		const page0 = await (await createPDFDocument(SCAN_PDF)).page(0)
+		const skipped = await createPDFPageRenderer(page0).scan({ decoded: false })
+		expect(skipped?.format).toBe('jpeg')
+		expect(skipped !== undefined && 'pixels' in skipped).toBe(false)
+		expect(skipped?.width).toBe(8)
+		expect(skipped?.height).toBe(8)
+		expect(skipped?.format === 'jpeg' ? skipped.jpeg : undefined).toStrictEqual(SCAN_JPEG)
+
+		// A header-only 8x8 SOF0 JPEG without scan data passes scan({ decoded: false }) while decoded: true fails.
+		const headerOnlyJpeg = Uint8Array.of(
+			0xff,
+			0xd8,
+			0xff,
+			0xc0,
+			0x00,
+			0x0b,
+			0x08,
+			0x00,
+			0x08,
+			0x00,
+			0x08,
+			0x01,
+			0x01,
+			0x11,
+			0x00,
+			0xff,
+			0xd9,
+		)
+		const headerOnlyPdf = buildScannedPDF('DCTDecode', headerOnlyJpeg)
+		const headerOnlyPage = await (await createPDFDocument(headerOnlyPdf)).page(0)
+		const headerOnlySkipped = await createPDFPageRenderer(headerOnlyPage).scan({ decoded: false })
+		expect(headerOnlySkipped).toEqual({
+			format: 'jpeg',
+			width: 8,
+			height: 8,
+			jpeg: headerOnlyJpeg,
+		})
+		await expect(
+			createPDFPageRenderer(headerOnlyPage).scan({ decoded: true }),
+		).rejects.toMatchObject({
+			code: 'FORMAT',
+		})
+
+		// A JPEG missing its SOF frame header is rejected with FORMAT even when decoded is false.
+		const truncatedJpeg = Uint8Array.of(0xff, 0xd8, 0xff, 0xd9)
+		const truncatedPage = await (
+			await createPDFDocument(buildScannedPDF('DCTDecode', truncatedJpeg))
+		).page(0)
+		await expect(
+			createPDFPageRenderer(truncatedPage).scan({ decoded: false }),
+		).rejects.toMatchObject({
+			code: 'FORMAT',
+		})
+
+		// Non-direct images (rotated page) still render as raw pixels even when decoded is false.
+		const rotatedPage = await (await createPDFDocument(SCAN_PDF)).page(7)
+		const rotatedScan = await createPDFPageRenderer(rotatedPage).scan({ decoded: false })
+		expect(rotatedScan?.format).toBe('raw')
+		expect(rotatedScan !== undefined && 'pixels' in rotatedScan).toBe(true)
+
+		// Invalid scan options and aborted signals are refused with FORMAT and ABORT.
+		await expect(
+			createPDFPageRenderer(page0).scan(JSON.parse('{"decoded":"nope"}')),
+		).rejects.toMatchObject({ code: 'FORMAT' })
+		await expect(
+			createPDFPageRenderer(page0).scan({ decoded: false }, AbortSignal.abort()),
+		).rejects.toMatchObject({ code: 'ABORT' })
+	})
+
+	it('decodes multi-MCU CMYK JPEG with 10-bit Huffman codes, FF00 stuffing, DRI/RST, and rejects corrupt DHT/DQT', async () => {
+		const qTable = new Uint8Array(64).fill(8)
+		// DC table: 1-bit code 0 -> cat 0; 10-bit code 0b1000000000 -> cat 8. AC table: 1-bit code 0 -> EOB.
+		const dhtDC: readonly number[] = [
+			0xff, 0xc4, 0x00, 0x15, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 8,
+		]
+		const dhtAC: readonly number[] = [
+			0xff, 0xc4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		]
+		const jpeg = Uint8Array.of(
+			0xff,
+			0xd8,
+			0xff,
+			0xdb,
+			0x00,
+			0x43,
+			0x00,
+			...qTable,
+			// SOF0 16x8 CMYK (4 components, 1x1 sampling -> 2 MCUs across).
+			0xff,
+			0xc0,
+			0x00,
+			0x14,
+			0x08,
+			0x00,
+			0x08,
+			0x00,
+			0x10,
+			0x04,
+			1,
+			0x11,
+			0,
+			2,
+			0x11,
+			0,
+			3,
+			0x11,
+			0,
+			4,
+			0x11,
+			0,
+			0xff,
+			0xdd,
+			0x00,
+			0x04,
+			0x00,
+			0x01,
+			...dhtDC,
+			...dhtAC,
+			0xff,
+			0xda,
+			0x00,
+			0x0e,
+			0x04,
+			1,
+			0x00,
+			2,
+			0x00,
+			3,
+			0x00,
+			4,
+			0x00,
+			0x00,
+			0x3f,
+			0x00,
+			// MCU 0: C=128, M=128, Y=128, K=+255 (clamps to 255) -> 0x02, 0x00, 0xFF, 0x00 (stuffed), 0x7F.
+			0x02,
+			0x00,
+			0xff,
+			0x00,
+			0x7f,
+			0xff,
+			0xd0, // RST0
+			// MCU 1: C=128, M=128, Y=128, K=0 (diff=-128 -> mag 0x7F) -> 0x02, 0x00, 0x7F, 0x7F.
+			0x02,
+			0x00,
+			0x7f,
+			0x7f,
+			0xff,
+			0xd9,
+		)
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 8] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 16 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode',
+					jpeg,
+				),
+				buildPDFStreamObject(5, '', encodeASCIIBytes('q 16 0 0 8 0 0 cm /Im1 Do Q')),
+			],
+			1,
+		)
+		const page = await (await createPDFDocument(pdf)).page(0)
+		const raster = await createPDFPageRenderer(page, { width: 16, height: 8 }).render()
+		// Left MCU has K=255 -> black [0, 0, 0]; right MCU has C=M=Y=128, K=0 -> grey ~[127, 127, 127].
+		expect(Array.from(raster.pixels.subarray(0, 3))).toStrictEqual([0, 0, 0])
+		expect(raster.pixels[8 * 3]).toBeGreaterThan(100)
+
+		const badDHT = new Uint8Array(jpeg)
+		const dhtIndex = badDHT.indexOf(0xc4)
+		badDHT[dhtIndex + 2] = 0x00
+		badDHT[dhtIndex + 3] = 0x04 // Truncated DHT segment length.
+		const badDhtPage = await (await createPDFDocument(buildScannedPDF('DCTDecode', badDHT))).page(0)
+		await expect(
+			createPDFPageRenderer(badDhtPage, { width: 8, height: 8 }).render(),
+		).rejects.toMatchObject({
+			code: 'FORMAT',
+		})
+
+		const badDQT = new Uint8Array(jpeg)
+		const dqtIndex = badDQT.indexOf(0xdb)
+		badDQT[dqtIndex + 2] = 0x00
+		badDQT[dqtIndex + 3] = 0x05 // Short DQT segment length.
+		const badDqtPage = await (await createPDFDocument(buildScannedPDF('DCTDecode', badDQT))).page(0)
+		await expect(
+			createPDFPageRenderer(badDqtPage, { width: 8, height: 8 }).render(),
+		).rejects.toMatchObject({
+			code: 'FORMAT',
+		})
+	})
+
+	it('maintains render/strips parity with SMask image compositing and aborts mid-render', async () => {
+		// 2x2 red RGB pixels with diagonal 0 / 255 /SMask.
+		const rgb = Uint8Array.of(255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0)
+		const mask = Uint8Array.of(255, 0, 0, 255)
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 6 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 5 0 R',
+					rgb,
+				),
+				buildPDFStreamObject(
+					5,
+					'/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8',
+					mask,
+				),
+				buildPDFStreamObject(6, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im1 Do Q')),
+			],
+			1,
+		)
+		const page = await (await createPDFDocument(pdf)).page(0)
+		const renderer = new PDFPageRenderer(page, { width: 8, height: 8, rows: 2 })
+		const rendered = await renderer.render()
+		const assembled = new Uint8Array(8 * 8 * 3)
+		for await (const strip of renderer.strips()) {
+			assembled.set(strip.pixels, strip.y * 8 * 3)
+		}
+		expect(rendered.pixels).toStrictEqual(assembled)
+		expect(Array.from(rendered.pixels.subarray(0, 3))).toStrictEqual([255, 0, 0])
+		expect(Array.from(rendered.pixels.subarray(4 * 3, 4 * 3 + 3))).toStrictEqual([255, 255, 255])
+
+		const controller = new AbortController()
+		const seenStrips: number[] = []
+		await expect(async () => {
+			for await (const strip of renderer.strips(controller.signal)) {
+				seenStrips.push(strip.y)
+				controller.abort()
+			}
+		}).rejects.toMatchObject({ code: 'ABORT' })
+		expect(seenStrips).toEqual([0])
+	})
+
+	it('reads JPEG frame dimensions directly on scan({ decoded: false }) when XObject dimensions disagree', async () => {
+		const frameJpeg = buildSyntheticJPEGFrame(6, 4, 1)
+		const mismatchPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 6 4] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 99 /Height 77 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode',
+					frameJpeg,
+				),
+				buildPDFStreamObject(5, '', encodeASCIIBytes('q 6 0 0 4 0 0 cm /Im1 Do Q')),
+			],
+			1,
+		)
+		const page = await (await createPDFDocument(mismatchPdf)).page(0)
+		const skipped = await createPDFPageRenderer(page).scan({ decoded: false })
+		const decoded = await createPDFPageRenderer(page).scan({ decoded: true })
+		expect(skipped?.width).toBe(6)
+		expect(skipped?.height).toBe(4)
+		expect(decoded?.width).toBe(6)
+		expect(decoded?.height).toBe(4)
+	})
 })

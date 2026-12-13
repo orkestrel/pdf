@@ -2,12 +2,23 @@ import type { PDFJobOutcome } from '@src/core'
 import type { WebWorkerPort } from '@orkestrel/worker/browser'
 import type { PDFWebJob } from './types.js'
 import {
+	arePDFBytesEqual,
+	buildPDFSourceError,
 	checkPDFSignal,
+	checkPDFSourcePiece,
 	collectPDFJobBuffers,
+	createPDFDocument,
 	createPDFJobSource,
+	executePDFDocumentJob,
 	executePDFJob,
+	hashPDFBytes,
 	parsePDFJobRefusal,
+	PDF_PIECE_LIMIT,
+	PDF_WORKER_CACHE_LIMIT,
+	PDF_WORKER_HASH_LIMIT,
+	PDFDocumentCache,
 } from '@src/core'
+import { pickDefined } from '@orkestrel/contract'
 import { serveWebWorker } from '@orkestrel/worker/browser'
 import { createPDFBlobSource } from './factories.js'
 import { isPDFWebJob } from './validators.js'
@@ -57,9 +68,12 @@ export async function executePDFWebJob(
  * Registers the PDF job handler inside a module Web Worker, the worker-side half of {@link createPDFWebWorker}.
  *
  * @remarks
- * Each job opens its own document, and each reply transfers the buffers
- * {@link collectPDFJobBuffers} names instead of copying them. On a page's main thread, outside a
- * worker scope, it registers nothing unless a `port` is passed.
+ * Holds a bounded LRU {@link PDFDocumentCache} (`PDF_WORKER_CACHE_LIMIT` entries) for `bytes`
+ * sources and `Blob` sources within `PDF_WORKER_HASH_LIMIT` (keyed on full-content hashes and
+ * verified by exact byte comparison), delegating larger `Blob` and `url` sources directly so slice
+ * reads remain bounded. Each reply transfers the buffers {@link collectPDFJobBuffers} names instead
+ * of copying them. On a page's main thread, outside a worker scope, it registers nothing unless a
+ * `port` is passed.
  *
  * @param port - Optional message port to serve instead of the worker's global scope
  *
@@ -72,9 +86,57 @@ export async function executePDFWebJob(
  * ```
  */
 export function servePDFWebWorker(port?: WebWorkerPort): void {
+	const cache = new PDFDocumentCache(PDF_WORKER_CACHE_LIMIT)
 	serveWebWorker<PDFWebJob, PDFJobOutcome>({
 		input: isPDFWebJob,
-		handler: (job, { signal }) => executePDFWebJob(job, signal),
+		handler: async (job, { signal }) => {
+			const { operation, limits } = job
+			const jobSource = job.source
+			if (jobSource.via === 'url') {
+				return executePDFWebJob(job, signal)
+			}
+			try {
+				checkPDFSignal(signal, 'The browser PDF job')
+				const limitsKey = limits === undefined ? '' : JSON.stringify(limits)
+				if (jobSource.via === 'blob') {
+					const piece = jobSource.piece ?? PDF_PIECE_LIMIT
+					checkPDFSourcePiece(piece, 'A blob source')
+					if (jobSource.blob.size > PDF_WORKER_HASH_LIMIT) {
+						return await executePDFWebJob(job, signal)
+					}
+				}
+				const sourceBytes =
+					jobSource.via === 'blob'
+						? new Uint8Array(
+								await jobSource.blob.arrayBuffer().catch((error: unknown) => {
+									throw buildPDFSourceError(error, 'The Blob could not be read.', signal)
+								}),
+							)
+						: jobSource.bytes
+				const blobKeyPrefix =
+					jobSource.via === 'blob'
+						? `blob:${jobSource.blob.size}:${jobSource.blob.type}:${'name' in jobSource.blob && typeof jobSource.blob.name === 'string' ? jobSource.blob.name : ''}:${'lastModified' in jobSource.blob && typeof jobSource.blob.lastModified === 'number' ? jobSource.blob.lastModified : ''}:${jobSource.piece ?? PDF_PIECE_LIMIT}`
+						: `bytes:${sourceBytes.length}`
+				const key = `${blobKeyPrefix}:${hashPDFBytes(sourceBytes)}:${limitsKey}`
+				const lease = await cache.acquire(key, {
+					open: async () => {
+						const copiedBytes = new Uint8Array(sourceBytes)
+						const openedDoc = await createPDFDocument(copiedBytes, pickDefined({ limits, signal }))
+						return { document: openedDoc, bytes: copiedBytes }
+					},
+					match: (entry) => entry.bytes !== undefined && arePDFBytesEqual(entry.bytes, sourceBytes),
+				})
+				try {
+					return await executePDFDocumentJob(lease.document, job, signal)
+				} finally {
+					await lease.release()
+				}
+			} catch (error) {
+				const refusal = parsePDFJobRefusal(operation, error)
+				if (refusal === undefined) throw error
+				return refusal
+			}
+		},
 		transfer: collectPDFJobBuffers,
 		...(port === undefined ? {} : { port }),
 	})

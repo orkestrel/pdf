@@ -72,13 +72,37 @@ describe('executePDFJob', () => {
 		if (outcome.operation !== 'scan') throw new Error('expected a scan outcome')
 		if ('code' in outcome) throw new Error(`unexpected refusal: ${outcome.message}`)
 		const image = outcome.image
-		if (image?.format !== 'jpeg') throw new Error('expected a JPEG scan')
+		if (image?.format !== 'jpeg' || !('pixels' in image)) {
+			throw new Error('expected a decoded JPEG scan')
+		}
 		expect(image).toMatchObject({ width: 8, height: 8 })
 		expect(image.jpeg.slice(0, 2)).toEqual(Uint8Array.of(0xff, 0xd8))
 		expect(image.jpeg.buffer.byteLength).toBe(image.jpeg.byteLength)
 		expect(image.pixels.buffer.byteLength).toBe(image.pixels.byteLength)
 		expect(collectPDFJobBuffers(outcome)).toEqual([image.pixels.buffer, image.jpeg.buffer])
 		expect(isPDFJobResult(outcome)).toBe(true)
+
+		const skippedOutcome = await executePDFJob(
+			{
+				operation: 'scan',
+				source: { via: 'bytes', bytes: scanned },
+				index: 0,
+				scan: { decoded: false },
+			},
+			scanned,
+		)
+		if (skippedOutcome.operation !== 'scan') throw new Error('expected a scan outcome')
+		if ('code' in skippedOutcome) {
+			throw new Error(`unexpected refusal: ${skippedOutcome.message}`)
+		}
+		const skippedImage = skippedOutcome.image
+		if (skippedImage?.format !== 'jpeg') throw new Error('expected a JPEG scan')
+		expect('pixels' in skippedImage).toBe(false)
+		expect(skippedImage).toMatchObject({ width: 8, height: 8 })
+		expect(skippedImage.jpeg).toStrictEqual(image.jpeg)
+		expect(skippedImage.jpeg.buffer.byteLength).toBe(skippedImage.jpeg.byteLength)
+		expect(collectPDFJobBuffers(skippedOutcome)).toEqual([skippedImage.jpeg.buffer])
+		expect(isPDFJobResult(skippedOutcome)).toBe(true)
 
 		const vector = await executePDFJob({ ...job, index: 1 }, scanned)
 		expect(vector).toEqual({ operation: 'scan', index: 1, image: undefined })
@@ -157,6 +181,12 @@ describe('executePDFJob', () => {
 				'a zero strip height',
 				{ operation: 'render', source, index: 0, render: { rows: 0 } },
 				bytes,
+			],
+			[
+				'FORMAT',
+				'a non-boolean scan decoded option',
+				{ operation: 'scan', source, index: 0, scan: JSON.parse('{"decoded":"false"}') },
+				buildScannedPDF(),
 			],
 			[
 				'LIMIT',

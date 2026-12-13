@@ -84,6 +84,10 @@ import {
 	PDF_TEXT_ASCENT,
 	PDF_TEXT_DESCENT,
 	PDF_WINANSI_UNICODE,
+	PDF_WORKER_HASH_LIMIT,
+	PDF_WORKER_HASH_SAMPLE,
+	PDF_WORKER_HASH_STRIDES,
+	PDF_WORKER_HASH_WINDOW,
 } from './constants.js'
 import { PDFError, isPDFError } from './errors.js'
 import {
@@ -3701,7 +3705,9 @@ export function collectPDFJobBuffers(outcome: PDFJobOutcome): readonly ArrayBuff
 					? [outcome.png]
 					: outcome.operation === 'scan' && outcome.image !== undefined
 						? outcome.image.format === 'jpeg'
-							? [outcome.image.pixels, outcome.image.jpeg]
+							? 'pixels' in outcome.image && isPDFByteArray(outcome.image.pixels)
+								? [outcome.image.pixels, outcome.image.jpeg]
+								: [outcome.image.jpeg]
 							: [outcome.image.pixels]
 						: []
 	return [
@@ -3775,7 +3781,78 @@ export function readPDFToken(
 		}
 		end = step + 1
 	}
-	return [decodeLatin1(bytes.subarray(start, end)), end]
+	return [readPDFWord(bytes, start, end), end]
+}
+
+/**
+ * Decodes an ASCII or Latin-1 word slice `[start, end)` from `bytes` without per-token allocations for short operators.
+ *
+ * @param bytes - Source byte buffer
+ * @param start - Inclusive starting byte offset
+ * @param end - Exclusive ending byte offset
+ * @returns Decoded token string
+ *
+ * @example
+ * ```ts
+ * readPDFWord(new TextEncoder().encode('stream'), 0, 6) // 'stream'
+ * ```
+ */
+export function readPDFWord(bytes: Uint8Array, start: number, end: number): string {
+	switch (end - start) {
+		case 1:
+			return String.fromCharCode(bytes[start] ?? 0)
+		case 2:
+			return String.fromCharCode(bytes[start] ?? 0, bytes[start + 1] ?? 0)
+		case 3:
+			return String.fromCharCode(bytes[start] ?? 0, bytes[start + 1] ?? 0, bytes[start + 2] ?? 0)
+		case 4:
+			return String.fromCharCode(
+				bytes[start] ?? 0,
+				bytes[start + 1] ?? 0,
+				bytes[start + 2] ?? 0,
+				bytes[start + 3] ?? 0,
+			)
+		case 5:
+			return String.fromCharCode(
+				bytes[start] ?? 0,
+				bytes[start + 1] ?? 0,
+				bytes[start + 2] ?? 0,
+				bytes[start + 3] ?? 0,
+				bytes[start + 4] ?? 0,
+			)
+		case 6:
+			return String.fromCharCode(
+				bytes[start] ?? 0,
+				bytes[start + 1] ?? 0,
+				bytes[start + 2] ?? 0,
+				bytes[start + 3] ?? 0,
+				bytes[start + 4] ?? 0,
+				bytes[start + 5] ?? 0,
+			)
+		case 7:
+			return String.fromCharCode(
+				bytes[start] ?? 0,
+				bytes[start + 1] ?? 0,
+				bytes[start + 2] ?? 0,
+				bytes[start + 3] ?? 0,
+				bytes[start + 4] ?? 0,
+				bytes[start + 5] ?? 0,
+				bytes[start + 6] ?? 0,
+			)
+		case 8:
+			return String.fromCharCode(
+				bytes[start] ?? 0,
+				bytes[start + 1] ?? 0,
+				bytes[start + 2] ?? 0,
+				bytes[start + 3] ?? 0,
+				bytes[start + 4] ?? 0,
+				bytes[start + 5] ?? 0,
+				bytes[start + 6] ?? 0,
+				bytes[start + 7] ?? 0,
+			)
+		default:
+			return decodeLatin1(bytes.subarray(start, end))
+	}
 }
 
 /**
@@ -4827,22 +4904,81 @@ export function readPDFContentTokens(bytes: Uint8Array): readonly PDFContentToke
 			const name = readPDFName(bytes, start)
 			if (isPDFName(name[0])) tokens.push({ category: 'name', value: name[0].value })
 			cursor = name[1]
+		} else if (b === 62 && bytes[start + 1] === 62) {
+			tokens.push({ category: 'operator', value: '>>' })
+			cursor = start + 2
+		} else if (b === 41 || b === 62 || b === 93 || b === 123 || b === 125) {
+			tokens.push({ category: 'operator', value: String.fromCharCode(b) })
+			cursor = start + 1
 		} else {
-			const tok = readPDFToken(bytes, start)
-			if (tok === undefined) break
-			const word = tok[0]
-			const inline = word === 'BI' ? readPDFInlineImage(bytes, tok[1]) : undefined
-			if (inline !== undefined) {
-				tokens.push(inline[0])
-				cursor = inline[1]
-				continue
+			let end = start
+			for (let step = start; step < bytes.length; step += 1) {
+				const ch = bytes[step] ?? 0
+				if (
+					ch === 0 ||
+					ch === 9 ||
+					ch === 10 ||
+					ch === 12 ||
+					ch === 13 ||
+					ch === 32 ||
+					ch === 40 ||
+					ch === 41 ||
+					ch === 60 ||
+					ch === 62 ||
+					ch === 91 ||
+					ch === 93 ||
+					ch === 123 ||
+					ch === 125 ||
+					ch === 47 ||
+					ch === 37
+				) {
+					break
+				}
+				end = step + 1
 			}
-			if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/u.test(word)) {
-				tokens.push({ category: 'number', value: Number(word) })
+			const len = end - start
+			if (len === 2 && b === 66 && bytes[start + 1] === 73) {
+				const inline = readPDFInlineImage(bytes, end)
+				if (inline !== undefined) {
+					tokens.push(inline[0])
+					cursor = inline[1]
+					continue
+				}
+			}
+			const neg = b === 45
+			const numStart = neg || b === 43 ? start + 1 : start
+			let isNumeric = numStart < end
+			let seenDot = false
+			let digits = 0
+			let mantissa = 0
+			let fracDigits = 0
+			for (let step = numStart; step < end; step += 1) {
+				const ch = bytes[step] ?? 0
+				if (ch >= 48 && ch <= 57) {
+					digits += 1
+					if (digits <= 15) mantissa = mantissa * 10 + (ch - 48)
+					if (seenDot) fracDigits += 1
+				} else if (ch === 46 && !seenDot) {
+					seenDot = true
+				} else {
+					isNumeric = false
+					break
+				}
+			}
+			if (isNumeric && digits > 0) {
+				const value =
+					digits <= 15
+						? fracDigits === 0
+							? neg
+								? -mantissa
+								: mantissa
+							: (neg ? -mantissa : mantissa) / 10 ** fracDigits
+						: Number(decodeLatin1(bytes.subarray(start, end)))
+				tokens.push({ category: 'number', value })
 			} else {
-				tokens.push({ category: 'operator', value: word })
+				tokens.push({ category: 'operator', value: readPDFWord(bytes, start, end) })
 			}
-			cursor = tok[1]
+			cursor = end
 		}
 	}
 	return tokens
@@ -5772,4 +5908,74 @@ export async function* buildPDFRasterStream(
 	for await (const strip of strips) {
 		yield { width: strip.width, height: strip.height, samples: strip.pixels }
 	}
+}
+
+/**
+ * Computes a dual 32-bit FNV/Murmur fingerprint hex string for a byte buffer using bounded sampling past {@link PDF_WORKER_HASH_LIMIT}.
+ *
+ * @param bytes - Input byte buffer to fingerprint
+ * @returns Colon-separated hexadecimal hash string
+ *
+ * @example
+ * ```ts
+ * typeof hashPDFBytes(new Uint8Array([1, 2, 3])) // 'string'
+ * ```
+ */
+export function hashPDFBytes(bytes: Uint8Array): string {
+	const hash = new Uint32Array([0x811c9dc5, 0x9e3779b9])
+	const len = bytes.length
+	if (len <= PDF_WORKER_HASH_LIMIT) {
+		for (let i = 0; i < len; i += 1) {
+			const b = bytes[i] ?? 0
+			hash[0] = Math.imul((hash[0] ?? 0) ^ b, 0x01000193)
+			hash[1] = Math.imul((hash[1] ?? 0) ^ (b + i), 0x85ebca6b)
+		}
+	} else {
+		for (let i = 0; i < PDF_WORKER_HASH_WINDOW; i += 1) {
+			const b = bytes[i] ?? 0
+			hash[0] = Math.imul((hash[0] ?? 0) ^ b, 0x01000193)
+			hash[1] = Math.imul((hash[1] ?? 0) ^ (b + i), 0x85ebca6b)
+		}
+		const midSpan = len - PDF_WORKER_HASH_WINDOW * 2
+		const step = Math.max(1, Math.floor(midSpan / PDF_WORKER_HASH_STRIDES))
+		for (let w = 0; w < PDF_WORKER_HASH_STRIDES; w += 1) {
+			const base = PDF_WORKER_HASH_WINDOW + w * step
+			for (
+				let j = 0;
+				j < PDF_WORKER_HASH_SAMPLE && base + j < len - PDF_WORKER_HASH_WINDOW;
+				j += 1
+			) {
+				const b = bytes[base + j] ?? 0
+				hash[0] = Math.imul((hash[0] ?? 0) ^ b, 0x01000193)
+				hash[1] = Math.imul((hash[1] ?? 0) ^ (b + base + j), 0x85ebca6b)
+			}
+		}
+		for (let i = len - PDF_WORKER_HASH_WINDOW; i < len; i += 1) {
+			const b = bytes[i] ?? 0
+			hash[0] = Math.imul((hash[0] ?? 0) ^ b, 0x01000193)
+			hash[1] = Math.imul((hash[1] ?? 0) ^ (b + i), 0x85ebca6b)
+		}
+	}
+	return `${(hash[0] ?? 0).toString(16)}:${(hash[1] ?? 0).toString(16)}`
+}
+
+/**
+ * Checks whether two `Uint8Array` views hold identical length and byte values.
+ *
+ * @param left - First byte sequence
+ * @param right - Second byte sequence
+ * @returns True if both sequences contain the exact same bytes; false otherwise
+ *
+ * @example
+ * ```ts
+ * arePDFBytesEqual(Uint8Array.of(1, 2), Uint8Array.of(1, 2)) // true
+ * ```
+ */
+export function arePDFBytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+	if (left === right) return true
+	if (left.length !== right.length) return false
+	for (let i = 0; i < left.length; i += 1) {
+		if (left[i] !== right[i]) return false
+	}
+	return true
 }

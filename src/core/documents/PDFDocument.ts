@@ -16,7 +16,7 @@ import type {
 	PDFXRefSection,
 } from '../types.js'
 import { decodeLatin1 } from '@orkestrel/codec'
-import { isNonNegativeInteger, isSafeInteger } from '@orkestrel/contract'
+import { isNonNegativeInteger, isSafeInteger, pickDefined } from '@orkestrel/contract'
 import {
 	PDF_ENCRYPTED_MESSAGE,
 	PDF_HEADER_SCAN_BYTES,
@@ -84,13 +84,16 @@ export class PDFDocument implements PDFDocumentInterface {
 	 * Creates an unopened document over a random-access byte source.
 	 *
 	 * @param source - Random-access byte source holding the PDF
-	 * @param options - Optional safety cap overrides and the signal that cancels {@link PDFDocument.open}
-	 * @throws {@link PDFError} With `LIMIT` when the cap overrides are malformed
+	 * @param options - Optional safety cap overrides, raw inflater, and the signal that cancels {@link PDFDocument.open}
+	 * @throws {@link PDFError} With `LIMIT` when the cap overrides are malformed, or `FORMAT` when `inflate` is not a function
 	 */
 	constructor(source: PDFSourceInterface, options?: PDFDocumentOptions) {
 		this.#source = new PDFMeteredSource(source)
 		this.#limits = resolvePDFLimits(options?.limits)
-		this.#decoder = new PDFStreamDecoder({ limits: this.#limits.stream })
+		this.#decoder = new PDFStreamDecoder({
+			limits: this.#limits.stream,
+			...pickDefined({ inflate: options?.inflate }),
+		})
 		this.#signal = options?.signal
 	}
 

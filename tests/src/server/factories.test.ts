@@ -5,7 +5,15 @@ import { createScratch } from '@orkestrel/test/server'
 import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
-import { buildEncryptedPDF, buildScannedPDF, buildSimpleBlankPDF } from '../../setup.js'
+import {
+	buildClassicPDF,
+	buildEncryptedPDF,
+	buildPDFStreamObject,
+	buildScannedPDF,
+	buildSimpleBlankPDF,
+	deflateZlibWeb,
+	encodeASCIIBytes,
+} from '../../setup.js'
 
 const teardown = createTeardown()
 
@@ -115,5 +123,167 @@ describe('createPDFNodeWorker', { timeout: 60_000 }, () => {
 		).rejects.toThrow('input guard')
 		expect(worker.active).toBe(0)
 		await expect(worker.destroy()).resolves.toBeUndefined()
+	})
+
+	it('uses native inflate for FlateDecode streams, enforces bomb limits, and supports scan decoded false', async () => {
+		const compressed = await deflateZlibWeb(
+			encodeASCIIBytes('BT /F1 18 Tf 72 700 Td (NATIVE-WORKER) Tj ET'),
+		)
+		const flatePdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+					),
+				},
+				buildPDFStreamObject(4, '/Filter /FlateDecode', compressed),
+				{ id: 5, body: encodeASCIIBytes('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>') },
+			],
+			1,
+		)
+		const bomb = await deflateZlibWeb(new Uint8Array(256 * 1024))
+		const bombPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>',
+					),
+				},
+				buildPDFStreamObject(4, '/Filter /FlateDecode', bomb),
+			],
+			1,
+		)
+		const worker = createPDFNodeWorker({
+			script: new URL('./fixtures/pdfWorker.ts', import.meta.url),
+			concurrency: 2,
+		})
+		teardown.add(() => worker.destroy())
+
+		const [textOutcome, bombOutcome, skippedScan] = await Promise.all([
+			worker.enqueue({ operation: 'text', source: { via: 'bytes', bytes: flatePdf }, index: 0 }),
+			worker.enqueue({
+				operation: 'text',
+				source: { via: 'bytes', bytes: bombPdf },
+				index: 0,
+				limits: { stream: { bytes: 16_384 } },
+			}),
+			worker.enqueue({
+				operation: 'scan',
+				source: { via: 'path', path },
+				index: 0,
+				scan: { decoded: false },
+			}),
+		])
+		if (textOutcome.operation !== 'text' || 'code' in textOutcome) {
+			throw new Error('expected text outcome')
+		}
+		expect(renderPDFText(textOutcome.text)).toBe('NATIVE-WORKER')
+		expect(isPDFJobRefusal(bombOutcome)).toBe(true)
+		expect(bombOutcome).toMatchObject({ operation: 'text', code: 'LIMIT' })
+		if (skippedScan.operation !== 'scan' || 'code' in skippedScan) {
+			throw new Error('expected scan outcome')
+		}
+		expect(skippedScan.image?.format).toBe('jpeg')
+		expect(skippedScan.image !== undefined && 'pixels' in skippedScan.image).toBe(false)
+		expect(isPDFJobResult(skippedScan)).toBe(true)
+	})
+
+	it('evicts LRU document cache entries past capacity and invalidates modified files safely', async () => {
+		const docPaths = [0, 1, 2, 3, 4].map((idx) => {
+			const filePath = join(scratch.path, `lru-${idx}.pdf`)
+			writeFileSync(
+				filePath,
+				buildClassicPDF(
+					[
+						{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+						{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+						{
+							id: 3,
+							body: encodeASCIIBytes(
+								'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+							),
+						},
+						{
+							id: 4,
+							body: encodeASCIIBytes('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+						},
+						buildPDFStreamObject(
+							5,
+							'',
+							encodeASCIIBytes(`BT /F1 18 Tf 72 700 Td (LRU-DOC-${idx}) Tj ET`),
+						),
+					],
+					1,
+				),
+			)
+			return filePath
+		})
+		const worker = createPDFNodeWorker({
+			script: new URL('./fixtures/pdfWorker.ts', import.meta.url),
+			concurrency: 1,
+		})
+		teardown.add(() => worker.destroy())
+
+		for (let idx = 0; idx < docPaths.length; idx += 1) {
+			const outcome = await worker.enqueue({
+				operation: 'text',
+				source: { via: 'path', path: docPaths[idx] ?? '' },
+				index: 0,
+			})
+			expect(outcome).toMatchObject({
+				operation: 'text',
+				index: 0,
+				text: { blocks: [{ lines: [`LRU-DOC-${idx}`] }] },
+			})
+		}
+
+		// Rewrite doc 0 with different size and text, verifying cache invalidates and reads fresh bytes.
+		writeFileSync(
+			docPaths[0] ?? '',
+			buildClassicPDF(
+				[
+					{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+					{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+					{
+						id: 3,
+						body: encodeASCIIBytes(
+							'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+						),
+					},
+					{
+						id: 4,
+						body: encodeASCIIBytes('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+					},
+					buildPDFStreamObject(
+						5,
+						'',
+						encodeASCIIBytes('BT /F1 18 Tf 72 700 Td (LRU-DOC-0-REWRITTEN) Tj ET'),
+					),
+				],
+				1,
+			),
+		)
+		const refreshed = await worker.enqueue({
+			operation: 'text',
+			source: { via: 'path', path: docPaths[0] ?? '' },
+			index: 0,
+		})
+		expect(refreshed).toMatchObject({
+			operation: 'text',
+			index: 0,
+			text: { blocks: [{ lines: ['LRU-DOC-0-REWRITTEN'] }] },
+		})
+
+		await worker.destroy()
+		for (const filePath of docPaths) {
+			rmSync(filePath)
+			expect(existsSync(filePath)).toBe(false)
+		}
 	})
 })

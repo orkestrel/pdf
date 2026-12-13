@@ -8,6 +8,7 @@ describe('src server entry', () => {
 			'createPDFFileSource',
 			'createPDFNodeWorker',
 			'executePDFNodeJob',
+			'inflatePDFNative',
 			'isPDFNodeJob',
 			'isPDFNodeJobSource',
 			'servePDFNodeWorker',

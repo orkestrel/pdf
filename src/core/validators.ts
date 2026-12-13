@@ -6,11 +6,14 @@ import type {
 	PDFJobRefusal,
 	PDFJobResult,
 	PDFJobSource,
+	PDFLimitPolicy,
 	PDFName,
 	PDFObject,
 	PDFPageProfile,
 	PDFReference,
+	PDFScanResult,
 	PDFScannedImage,
+	PDFScannedJPEG,
 	PDFSourceInterface,
 	PDFStream,
 	PDFTextPage,
@@ -303,6 +306,51 @@ export function isPDFScannedImage(value: unknown): value is PDFScannedImage {
 }
 
 /**
+ * Checks whether an unknown value is a {@link PDFScannedJPEG}.
+ *
+ * @param value - Value to inspect
+ * @returns True if the value is a `'jpeg'` scan with positive integer sides and JPEG bytes; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPDFScannedJPEG({ format: 'jpeg', width: 1, height: 1, jpeg: new Uint8Array(4) }) // true
+ * isPDFScannedJPEG({ format: 'raw', width: 1, height: 1, pixels: new Uint8Array(3) }) // false
+ * ```
+ */
+export function isPDFScannedJPEG(value: unknown): value is PDFScannedJPEG {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		const { format, width, height, jpeg } = value
+		return (
+			format === 'jpeg' &&
+			isPDFPositiveInteger(width) &&
+			isPDFPositiveInteger(height) &&
+			isPDFByteArray(jpeg)
+		)
+	})
+}
+
+/**
+ * Checks whether an unknown value is a {@link PDFScanResult}.
+ *
+ * @param value - Value to inspect
+ * @returns True if the value is a {@link PDFScannedImage} or an un-decoded {@link PDFScannedJPEG}; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPDFScanResult({ format: 'jpeg', width: 1, height: 1, jpeg: new Uint8Array(4) }) // true
+ * isPDFScanResult({ format: 'jpeg', width: 1, height: 1, pixels: new Uint8Array(3) }) // false
+ * ```
+ */
+export function isPDFScanResult(value: unknown): value is PDFScanResult {
+	return holds(() => {
+		if (isPDFScannedImage(value)) return true
+		if (!isPDFScannedJPEG(value)) return false
+		return !('pixels' in value)
+	})
+}
+
+/**
  * Checks whether an unknown value is a {@link PDFTextPage}.
  *
  * @param value - Value to inspect
@@ -399,8 +447,9 @@ export function isPDFJobSource(value: unknown): value is PDFJobSource {
  *
  * @remarks
  * Requires a declared `operation`, a source the guard accepts, a non-negative integer `index` for
- * every operation but `count`, and a record wherever `limits`, `render`, or `layout` is present.
- * The option records are validated in full when the job runs, which refuses a bad value with `FORMAT`.
+ * every operation but `count`, and a record wherever `limits`, `render`, `layout`, or `scan` is
+ * present. The option records are validated in full when the job runs, which refuses a bad value
+ * with `FORMAT`.
  *
  * @param value - Value to inspect
  * @param source - Guard every job source must satisfy. Default: {@link isPDFJobSource}
@@ -427,7 +476,14 @@ export function isPDFJob<TSource = PDFJobSource>(
 			return value.render === undefined || isRecord(value.render)
 		}
 		if (operation === 'text') return value.layout === undefined || isRecord(value.layout)
-		return operation === 'scan' || operation === 'profile'
+		if (operation === 'scan') {
+			return (
+				value.scan === undefined ||
+				(isRecord(value.scan) &&
+					(value.scan.decoded === undefined || isBoolean(value.scan.decoded)))
+			)
+		}
+		return operation === 'profile'
 	})
 }
 
@@ -485,7 +541,7 @@ export function isPDFJobResult(value: unknown): value is PDFJobResult {
 		if (operation === 'text') return isPDFTextPage(value.text)
 		if (operation === 'scan') {
 			const image = value.image
-			return image === undefined || isPDFScannedImage(image)
+			return image === undefined || isPDFScanResult(image)
 		}
 		if (operation === 'profile') return isPDFPageProfile(value.profile)
 		const { width, height } = value
@@ -517,4 +573,29 @@ export function isPDFJobResult(value: unknown): value is PDFJobResult {
  */
 export function isPDFJobOutcome(value: unknown): value is PDFJobOutcome {
 	return isPDFJobResult(value) || isPDFJobRefusal(value)
+}
+
+/**
+ * Checks whether an unknown value satisfies {@link PDFLimitPolicy} `stream` decompression limits.
+ *
+ * @param value - Value to inspect
+ * @returns True if `bytes` and `ratio` are positive and `floor` is a non-negative safe integer; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPDFStreamLimits({ bytes: 1024, ratio: 100, floor: 0 }) // true
+ * isPDFStreamLimits({ bytes: 1024, ratio: 100, floor: -1 }) // false
+ * ```
+ */
+export function isPDFStreamLimits(value: unknown): value is PDFLimitPolicy['stream'] {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		const { bytes, ratio, floor } = value
+		return (
+			isPDFPositiveInteger(bytes) &&
+			isPDFPositiveNumber(ratio) &&
+			isNonNegativeInteger(floor) &&
+			isSafeInteger(floor)
+		)
+	})
 }

@@ -169,7 +169,25 @@ export interface PDFLimitInput {
 }
 
 /**
- * Configures a stream decoder with the decompression caps it enforces.
+ * Inflates raw RFC 1951 deflate bytes under an uncompressed byte ceiling.
+ *
+ * @remarks
+ * `bytes` holds the raw deflate payload after stripping the 2-byte RFC 1950 zlib header, and
+ * `limit` bounds the maximum uncompressed output length in bytes.
+ *
+ * @param bytes - Raw RFC 1951 deflate payload bytes
+ * @param limit - Maximum uncompressed output byte length
+ * @returns Inflated byte buffer
+ *
+ * @example
+ * ```ts
+ * const inflate: PDFStreamInflateFunction = (bytes) => new Uint8Array(bytes)
+ * ```
+ */
+export type PDFStreamInflateFunction = (bytes: Uint8Array, limit: number) => Uint8Array<ArrayBuffer>
+
+/**
+ * Configures a stream decoder with the decompression caps and optional raw inflater it uses.
  *
  * @example
  * ```ts
@@ -179,6 +197,8 @@ export interface PDFLimitInput {
 export interface PDFStreamDecoderOptions {
 	/** Holds the output byte cap, expansion ratio cap, and small-stream floor. */
 	readonly limits: PDFLimitPolicy['stream']
+	/** Supplies an optional raw RFC 1951 deflate decoder replacing the default JS zlib inflater. */
+	readonly inflate?: PDFStreamInflateFunction
 }
 
 /**
@@ -357,6 +377,8 @@ export interface PDFDocumentOptions {
 	readonly limits?: PDFLimitInput
 	/** Cancels opening when aborted. */
 	readonly signal?: AbortSignal
+	/** Supplies an optional raw RFC 1951 deflate decoder forwarded to the document stream decoder. */
+	readonly inflate?: PDFStreamInflateFunction
 }
 
 /**
@@ -722,6 +744,33 @@ export interface PDFPageRendererInterface {
 	 * @returns The scanned image, or `undefined` when the page holds text, vector art, or several images
 	 */
 	scan(signal?: AbortSignal): Promise<PDFScannedImage | undefined>
+	/**
+	 * Extracts the one dominant image of a scanned page, decoding eligible JPEGs into RGB24 pixels.
+	 *
+	 * @param options - Scan options with `decoded` omitted or `true`
+	 * @param signal - Optional abort signal cancelling reads and decoding
+	 */
+	scan(
+		options: { readonly decoded?: true },
+		signal?: AbortSignal,
+	): Promise<PDFScannedImage | undefined>
+	/**
+	 * Extracts the one dominant image of a scanned page, omitting `pixels` for eligible direct JPEGs.
+	 *
+	 * @param options - Scan options with `decoded: false`
+	 * @param signal - Optional abort signal cancelling reads and decoding
+	 */
+	scan(
+		options: { readonly decoded: false },
+		signal?: AbortSignal,
+	): Promise<PDFScannedJPEG | Extract<PDFScannedImage, { readonly format: 'raw' }> | undefined>
+	/**
+	 * Extracts the one dominant image of a scanned page under explicit {@link PDFScanOptions}.
+	 *
+	 * @param options - Scan options controlling whether eligible direct JPEGs decode pixels
+	 * @param signal - Optional abort signal cancelling reads and decoding
+	 */
+	scan(options?: PDFScanOptions, signal?: AbortSignal): Promise<PDFScanResult | undefined>
 }
 
 /**
@@ -771,6 +820,19 @@ export interface PDFRasterResult {
 }
 
 /**
+ * Configures whether {@link PDFPageRendererInterface.scan} decodes eligible direct JPEGs into RGB24 pixels.
+ *
+ * @example
+ * ```ts
+ * const options: PDFScanOptions = { decoded: false }
+ * ```
+ */
+export interface PDFScanOptions {
+	/** If `true`, decodes an eligible direct `DCTDecode` JPEG into RGB24 `pixels`; if `false`, omits `pixels`. Default: `true`. */
+	readonly decoded?: boolean
+}
+
+/**
  * Holds the extracted image of a single-image scanned PDF page.
  *
  * @remarks
@@ -796,6 +858,35 @@ export type PDFScannedImage =
 			readonly height: number
 			readonly pixels: Uint8Array<ArrayBuffer>
 	  }
+
+/**
+ * Holds an un-decoded eligible direct `DCTDecode` JPEG extracted from a single-image scanned page.
+ *
+ * @example
+ * ```ts
+ * const scanned: PDFScannedJPEG = { format: 'jpeg', width: 8, height: 8, jpeg: new Uint8Array(4) }
+ * ```
+ */
+export interface PDFScannedJPEG {
+	/** Discriminates JPEG scans from `'raw'` raster scans. */
+	readonly format: 'jpeg'
+	/** Holds the JPEG pixel width. */
+	readonly width: number
+	/** Holds the JPEG pixel height. */
+	readonly height: number
+	/** Holds the original `DCTDecode` JPEG bytes. */
+	readonly jpeg: Uint8Array<ArrayBuffer>
+}
+
+/**
+ * Holds the result of {@link PDFPageRendererInterface.scan}, either a decoded {@link PDFScannedImage} or an un-decoded {@link PDFScannedJPEG}.
+ *
+ * @example
+ * ```ts
+ * if (scanned?.format === 'jpeg' && 'pixels' in scanned) console.log(scanned.pixels.length)
+ * ```
+ */
+export type PDFScanResult = PDFScannedImage | PDFScannedJPEG
 
 /**
  * Holds the immutable state a scan of one page's content tokens carries from token to token.
@@ -1664,9 +1755,9 @@ export type PDFJobSource =
  *
  * @remarks
  * Every operation but `count` names a zero-based page `index`. `render` and `png` take the
- * {@link PDFPageRendererInput} of {@link createPDFPageRenderer}, `text` takes the
- * {@link PDFTextLayoutOptions} of {@link createPDFPageAnalyzer}, and every operation takes the
- * document `limits`. `TSource` widens the source a host face accepts. Default: {@link PDFJobSource}.
+ * {@link PDFPageRendererInput} of {@link createPDFPageRenderer}, `scan` takes {@link PDFScanOptions},
+ * `text` takes the {@link PDFTextLayoutOptions} of {@link createPDFPageAnalyzer}, and every operation
+ * takes the document `limits`. `TSource` widens the source a host face accepts. Default: {@link PDFJobSource}.
  *
  * @example
  * ```ts
@@ -1683,7 +1774,14 @@ export type PDFJob<TSource = PDFJobSource> =
 			readonly limits?: PDFLimitInput
 	  }
 	| {
-			readonly operation: 'scan' | 'profile'
+			readonly operation: 'scan'
+			readonly source: TSource
+			readonly index: number
+			readonly scan?: PDFScanOptions
+			readonly limits?: PDFLimitInput
+	  }
+	| {
+			readonly operation: 'profile'
 			readonly source: TSource
 			readonly index: number
 			readonly limits?: PDFLimitInput
@@ -1728,7 +1826,7 @@ export type PDFJobResult =
 	| {
 			readonly operation: 'scan'
 			readonly index: number
-			readonly image: PDFScannedImage | undefined
+			readonly image: PDFScanResult | undefined
 	  }
 	| { readonly operation: 'text'; readonly index: number; readonly text: PDFTextPage }
 	| { readonly operation: 'profile'; readonly index: number; readonly profile: PDFPageProfile }
@@ -1760,3 +1858,98 @@ export interface PDFJobRefusal {
  * ```
  */
 export type PDFJobOutcome = PDFJobResult | PDFJobRefusal
+
+/**
+ * Holds one cached opened document and its optional underlying resource in a {@link PDFDocumentCache}.
+ *
+ * @example
+ * ```ts
+ * const entry: PDFDocumentCacheEntry = { document }
+ * entry.document.count // 1
+ * ```
+ */
+export interface PDFDocumentCacheEntry {
+	/** Holds the opened document instance. */
+	readonly document: PDFDocumentInterface
+	/** Holds the normalized file path when cached from a file source for stale-entry eviction. */
+	readonly path?: string
+	/** Holds the owned immutable PDF bytes when cached from an in-memory buffer for exact verification. */
+	readonly bytes?: Uint8Array
+	/** Releases any owned handles or buffers when the entry is evicted without active leases. */
+	readonly destroy?: () => Promise<void>
+}
+
+/**
+ * Tracks one cached document entry and its active lease tokens inside {@link PDFDocumentCache}.
+ *
+ * @example
+ * ```ts
+ * const slot: PDFDocumentCacheSlot = { entry: { document }, leases: new Set() }
+ * slot.leases.size // 0
+ * ```
+ */
+export interface PDFDocumentCacheSlot {
+	/** Holds the cached document entry and optional cleanup callback. */
+	readonly entry: PDFDocumentCacheEntry
+	/** Holds the active lease tokens checking out this slot. */
+	readonly leases: ReadonlySet<symbol>
+}
+
+/**
+ * Represents one checked-out lease on a cached {@link PDFDocumentInterface} from {@link PDFDocumentCache.acquire}.
+ *
+ * @example
+ * ```ts
+ * await lease.release()
+ * ```
+ */
+export interface PDFDocumentCacheLease {
+	/** Holds the leased opened document instance. */
+	readonly document: PDFDocumentInterface
+	/**
+	 * Releases the caller's lease and destroys any evicted or destroyed idle resources.
+	 *
+	 * @example
+	 * ```ts
+	 * await lease.release()
+	 * ```
+	 */
+	release(): Promise<void>
+}
+
+/**
+ * Configures one cache acquisition attempt on {@link PDFDocumentCache.acquire}.
+ *
+ * @example
+ * ```ts
+ * const options: PDFDocumentCacheAcquireOptions = { open: async () => ({ document }) }
+ * ```
+ */
+export interface PDFDocumentCacheAcquireOptions {
+	/** Opens and constructs the cache entry on a cache miss. */
+	readonly open: () => Promise<PDFDocumentCacheEntry>
+	/** Verifies that an existing entry matching the key also matches exact input bytes or policy. */
+	readonly match?: (entry: PDFDocumentCacheEntry) => boolean
+	/** Evicts prior cached entries associated with the named file path before opening a fresh entry. */
+	readonly stale?: string
+}
+
+/**
+ * Defines a bounded LRU document cache with concurrent miss deduplication and lease-guarded destruction.
+ *
+ * @example
+ * ```ts
+ * const cache: PDFDocumentCacheInterface = new PDFDocumentCache(4)
+ * cache.size // 0
+ * ```
+ */
+export interface PDFDocumentCacheInterface {
+	/** Holds the current number of cached entries. */
+	readonly size: number
+	/** Acquires a leased document for `key`, deduplicating concurrent misses and evicting idle oldest entries past capacity. */
+	acquire(key: string, options: PDFDocumentCacheAcquireOptions): Promise<PDFDocumentCacheLease>
+	/** Removes all cached entries matching `path` and destroys idle entries immediately. */
+	evict(path: string): Promise<void>
+	/** Destroys the cache and all idle entries immediately, deferring leased entries to their `release()`. */
+	destroy(): Promise<void>
+}

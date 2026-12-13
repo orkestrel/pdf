@@ -14,12 +14,15 @@ import {
 	isPDFObject,
 	isPDFPageProfile,
 	isPDFPositiveNumber,
+	isPDFScanResult,
 	isPDFScannedImage,
+	isPDFScannedJPEG,
 	isPDFTextPage,
 	isPDFReference,
 	isPDFSource,
 	isPDFStream,
 	isPDFPositiveInteger,
+	isPDFStreamLimits,
 } from '@src/core'
 import { isString } from '@orkestrel/contract'
 import { describe, expect, it } from 'vitest'
@@ -94,17 +97,31 @@ describe('core PDF job validators', () => {
 		expect(isPDFByteArray([1, 2])).toBe(false)
 	})
 
-	it('accepts both scanned image formats and refuses a JPEG image without its bytes', () => {
+	it('accepts both scanned image formats, un-decoded JPEGs, and scan results strictly', () => {
 		const pixels = new Uint8Array(3)
 		expect(isPDFScannedImage({ format: 'raw', width: 1, height: 1, pixels })).toBe(true)
 		expect(isPDFScannedImage({ format: 'jpeg', width: 1, height: 1, pixels, jpeg: bytes })).toBe(
 			true,
 		)
+		expect(isPDFScannedImage({ format: 'jpeg', width: 1, height: 1, jpeg: bytes })).toBe(false)
 		expect(isPDFScannedImage({ format: 'jpeg', width: 1, height: 1, pixels })).toBe(false)
 		expect(isPDFScannedImage({ format: 'png', width: 1, height: 1, pixels })).toBe(false)
 		expect(isPDFScannedImage({ encoding: 'raw', width: 1, height: 1, pixels })).toBe(false)
 		expect(isPDFScannedImage({ format: 'raw', width: 0, height: 1, pixels })).toBe(false)
 		expect(isPDFScannedImage({ format: 'raw', width: 1, height: 1, pixels: [0] })).toBe(false)
+
+		expect(isPDFScannedJPEG({ format: 'jpeg', width: 1, height: 1, jpeg: bytes })).toBe(true)
+		expect(isPDFScannedJPEG({ format: 'raw', width: 1, height: 1, pixels })).toBe(false)
+		expect(isPDFScannedJPEG({ format: 'jpeg', width: 0, height: 1, jpeg: bytes })).toBe(false)
+		expect(isPDFScannedJPEG({ format: 'jpeg', width: 1, height: 1, jpeg: [1] })).toBe(false)
+
+		expect(isPDFScanResult({ format: 'jpeg', width: 1, height: 1, jpeg: bytes })).toBe(true)
+		expect(isPDFScanResult({ format: 'jpeg', width: 1, height: 1, pixels, jpeg: bytes })).toBe(true)
+		expect(isPDFScanResult({ format: 'raw', width: 1, height: 1, pixels })).toBe(true)
+		expect(isPDFScanResult({ format: 'jpeg', width: 1, height: 1, pixels })).toBe(false)
+		expect(
+			isPDFScanResult({ format: 'jpeg', width: 1, height: 1, jpeg: bytes, pixels: 'bad' }),
+		).toBe(false)
 	})
 
 	it('accepts a text page and refuses malformed blocks and counts', () => {
@@ -155,11 +172,16 @@ describe('core PDF job validators', () => {
 		expect(isPDFJob({ operation: 'render', source, index: 0, render: { width: 64 } })).toBe(true)
 		expect(isPDFJob({ operation: 'png', source, index: 2 })).toBe(true)
 		expect(isPDFJob({ operation: 'scan', source, index: 0, limits: { extent: 100 } })).toBe(true)
+		expect(isPDFJob({ operation: 'scan', source, index: 0, scan: {} })).toBe(true)
+		expect(isPDFJob({ operation: 'scan', source, index: 0, scan: { decoded: false } })).toBe(true)
+		expect(isPDFJob({ operation: 'scan', source, index: 0, scan: { decoded: true } })).toBe(true)
 		expect(isPDFJob({ operation: 'profile', source, index: 0 })).toBe(true)
 		expect(isPDFJob({ operation: 'text', source, index: 0, layout: { gutter: 2 } })).toBe(true)
 		expect(isPDFJob({ operation: 'text', source })).toBe(false)
 		expect(isPDFJob({ operation: 'png', source, index: -1 })).toBe(false)
 		expect(isPDFJob({ operation: 'png', source, index: 0, render: 'dense' })).toBe(false)
+		expect(isPDFJob({ operation: 'scan', source, index: 0, scan: 'fast' })).toBe(false)
+		expect(isPDFJob({ operation: 'scan', source, index: 0, scan: { decoded: 'no' } })).toBe(false)
 		expect(isPDFJob({ operation: 'text', source, index: 0, layout: [] })).toBe(false)
 		expect(isPDFJob({ operation: 'count', source, limits: 5 })).toBe(false)
 		expect(isPDFJob({ operation: 'merge', source, index: 0 })).toBe(false)
@@ -204,6 +226,13 @@ describe('core PDF job validators', () => {
 			true,
 		)
 		expect(isPDFJobResult({ operation: 'scan', index: 0, image: undefined })).toBe(true)
+		expect(
+			isPDFJobResult({
+				operation: 'scan',
+				index: 0,
+				image: { format: 'jpeg', width: 2, height: 2, jpeg: bytes },
+			}),
+		).toBe(true)
 		expect(
 			isPDFJobResult({
 				operation: 'scan',
@@ -254,6 +283,8 @@ describe('core PDF job validators', () => {
 		['isPDFObject', isPDFObject],
 		['isPDFByteArray', isPDFByteArray],
 		['isPDFScannedImage', isPDFScannedImage],
+		['isPDFScannedJPEG', isPDFScannedJPEG],
+		['isPDFScanResult', isPDFScanResult],
 		['isPDFTextPage', isPDFTextPage],
 		['isPDFPageProfile', isPDFPageProfile],
 		['isPDFJobSource', isPDFJobSource],
@@ -261,6 +292,7 @@ describe('core PDF job validators', () => {
 		['isPDFJobRefusal', isPDFJobRefusal],
 		['isPDFJobResult', isPDFJobResult],
 		['isPDFJobOutcome', isPDFJobOutcome],
+		['isPDFStreamLimits', isPDFStreamLimits],
 	] as const)('returns false for throwing getters and revoked proxies in %s', ([, guard]) => {
 		const revoked = Proxy.revocable({}, {})
 		revoked.revoke()
@@ -308,5 +340,17 @@ describe('core PDF job validators', () => {
 		)
 		expect(isPDFJobResult(shiftingWidth)).toBe(true)
 		expect(reads).toHaveLength(1)
+		expect(
+			isPDFScanResult({
+				format: 'jpeg',
+				width: 1,
+				height: 1,
+				jpeg: new Uint8Array(4),
+				pixels: undefined,
+			}),
+		).toBe(false)
+		expect(isPDFStreamLimits({ bytes: 1024, ratio: 10, floor: 0 })).toBe(true)
+		expect(isPDFStreamLimits({ bytes: 1024, ratio: 10, floor: -1 })).toBe(false)
+		expect(isPDFStreamLimits({})).toBe(false)
 	})
 })

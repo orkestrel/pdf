@@ -1,4 +1,5 @@
 import { createPDFDocument, createPDFInMemorySource, PDFDocument } from '@src/core'
+import { inflateNativeRaw } from '@orkestrel/image/server'
 import { describe, expect, it } from 'vitest'
 import {
 	buildClassicPDF,
@@ -184,5 +185,61 @@ describe('PDFDocument', () => {
 		})
 		const tinyPage = await tinyObjStmDoc.page(0)
 		expect(tinyPage.width).toBe(400)
+	})
+
+	it('forwards optional inflate into the document decoder and refuses non-function inflate', async () => {
+		const source = createPDFInMemorySource(buildSimpleBlankPDF())
+		expect(
+			captureThrown(() => new PDFDocument(source, JSON.parse('{"inflate":42}'))),
+		).toMatchObject({ code: 'FORMAT' })
+
+		const compressedContent = await deflateZlibWeb(encodeASCIIBytes('BT (NATIVE) ET'))
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>',
+					),
+				},
+				buildPDFStreamObject(4, '/Filter /FlateDecode', compressedContent),
+			],
+			1,
+		)
+		const calls: number[] = []
+		const nativeDoc = await createPDFDocument(pdf, {
+			inflate: (bytes, limit) => {
+				calls.push(limit)
+				return inflateNativeRaw(bytes, { limit })
+			},
+		})
+		const defaultDoc = await createPDFDocument(pdf)
+		expect(await (await nativeDoc.page(0)).contents()).toStrictEqual(
+			await (await defaultDoc.page(0)).contents(),
+		)
+		expect(calls.length).toBeGreaterThan(0)
+
+		const bomb = await deflateZlibWeb(new Uint8Array(256 * 1024))
+		const bombPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>',
+					),
+				},
+				buildPDFStreamObject(4, '/Filter /FlateDecode', bomb),
+			],
+			1,
+		)
+		const limitedNative = await createPDFDocument(bombPdf, {
+			limits: { stream: { bytes: 16_384 } },
+			inflate: (bytes, limit) => inflateNativeRaw(bytes, { limit }),
+		})
+		await expect((await limitedNative.page(0)).contents()).rejects.toMatchObject({ code: 'LIMIT' })
 	})
 })

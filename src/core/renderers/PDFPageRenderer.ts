@@ -22,11 +22,21 @@ import type {
 	PDFRasterStrip,
 	PDFResolvedFont,
 	PDFResourceBundle,
+	PDFScanOptions,
+	PDFScanResult,
 	PDFScannedImage,
+	PDFScannedJPEG,
 	PDFStream,
 	PDFTextState,
 } from '../types.js'
-import { isFiniteNumber } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isBoolean,
+	isFiniteNumber,
+	isInstance,
+	optionFaultToError,
+	resolveOptionFields,
+} from '@orkestrel/contract'
 import {
 	computeJPEGIDCT,
 	createJPEGDecoder,
@@ -100,6 +110,72 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		18, 24, 31, 40, 44, 53, 10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60, 21, 34,
 		37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63,
 	]
+	static readonly #ZIGZAG_TO_NATURAL = Uint8Array.of(
+		0,
+		1,
+		8,
+		16,
+		9,
+		2,
+		3,
+		10,
+		17,
+		24,
+		32,
+		25,
+		18,
+		11,
+		4,
+		5,
+		12,
+		19,
+		26,
+		33,
+		40,
+		48,
+		41,
+		34,
+		27,
+		20,
+		13,
+		6,
+		7,
+		14,
+		21,
+		28,
+		35,
+		42,
+		49,
+		56,
+		57,
+		50,
+		43,
+		36,
+		29,
+		22,
+		15,
+		23,
+		30,
+		37,
+		44,
+		51,
+		58,
+		59,
+		52,
+		45,
+		38,
+		31,
+		39,
+		46,
+		53,
+		60,
+		61,
+		54,
+		47,
+		55,
+		62,
+		63,
+	)
 
 	readonly #page: PDFPageInterface
 	readonly #document: PDFDocumentInterface
@@ -210,41 +286,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			checkPDFSignal(signal, 'Rendering PDF strip')
 			const rows = Math.min(this.#rows, this.#height - y0)
 			const usedBytes = rows * this.#width * 3
-			strip.fill(255, 0, usedBytes)
-			for (let cmdIdx = 0; cmdIdx < this.#commands.length; cmdIdx += 1) {
-				if ((cmdIdx & 1023) === 1023) checkPDFSignal(signal, 'Rendering PDF strip')
-				const command = this.#commands[cmdIdx]
-				if (command === undefined || command.bounds[3] < y0 || command.bounds[1] >= y0 + rows) {
-					continue
-				}
-				if (command.category === 'fill') {
-					rasterizePDFContoursIntoStrip(
-						command.contours,
-						command.color,
-						command.alpha,
-						command.rule === 'evenodd',
-						command.clips,
-						this.#width,
-						y0,
-						rows,
-						strip,
-						coverage,
-						clipCoverage,
-					)
-				} else {
-					compositePDFImageIntoStrip(
-						command.matrix,
-						command.image,
-						command.alpha,
-						command.clips,
-						this.#width,
-						y0,
-						rows,
-						strip,
-						clipCoverage,
-					)
-				}
-			}
+			this.#rasterizeStripInto(y0, rows, strip, coverage, clipCoverage, signal)
 			yield {
 				y: y0,
 				width: this.#width,
@@ -268,9 +310,21 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const width = this.#width
 		const height = this.#height
 		this.#checkPixelBudget(width, height, 3, 'Rendering PDF page')
+		await this.#prepare(signal)
 		const pixels = new Uint8Array(width * height * 3)
-		for await (const strip of this.strips(signal)) {
-			pixels.set(strip.pixels, strip.y * width * 3)
+		const coverage = new Float32Array(width)
+		const clipCoverage = new Float32Array(width)
+		for (let y0 = 0; y0 < height; y0 += this.#rows) {
+			checkPDFSignal(signal, 'Rendering PDF strip')
+			const rows = Math.min(this.#rows, height - y0)
+			this.#rasterizeStripInto(
+				y0,
+				rows,
+				pixels.subarray(y0 * width * 3),
+				coverage,
+				clipCoverage,
+				signal,
+			)
 		}
 		return {
 			width,
@@ -282,6 +336,53 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		}
 	}
 
+	// Rasterizes all draw commands intersecting `[y0, y0 + rows)` directly into `target`.
+	#rasterizeStripInto(
+		y0: number,
+		rows: number,
+		target: Uint8Array,
+		coverage: Float32Array,
+		clipCoverage: Float32Array,
+		signal?: AbortSignal,
+	): void {
+		const usedBytes = rows * this.#width * 3
+		target.fill(255, 0, usedBytes)
+		for (let cmdIdx = 0; cmdIdx < this.#commands.length; cmdIdx += 1) {
+			if ((cmdIdx & 1023) === 1023) checkPDFSignal(signal, 'Rendering PDF strip')
+			const command = this.#commands[cmdIdx]
+			if (command === undefined || command.bounds[3] < y0 || command.bounds[1] >= y0 + rows) {
+				continue
+			}
+			if (command.category === 'fill') {
+				rasterizePDFContoursIntoStrip(
+					command.contours,
+					command.color,
+					command.alpha,
+					command.rule === 'evenodd',
+					command.clips,
+					this.#width,
+					y0,
+					rows,
+					target,
+					coverage,
+					clipCoverage,
+				)
+			} else {
+				compositePDFImageIntoStrip(
+					command.matrix,
+					command.image,
+					command.alpha,
+					command.clips,
+					this.#width,
+					y0,
+					rows,
+					target,
+					clipCoverage,
+				)
+			}
+		}
+	}
+
 	/**
 	 * Extracts the one dominant image of a scanned page without re-encoding eligible JPEG bytes.
 	 *
@@ -290,14 +391,43 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 	 * one image, or covers less than half the page with it. Invisible OCR text (`Tr 3`) is permitted,
 	 * and a single wrapping Form XObject is unwrapped. A JPEG drawn unrotated, unclipped, opaque, and
 	 * unmasked over the whole crop box returns as `'jpeg'` and carries the original DCTDecode JPEG
-	 * bytes; any other image renders at its native resolution and returns as `'raw'`.
+	 * bytes; when `decoded` is `true` (default) it also decodes RGB24 `pixels`, and when `decoded` is
+	 * `false` it omits `pixels`. Any other image renders at its native resolution and returns as `'raw'`.
 	 *
 	 * @param signal - Optional abort signal cancelling reads and decoding
 	 * @returns The scanned image, or `undefined` for a page that is not a single scanned image
 	 * @throws {@link PDFError} With `FORMAT`, `LIMIT`, `UNSUPPORTED`, or `ABORT` on failure
 	 */
-	async scan(signal?: AbortSignal): Promise<PDFScannedImage | undefined> {
+	scan(signal?: AbortSignal): Promise<PDFScannedImage | undefined>
+	scan(
+		options: { readonly decoded?: true },
+		signal?: AbortSignal,
+	): Promise<PDFScannedImage | undefined>
+	scan(
+		options: { readonly decoded: false },
+		signal?: AbortSignal,
+	): Promise<PDFScannedJPEG | Extract<PDFScannedImage, { readonly format: 'raw' }> | undefined>
+	scan(options?: PDFScanOptions, signal?: AbortSignal): Promise<PDFScanResult | undefined>
+	async scan(
+		optionsOrSignal?: PDFScanOptions | AbortSignal,
+		maybeSignal?: AbortSignal,
+	): Promise<PDFScanResult | undefined> {
+		const isSignal = isInstance(optionsOrSignal, AbortSignal)
+		const rawOptions = isSignal ? undefined : optionsOrSignal
+		const signal = isSignal ? optionsOrSignal : maybeSignal
 		checkPDFSignal(signal, 'Extracting scanned PDF page')
+		const { decoded } = resolveOptionFields(
+			rawOptions ?? {},
+			{ decoded: defaultOption(isBoolean, true) },
+			{
+				door: 'PDFPageRenderer.scan',
+				refuse: (fault) =>
+					new PDFError(optionFaultToError(fault, 'PDFPageRenderer.scan').message, {
+						code: 'FORMAT',
+						context: { path: fault.path, reason: fault.reason },
+					}),
+			},
+		)
 		const page = this.#page
 		const pageResources = await page.resources(signal)
 		const pageContent = await page.contents(signal)
@@ -375,12 +505,21 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			Math.abs(imageCtm[5] - cy0) < 0.5
 
 		if (isDirectJpeg && cropMatchesImage) {
-			const decoded = this.#decodeJPEG(xobjEntry.raw)
+			if (!decoded) {
+				const frame = this.#readJPEGFrame(xobjEntry.raw)
+				return {
+					format: 'jpeg',
+					width: frame.width,
+					height: frame.height,
+					jpeg: xobjEntry.raw,
+				}
+			}
+			const decodedImage = this.#decodeJPEG(xobjEntry.raw)
 			return {
 				format: 'jpeg',
-				width: decoded.width,
-				height: decoded.height,
-				pixels: decoded.rgb,
+				width: decodedImage.width,
+				height: decodedImage.height,
+				pixels: decodedImage.rgb,
 				jpeg: xobjEntry.raw,
 			}
 		}
@@ -1024,31 +1163,32 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		| undefined {
 		const frame = this.#readJPEGFrame(bytes)
 		if (frame.progressive || frame.components.length !== 4) return undefined
-		const quantizers = new Map<number, Uint16Array>()
-		const huffmanDC = new Map<
-			number,
-			{
-				readonly counts: Uint8Array
-				readonly symbols: Uint8Array
-				readonly maxCode: Int32Array
-				readonly valPtr: Int32Array
-				readonly minCode: Int32Array
-			}
-		>()
-		const huffmanAC = new Map<
-			number,
-			{
-				readonly counts: Uint8Array
-				readonly symbols: Uint8Array
-				readonly maxCode: Int32Array
-				readonly valPtr: Int32Array
-				readonly minCode: Int32Array
-			}
-		>()
+		const quantizers = new Array<Uint16Array | undefined>(16)
+		const huffmanDC = new Array<
+			| {
+					readonly fast: Int16Array
+					readonly symbols: Uint8Array
+					readonly maxCode: Int32Array
+					readonly valPtr: Int32Array
+					readonly minCode: Int32Array
+			  }
+			| undefined
+		>(16)
+		const huffmanAC = new Array<
+			| {
+					readonly fast: Int16Array
+					readonly symbols: Uint8Array
+					readonly maxCode: Int32Array
+					readonly valPtr: Int32Array
+					readonly minCode: Int32Array
+			  }
+			| undefined
+		>(16)
+		const dcSelectors = new Int32Array(4)
+		const acSelectors = new Int32Array(4)
 		let restartInterval = 0
 		let scanStart = -1
-		let scanSelectors: ReadonlyArray<{ readonly dc: number; readonly ac: number }> | undefined =
-			undefined
+		let hasScanSelectors = false
 		let pos = 2
 		for (let at = 2; at + 3 < bytes.length; at = pos) {
 			if (bytes[at] !== 0xff) break
@@ -1089,7 +1229,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					} else {
 						break
 					}
-					quantizers.set(id, table)
+					quantizers[id] = table
 				}
 			} else if (marker === 0xc4) {
 				let hPos = markerPos + 3
@@ -1097,11 +1237,12 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 					const info = bytes[hAt] ?? 0
 					const cls = info >>> 4
 					const id = info & 0x0f
-					const counts = bytes.slice(hAt + 1, hAt + 17)
+					const counts = bytes.subarray(hAt + 1, hAt + 17)
 					let total = 0
 					for (let b = 0; b < 16; b += 1) total += counts[b] ?? 0
 					if (hAt + 17 + total > segEnd) break
 					const symbols = bytes.slice(hAt + 17, hAt + 17 + total)
+					const fast = new Int16Array(256).fill(-1)
 					const minCode = new Int32Array(17)
 					const maxCode = new Int32Array(17)
 					const valPtr = new Int32Array(17)
@@ -1113,6 +1254,18 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 						if (c > 0) {
 							valPtr[bits] = symIdx
 							minCode[bits] = code
+							if (bits <= 8) {
+								const shift = 8 - bits
+								const span = 1 << shift
+								for (let i = 0; i < c; i += 1) {
+									const sym = symbols[symIdx + i] ?? 0
+									const packed = (bits << 8) | sym
+									const basePrefix = (code + i) << shift
+									for (let p = 0; p < span; p += 1) {
+										fast[basePrefix + p] = packed
+									}
+								}
+							}
 							code += c
 							maxCode[bits] = code - 1
 							symIdx += c
@@ -1121,9 +1274,9 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 						}
 						code <<= 1
 					}
-					const built = { counts, symbols, maxCode, valPtr, minCode }
-					if (cls === 0) huffmanDC.set(id, built)
-					else huffmanAC.set(id, built)
+					const built = { fast, symbols, maxCode, valPtr, minCode }
+					if (cls === 0) huffmanDC[id] = built
+					else huffmanAC[id] = built
 					hPos = hAt + 17 + total
 				}
 			} else if (marker === 0xdd && segLen >= 4) {
@@ -1131,51 +1284,45 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 			} else if (marker === 0xda) {
 				const ns = bytes[markerPos + 3] ?? 0
 				if (ns !== 4 || markerPos + 4 + ns * 2 > segEnd) return undefined
-				const selectorMap = new Map<number, { readonly dc: number; readonly ac: number }>()
-				for (let idx = 0; idx < 4; idx += 1) {
-					const cid = bytes[markerPos + 4 + idx * 2] ?? 0
-					const sel = bytes[markerPos + 5 + idx * 2] ?? 0
-					selectorMap.set(cid, { dc: sel >>> 4, ac: sel & 0x0f })
+				for (let compIdx = 0; compIdx < 4; compIdx += 1) {
+					const comp = frame.components[compIdx]
+					if (comp === undefined) continue
+					for (let idx = 0; idx < 4; idx += 1) {
+						const cid = bytes[markerPos + 4 + idx * 2] ?? 0
+						if (cid === comp.id) {
+							const sel = bytes[markerPos + 5 + idx * 2] ?? 0
+							dcSelectors[compIdx] = sel >>> 4
+							acSelectors[compIdx] = sel & 0x0f
+							break
+						}
+					}
 				}
-				scanSelectors = frame.components.map((c) => selectorMap.get(c.id) ?? { dc: 0, ac: 0 })
+				hasScanSelectors = true
 				scanStart = segEnd
 				break
 			}
 			pos = segEnd
 		}
-		if (scanStart < 0 || scanSelectors === undefined) return undefined
+		if (scanStart < 0 || !hasScanSelectors) return undefined
 		const c0 = frame.components[0]
 		const c1 = frame.components[1]
 		const c2 = frame.components[2]
 		const c3 = frame.components[3]
-		const sel0 = scanSelectors[0]
-		const sel1 = scanSelectors[1]
-		const sel2 = scanSelectors[2]
-		const sel3 = scanSelectors[3]
-		if (
-			c0 === undefined ||
-			c1 === undefined ||
-			c2 === undefined ||
-			c3 === undefined ||
-			sel0 === undefined ||
-			sel1 === undefined ||
-			sel2 === undefined ||
-			sel3 === undefined
-		) {
+		if (c0 === undefined || c1 === undefined || c2 === undefined || c3 === undefined) {
 			return undefined
 		}
-		const q0 = quantizers.get(c0.quantizer)
-		const q1 = quantizers.get(c1.quantizer)
-		const q2 = quantizers.get(c2.quantizer)
-		const q3 = quantizers.get(c3.quantizer)
-		const dcT0 = huffmanDC.get(sel0.dc)
-		const dcT1 = huffmanDC.get(sel1.dc)
-		const dcT2 = huffmanDC.get(sel2.dc)
-		const dcT3 = huffmanDC.get(sel3.dc)
-		const acT0 = huffmanAC.get(sel0.ac)
-		const acT1 = huffmanAC.get(sel1.ac)
-		const acT2 = huffmanAC.get(sel2.ac)
-		const acT3 = huffmanAC.get(sel3.ac)
+		const q0 = quantizers[c0.quantizer]
+		const q1 = quantizers[c1.quantizer]
+		const q2 = quantizers[c2.quantizer]
+		const q3 = quantizers[c3.quantizer]
+		const dcT0 = huffmanDC[dcSelectors[0] ?? 0]
+		const dcT1 = huffmanDC[dcSelectors[1] ?? 0]
+		const dcT2 = huffmanDC[dcSelectors[2] ?? 0]
+		const dcT3 = huffmanDC[dcSelectors[3] ?? 0]
+		const acT0 = huffmanAC[acSelectors[0] ?? 0]
+		const acT1 = huffmanAC[acSelectors[1] ?? 0]
+		const acT2 = huffmanAC[acSelectors[2] ?? 0]
+		const acT3 = huffmanAC[acSelectors[3] ?? 0]
 		if (
 			q0 === undefined ||
 			q1 === undefined ||
@@ -1192,92 +1339,88 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		) {
 			return undefined
 		}
-		const blocks0: Uint8Array[] = []
-		const blocks1: Uint8Array[] = []
-		const blocks2: Uint8Array[] = []
-		const blocks3: Uint8Array[] = []
-		let offset = scanStart
-		let buf = 0
-		let bits = 0
-		let dc0 = 0
-		let dc1 = 0
-		let dc2 = 0
-		let dc3 = 0
-		let mcuCount = 0
+		const plane0 = new Uint8Array(c0.stride * c0.rows)
+		const plane1 = new Uint8Array(c1.stride * c1.rows)
+		const plane2 = new Uint8Array(c2.stride * c2.rows)
+		const plane3 = new Uint8Array(c3.stride * c3.rows)
+		const coeffs = new Int16Array(64)
+		const state = new Int32Array(5)
+		state[0] = scanStart
+		const dc = new Int32Array(4)
 		for (let mcuY = 0; mcuY < frame.rows; mcuY += 1) {
 			for (let mcuX = 0; mcuX < frame.columns; mcuX += 1) {
+				const mcuCount = mcuY * frame.columns + mcuX
 				if (restartInterval > 0 && mcuCount > 0 && mcuCount % restartInterval === 0) {
-					buf = 0
-					bits = 0
-					dc0 = 0
-					dc1 = 0
-					dc2 = 0
-					dc3 = 0
-					if (bytes[offset] === 0xff) {
-						const m = bytes[offset + 1] ?? 0
-						if (m >= 0xd0 && m <= 0xd7) offset += 2
+					state[1] = 0
+					state[2] = 0
+					state[4] = 0
+					dc.fill(0)
+					const off: number = state[0] ?? 0
+					if (bytes[off] === 0xff) {
+						const m = bytes[off + 1] ?? 0
+						if (m >= 0xd0 && m <= 0xd7) state[0] = off + 2
 					}
 				}
-				const [nextDc0, o0, b0, n0] = this.#decodeJPEGComponentMCU(
+				dc[0] = this.#decodeJPEGComponentMCU(
 					bytes,
-					offset,
-					buf,
-					bits,
-					dc0,
+					state,
+					dc[0] ?? 0,
+					mcuX,
+					mcuY,
 					c0.horizontal,
 					c0.vertical,
 					dcT0,
 					acT0,
 					q0,
-					blocks0,
+					coeffs,
+					plane0,
+					c0.stride,
 				)
-				const [nextDc1, o1, b1, n1] = this.#decodeJPEGComponentMCU(
+				dc[1] = this.#decodeJPEGComponentMCU(
 					bytes,
-					o0,
-					b0,
-					n0,
-					dc1,
+					state,
+					dc[1] ?? 0,
+					mcuX,
+					mcuY,
 					c1.horizontal,
 					c1.vertical,
 					dcT1,
 					acT1,
 					q1,
-					blocks1,
+					coeffs,
+					plane1,
+					c1.stride,
 				)
-				const [nextDc2, o2, b2, n2] = this.#decodeJPEGComponentMCU(
+				dc[2] = this.#decodeJPEGComponentMCU(
 					bytes,
-					o1,
-					b1,
-					n1,
-					dc2,
+					state,
+					dc[2] ?? 0,
+					mcuX,
+					mcuY,
 					c2.horizontal,
 					c2.vertical,
 					dcT2,
 					acT2,
 					q2,
-					blocks2,
+					coeffs,
+					plane2,
+					c2.stride,
 				)
-				const [nextDc3, o3, b3, n3] = this.#decodeJPEGComponentMCU(
+				dc[3] = this.#decodeJPEGComponentMCU(
 					bytes,
-					o2,
-					b2,
-					n2,
-					dc3,
+					state,
+					dc[3] ?? 0,
+					mcuX,
+					mcuY,
 					c3.horizontal,
 					c3.vertical,
 					dcT3,
 					acT3,
 					q3,
-					blocks3,
+					coeffs,
+					plane3,
+					c3.stride,
 				)
-				dc0 = nextDc0
-				dc1 = nextDc1
-				dc2 = nextDc2
-				dc3 = nextDc3
-				offset = o3
-				buf = b3
-				bits = n3
-				mcuCount += 1
 			}
 		}
 		const width = frame.width
@@ -1291,236 +1434,220 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		const v2 = frame.vertical / c2.vertical
 		const h3 = frame.horizontal / c3.horizontal
 		const v3 = frame.vertical / c3.vertical
+		const cx0Map = new Uint16Array(width)
+		const cx1Map = new Uint16Array(width)
+		const cx2Map = new Uint16Array(width)
+		const cx3Map = new Uint16Array(width)
+		const maxCx0 = c0.width - 1
+		const maxCx1 = c1.width - 1
+		const maxCx2 = c2.width - 1
+		const maxCx3 = c3.width - 1
+		for (let x = 0; x < width; x += 1) {
+			cx0Map[x] = Math.min(maxCx0, Math.floor(x / h0))
+			cx1Map[x] = Math.min(maxCx1, Math.floor(x / h1))
+			cx2Map[x] = Math.min(maxCx2, Math.floor(x / h2))
+			cx3Map[x] = Math.min(maxCx3, Math.floor(x / h3))
+		}
+		const stride0 = c0.stride
+		const stride1 = c1.stride
+		const stride2 = c2.stride
+		const stride3 = c3.stride
+		const maxCy0 = c0.height - 1
+		const maxCy1 = c1.height - 1
+		const maxCy2 = c2.height - 1
+		const maxCy3 = c3.height - 1
 		for (let y = 0; y < height; y += 1) {
-			const cy0 = Math.min(c0.height - 1, Math.floor(y / v0))
-			const cy1 = Math.min(c1.height - 1, Math.floor(y / v1))
-			const cy2 = Math.min(c2.height - 1, Math.floor(y / v2))
-			const cy3 = Math.min(c3.height - 1, Math.floor(y / v3))
+			const rowOff0 = Math.min(maxCy0, Math.floor(y / v0)) * stride0
+			const rowOff1 = Math.min(maxCy1, Math.floor(y / v1)) * stride1
+			const rowOff2 = Math.min(maxCy2, Math.floor(y / v2)) * stride2
+			const rowOff3 = Math.min(maxCy3, Math.floor(y / v3)) * stride3
 			const dstRow = y * width * 4
-			for (let x = 0; x < width; x += 1) {
-				const cx0 = Math.min(c0.width - 1, Math.floor(x / h0))
-				const cx1 = Math.min(c1.width - 1, Math.floor(x / h1))
-				const cx2 = Math.min(c2.width - 1, Math.floor(x / h2))
-				const cx3 = Math.min(c3.width - 1, Math.floor(x / h3))
-				const s0 = this.#sampleJPEGBlock(
-					blocks0,
-					frame.columns,
-					c0.horizontal,
-					c0.vertical,
-					cx0,
-					cy0,
-				)
-				const s1 = this.#sampleJPEGBlock(
-					blocks1,
-					frame.columns,
-					c1.horizontal,
-					c1.vertical,
-					cx1,
-					cy1,
-				)
-				const s2 = this.#sampleJPEGBlock(
-					blocks2,
-					frame.columns,
-					c2.horizontal,
-					c2.vertical,
-					cx2,
-					cy2,
-				)
-				const s3 = this.#sampleJPEGBlock(
-					blocks3,
-					frame.columns,
-					c3.horizontal,
-					c3.vertical,
-					cx3,
-					cy3,
-				)
-				const dst = dstRow + x * 4
-				if (adobeTransform === 2) {
+			if (adobeTransform === 2) {
+				for (let x = 0; x < width; x += 1) {
+					const s0 = plane0[rowOff0 + (cx0Map[x] ?? 0)] ?? 0
+					const s1 = plane1[rowOff1 + (cx1Map[x] ?? 0)] ?? 0
+					const s2 = plane2[rowOff2 + (cx2Map[x] ?? 0)] ?? 0
+					const s3 = plane3[rowOff3 + (cx3Map[x] ?? 0)] ?? 0
 					const cb = s1 - 128
 					const cr = s2 - 128
 					const r = Math.max(0, Math.min(255, Math.round(s0 + 1.402 * cr)))
 					const g = Math.max(0, Math.min(255, Math.round(s0 - 0.344136 * cb - 0.714136 * cr)))
 					const b = Math.max(0, Math.min(255, Math.round(s0 + 1.772 * cb)))
+					const dst = dstRow + x * 4
 					samples[dst] = 255 - r
 					samples[dst + 1] = 255 - g
 					samples[dst + 2] = 255 - b
 					samples[dst + 3] = s3
-				} else {
-					samples[dst] = s0
-					samples[dst + 1] = s1
-					samples[dst + 2] = s2
-					samples[dst + 3] = s3
+				}
+			} else {
+				for (let x = 0; x < width; x += 1) {
+					const dst = dstRow + x * 4
+					samples[dst] = plane0[rowOff0 + (cx0Map[x] ?? 0)] ?? 0
+					samples[dst + 1] = plane1[rowOff1 + (cx1Map[x] ?? 0)] ?? 0
+					samples[dst + 2] = plane2[rowOff2 + (cx2Map[x] ?? 0)] ?? 0
+					samples[dst + 3] = plane3[rowOff3 + (cx3Map[x] ?? 0)] ?? 0
 				}
 			}
 		}
 		return { width, height, samples }
 	}
 
-	// Decodes all 8x8 blocks for one component inside one MCU and appends them in MCU order.
+	// Decodes all 8x8 blocks for one component inside one MCU directly into its flat component plane.
 	#decodeJPEGComponentMCU(
 		bytes: Uint8Array,
-		startOffset: number,
-		startBuf: number,
-		startBits: number,
+		state: Int32Array,
 		startDc: number,
+		mcuX: number,
+		mcuY: number,
 		horizontal: number,
 		vertical: number,
 		dcTable: {
+			readonly fast: Int16Array
 			readonly maxCode: Int32Array
 			readonly valPtr: Int32Array
 			readonly minCode: Int32Array
 			readonly symbols: Uint8Array
 		},
 		acTable: {
+			readonly fast: Int16Array
 			readonly maxCode: Int32Array
 			readonly valPtr: Int32Array
 			readonly minCode: Int32Array
 			readonly symbols: Uint8Array
 		},
 		qTable: Uint16Array,
-		blocks: Uint8Array[],
-	): readonly [dc: number, offset: number, buf: number, bits: number] {
-		let dc = startDc
-		let offset = startOffset
-		let buf = startBuf
-		let bits = startBits
-		const count = horizontal * vertical
-		for (let idx = 0; idx < count; idx += 1) {
-			const [dcCat, o0, b0, n0] = this.#readJPEGHuffman(bytes, offset, buf, bits, dcTable)
-			const [dcDiff, o1, b1, n1] =
-				dcCat > 0 ? this.#readJPEGValue(bytes, o0, b0, n0, dcCat) : ([0, o0, b0, n0] as const)
-			dc += dcDiff
-			const acByZigzag = new Map<number, number>()
-			let acOffset = o1
-			let acBuf = b1
-			let acBits = n1
-			let k = 1
-			for (let step = 0; step < 63 && k < 64; step += 1) {
-				const [rs, ro, rb, rn] = this.#readJPEGHuffman(bytes, acOffset, acBuf, acBits, acTable)
-				acOffset = ro
-				acBuf = rb
-				acBits = rn
-				if (rs === 0) break
-				const run = rs >>> 4
-				const size = rs & 0x0f
-				k += run
-				if (k >= 64) break
-				if (size > 0) {
-					const [val, vo, vb, vn] = this.#readJPEGValue(bytes, acOffset, acBuf, acBits, size)
-					acOffset = vo
-					acBuf = vb
-					acBits = vn
-					acByZigzag.set(k, val)
-				}
-				k += 1
-			}
-			const coeffs = new Int16Array(64)
-			coeffs[0] = dc
-			for (let n = 1; n < 64; n += 1) {
-				coeffs[n] = acByZigzag.get(PDFPageRenderer.#NATURAL_TO_ZIGZAG[n] ?? n) ?? 0
-			}
-			blocks.push(computeJPEGIDCT(coeffs, qTable))
-			offset = acOffset
-			buf = acBuf
-			bits = acBits
-		}
-		return [dc, offset, buf, bits]
-	}
-
-	// Samples one decoded pixel from MCU-ordered 8x8 component blocks.
-	#sampleJPEGBlock(
-		blocks: readonly Uint8Array[],
-		mcuColumns: number,
-		horizontal: number,
-		vertical: number,
-		cx: number,
-		cy: number,
+		coeffs: Int16Array,
+		plane: Uint8Array,
+		planeStride: number,
 	): number {
-		const bxTotal = cx >>> 3
-		const byTotal = cy >>> 3
-		const mcuX = Math.floor(bxTotal / horizontal)
-		const mcuY = Math.floor(byTotal / vertical)
-		const bx = bxTotal - mcuX * horizontal
-		const by = byTotal - mcuY * vertical
-		const blockIdx = (mcuY * mcuColumns + mcuX) * (horizontal * vertical) + by * horizontal + bx
-		return blocks[blockIdx]?.[((cy & 7) << 3) + (cx & 7)] ?? 0
+		state[3] = startDc
+		for (let by = 0; by < vertical; by += 1) {
+			for (let bx = 0; bx < horizontal; bx += 1) {
+				coeffs.fill(0)
+				const dcCat = this.#readJPEGHuffman(bytes, state, dcTable)
+				const dcDiff = dcCat > 0 ? this.#readJPEGValue(bytes, state, dcCat) : 0
+				const dc: number = (state[3] ?? 0) + dcDiff
+				state[3] = dc
+				coeffs[0] = dc
+				let k = 1
+				for (let step = 0; step < 63 && k < 64; step += 1) {
+					const rs = this.#readJPEGHuffman(bytes, state, acTable)
+					if (rs === 0) break
+					const run = rs >>> 4
+					const size = rs & 0x0f
+					k += run
+					if (k >= 64) break
+					if (size > 0) {
+						coeffs[PDFPageRenderer.#ZIGZAG_TO_NATURAL[k] ?? k] = this.#readJPEGValue(
+							bytes,
+							state,
+							size,
+						)
+					}
+					k += 1
+				}
+				const idct = computeJPEGIDCT(coeffs, qTable)
+				const baseOffset = (mcuY * vertical + by) * 8 * planeStride + (mcuX * horizontal + bx) * 8
+				for (let r = 0; r < 8; r += 1) {
+					const dst = baseOffset + r * planeStride
+					const src = r * 8
+					plane[dst] = idct[src] ?? 0
+					plane[dst + 1] = idct[src + 1] ?? 0
+					plane[dst + 2] = idct[src + 2] ?? 0
+					plane[dst + 3] = idct[src + 3] ?? 0
+					plane[dst + 4] = idct[src + 4] ?? 0
+					plane[dst + 5] = idct[src + 5] ?? 0
+					plane[dst + 6] = idct[src + 6] ?? 0
+					plane[dst + 7] = idct[src + 7] ?? 0
+				}
+			}
+		}
+		return state[3] ?? 0
 	}
 
-	// Reads one bit from a JPEG entropy stream with `0xFF 0x00` byte-unstuffing.
-	#readJPEGBit(
-		bytes: Uint8Array,
-		offset: number,
-		buf: number,
-		bits: number,
-	): readonly [bit: number, offset: number, buf: number, bits: number] {
-		if (bits > 0) {
-			const nextBits = bits - 1
-			return [(buf >>> nextBits) & 1, offset, buf, nextBits]
+	// Refills the 32-bit MSB-aligned JPEG bit buffer up to > 24 valid bits with `0xFF 0x00` byte-unstuffing.
+	#fillJPEGBits(bytes: Uint8Array, state: Int32Array): void {
+		const byteLen = bytes.length
+		let offset = state[0] ?? 0
+		let buf = (state[1] ?? 0) >>> 0
+		let bits = state[2] ?? 0
+		let ended = (state[4] ?? 0) !== 0
+		for (let step = 0; step < 4; step += 1) {
+			if (bits > 24) break
+			if (ended || offset >= byteLen) {
+				bits += 8
+				continue
+			}
+			const b = bytes[offset] ?? 0
+			if (b === 0xff) {
+				const next = bytes[offset + 1] ?? 0
+				if (next === 0x00) {
+					offset += 2
+					buf = (buf | (0xff << (24 - bits))) >>> 0
+					bits += 8
+				} else {
+					ended = true
+					bits += 8
+				}
+			} else {
+				offset += 1
+				buf = (buf | (b << (24 - bits))) >>> 0
+				bits += 8
+			}
 		}
-		const b = bytes[offset] ?? 0
-		if (b === 0xff) {
-			const next = bytes[offset + 1] ?? 0
-			const nextOffset = next === 0x00 ? offset + 2 : offset
-			const nextBuf = next === 0x00 ? 0xff : 0
-			return [(nextBuf >>> 7) & 1, nextOffset, nextBuf, 7]
-		}
-		return [(b >>> 7) & 1, offset + 1, b, 7]
+		state[0] = offset
+		state[1] = buf | 0
+		state[2] = bits
+		state[4] = ended ? 1 : 0
 	}
 
-	// Decodes one Huffman symbol from a baseline JPEG entropy stream.
+	// Decodes one Huffman symbol from a baseline JPEG entropy stream using an 8-bit fast LUT.
 	#readJPEGHuffman(
 		bytes: Uint8Array,
-		startOffset: number,
-		startBuf: number,
-		startBits: number,
+		state: Int32Array,
 		table: {
+			readonly fast: Int16Array
 			readonly maxCode: Int32Array
 			readonly valPtr: Int32Array
 			readonly minCode: Int32Array
 			readonly symbols: Uint8Array
 		},
-	): readonly [symbol: number, offset: number, buf: number, bits: number] {
-		let code = 0
-		let offset = startOffset
-		let buf = startBuf
-		let bits = startBits
-		for (let len = 1; len <= 16; len += 1) {
-			const [bit, nextOffset, nextBuf, nextBits] = this.#readJPEGBit(bytes, offset, buf, bits)
-			offset = nextOffset
-			buf = nextBuf
-			bits = nextBits
-			code = (code << 1) | bit
+	): number {
+		if ((state[2] ?? 0) < 16) this.#fillJPEGBits(bytes, state)
+		const buf = (state[1] ?? 0) >>> 0
+		const bits = state[2] ?? 0
+		const entry = table.fast[buf >>> 24] ?? -1
+		if (entry >= 0) {
+			const len = entry >>> 8
+			state[1] = (buf << len) | 0
+			state[2] = bits - len
+			return entry & 0xff
+		}
+		for (let len = 9; len <= 16; len += 1) {
+			const code = buf >>> (32 - len)
 			const max = table.maxCode[len] ?? -1
 			if (code <= max) {
+				state[1] = (buf << len) | 0
+				state[2] = bits - len
 				const idx = (table.valPtr[len] ?? 0) + (code - (table.minCode[len] ?? 0))
-				return [table.symbols[idx] ?? 0, offset, buf, bits]
+				return table.symbols[idx] ?? 0
 			}
 		}
-		return [0, offset, buf, bits]
+		state[1] = (buf << 16) | 0
+		state[2] = bits - 16
+		return 0
 	}
 
-	// Reads a signed JPEG magnitude value of `count` bits from the entropy stream.
-	#readJPEGValue(
-		bytes: Uint8Array,
-		startOffset: number,
-		startBuf: number,
-		startBits: number,
-		count: number,
-	): readonly [value: number, offset: number, buf: number, bits: number] {
-		let value = 0
-		let offset = startOffset
-		let buf = startBuf
-		let bits = startBits
-		for (let i = 0; i < count; i += 1) {
-			const [bit, nextOffset, nextBuf, nextBits] = this.#readJPEGBit(bytes, offset, buf, bits)
-			offset = nextOffset
-			buf = nextBuf
-			bits = nextBits
-			value = (value << 1) | bit
-		}
+	// Reads a signed JPEG magnitude value of `count` bits (`1..15`) from the entropy stream.
+	#readJPEGValue(bytes: Uint8Array, state: Int32Array, count: number): number {
+		if (count === 0) return 0
+		if ((state[2] ?? 0) < count) this.#fillJPEGBits(bytes, state)
+		const buf = (state[1] ?? 0) >>> 0
+		const value = buf >>> (32 - count)
+		state[1] = (buf << count) | 0
+		state[2] = (state[2] ?? 0) - count
 		const threshold = 1 << (count - 1)
-		const signed = value < threshold ? value - ((1 << count) - 1) : value
-		return [signed, offset, buf, bits]
+		return value < threshold ? value - ((1 << count) - 1) : value
 	}
 
 	// Decodes one embedded `DCTDecode` JPEG stream through `@orkestrel/image` under document bounds.

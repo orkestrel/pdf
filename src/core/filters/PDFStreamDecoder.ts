@@ -5,18 +5,27 @@ import type {
 	PDFStream,
 	PDFStreamDecoderInterface,
 	PDFStreamDecoderOptions,
+	PDFStreamInflateFunction,
 } from '../types.js'
-import { isArray } from '@orkestrel/contract'
+import {
+	isArray,
+	isFunction,
+	optionalOption,
+	optionFaultToError,
+	requiredOption,
+	resolveOptionFields,
+} from '@orkestrel/contract'
 import { createInflateDecoder, isImageError } from '@orkestrel/image'
-import { PDFError } from '../errors.js'
+import { isPDFError, PDFError } from '../errors.js'
 import {
 	applyPDFPNGPredictor,
 	applyPDFTIFFPredictor,
+	describePDFReceivedValue,
 	readPDFBigEndianBits,
 	readPDFDecodePolicy,
 } from '../helpers.js'
 import { parsePDFHexDigit } from '../parsers.js'
-import { isPDFName } from '../validators.js'
+import { isPDFByteArray, isPDFName, isPDFStreamLimits } from '../validators.js'
 
 /**
  * Decodes PDF stream filters synchronously under byte and expansion-ratio caps.
@@ -35,14 +44,32 @@ import { isPDFName } from '../validators.js'
  */
 export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 	readonly #limits: PDFLimitPolicy['stream']
+	readonly #inflate: PDFStreamInflateFunction | undefined
 
 	/**
 	 * Creates a stream decoder bound to one set of decompression caps.
 	 *
-	 * @param options - Output byte cap, expansion ratio cap, and small-stream floor under `limits`
+	 * @param options - Output byte cap, expansion ratio cap, small-stream floor, and optional raw inflater
+	 * @throws {@link PDFError} With `FORMAT` when `inflate` is defined and not a function
 	 */
 	constructor(options: PDFStreamDecoderOptions) {
-		this.#limits = options.limits
+		const resolved = resolveOptionFields(
+			options,
+			{
+				limits: requiredOption(isPDFStreamLimits),
+				inflate: optionalOption((value): value is PDFStreamInflateFunction => isFunction(value)),
+			},
+			{
+				door: 'PDFStreamDecoder',
+				refuse: (fault) =>
+					new PDFError(optionFaultToError(fault, 'PDFStreamDecoder').message, {
+						code: 'FORMAT',
+						context: { path: fault.path, reason: fault.reason },
+					}),
+			},
+		)
+		this.#limits = resolved.limits
+		this.#inflate = resolved.inflate
 	}
 
 	/** Holds the output byte cap, expansion ratio cap, and small-stream floor this decoder enforces. */
@@ -147,8 +174,25 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 			)
 		}
 		try {
-			return createInflateDecoder(bytes, { limit, checksum: false }).decompress()
+			const inflated =
+				this.#inflate !== undefined
+					? this.#inflate(bytes.subarray(2), limit)
+					: createInflateDecoder(bytes, { limit, checksum: false }).decompress()
+			if (!isPDFByteArray(inflated)) {
+				throw new PDFError(
+					`FlateDecode custom inflate must return a Uint8Array backed by an ArrayBuffer; received ${describePDFReceivedValue(inflated)}.`,
+					{ code: 'FORMAT', context: { key: 'inflate' } },
+				)
+			}
+			if (inflated.length > limit) {
+				throw new PDFError(
+					`FlateDecode output (${inflated.length} bytes) exceeds limit of ${limit} bytes.`,
+					{ code: 'LIMIT', context: { bytes: inflated.length, limit } },
+				)
+			}
+			return inflated
 		} catch (error) {
+			if (isPDFError(error)) throw error
 			if (isImageError(error)) {
 				throw new PDFError(error.message, {
 					code: error.code === 'LIMIT' ? 'LIMIT' : 'FORMAT',
@@ -156,7 +200,10 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 					cause: error,
 				})
 			}
-			throw error
+			throw new PDFError(
+				error instanceof Error ? error.message : 'FlateDecode custom inflate failed.',
+				{ code: 'FORMAT', cause: error },
+			)
 		}
 	}
 

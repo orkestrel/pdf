@@ -2901,3 +2901,53 @@ export const PDF_STANDARD_STROKES: ReadonlyMap<
 		),
 	),
 )
+
+/**
+ * Caps the maximum number of opened {@link PDFDocumentInterface} instances retained per worker LRU cache.
+ *
+ * @example
+ * ```ts
+ * PDF_WORKER_CACHE_LIMIT // 4
+ * ```
+ */
+export const PDF_WORKER_CACHE_LIMIT = 4
+
+/**
+ * Bounds the exact full-buffer hash cutoff in bytes used by {@link hashPDFBytes} and worker blob caching.
+ *
+ * @example
+ * ```ts
+ * PDF_WORKER_HASH_LIMIT // 65536
+ * ```
+ */
+export const PDF_WORKER_HASH_LIMIT = 65_536
+
+/**
+ * Bounds the leading and trailing slice width in bytes hashed for large byte buffers in {@link hashPDFBytes}.
+ *
+ * @example
+ * ```ts
+ * PDF_WORKER_HASH_WINDOW // 16384
+ * ```
+ */
+export const PDF_WORKER_HASH_WINDOW = 16_384
+
+/**
+ * Sets the number of evenly spaced interior sample windows hashed for large byte buffers in {@link hashPDFBytes}.
+ *
+ * @example
+ * ```ts
+ * PDF_WORKER_HASH_STRIDES // 64
+ * ```
+ */
+export const PDF_WORKER_HASH_STRIDES = 64
+
+/**
+ * Sets the byte length of each interior sample window hashed for large byte buffers in {@link hashPDFBytes}.
+ *
+ * @example
+ * ```ts
+ * PDF_WORKER_HASH_SAMPLE // 64
+ * ```
+ */
+export const PDF_WORKER_HASH_SAMPLE = 64
