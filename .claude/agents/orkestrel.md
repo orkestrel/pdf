@@ -38,7 +38,7 @@ Use the catalog strictly for release layer order (`.agents/skills/orkestrel-publ
 | `@orkestrel/form`       | `0.0.26`  | L2    |
 | `@orkestrel/guide`      | `0.0.40`  | L3    |
 | `@orkestrel/html`       | `0.0.27`  | L1    |
-| `@orkestrel/image`      | `0.0.4`   | L2    |
+| `@orkestrel/image`      | `0.0.5`   | L2    |
 | `@orkestrel/indexeddb`  | `0.0.25`  | L1    |
 | `@orkestrel/infer`      | `0.0.14`  | L6    |
 | `@orkestrel/intake`     | `0.0.3`   | L1    |
@@ -51,7 +51,7 @@ Use the catalog strictly for release layer order (`.agents/skills/orkestrel-publ
 | `@orkestrel/middleware` | `0.0.44`  | L4    |
 | `@orkestrel/msg`        | `0.0.29`  | L2    |
 | `@orkestrel/ndjson`     | `0.0.25`  | L1    |
-| `@orkestrel/ollama`     | `0.0.54`  | L6    |
+| `@orkestrel/ollama`     | `0.0.55`  | L6    |
 | `@orkestrel/pdf`        | `0.0.8`   | L5    |
 | `@orkestrel/pool`       | `0.0.28`  | L2    |
 | `@orkestrel/probe`      | `0.0.38`  | L5    |
@@ -112,7 +112,7 @@ Use the catalog strictly for release layer order (`.agents/skills/orkestrel-publ
 - `@orkestrel/middleware`: runtime `@orkestrel/budget` `^0.0.25`, `@orkestrel/timeout` `^0.0.24`, `@orkestrel/contract` `^0.0.31`; peer `@orkestrel/router` `^0.0.30`, `@orkestrel/server` `^0.0.36`, `@orkestrel/database` `^0.0.36`
 - `@orkestrel/msg`: runtime `@orkestrel/html` `^0.0.27`, `@orkestrel/codec` `^0.0.19`, `@orkestrel/contract` `^0.0.31`
 - `@orkestrel/ndjson`: runtime `@orkestrel/contract` `^0.0.31`
-- `@orkestrel/ollama`: runtime `@orkestrel/tool` `^0.0.31`, `@orkestrel/agent` `^0.0.59`, `@orkestrel/budget` `^0.0.25`, `@orkestrel/ndjson` `^0.0.25`, `@orkestrel/emitter` `^0.0.23`, `@orkestrel/process` `^0.0.27`, `@orkestrel/contract` `^0.0.31`
+- `@orkestrel/ollama`: runtime `@orkestrel/tool` `^0.0.31`, `@orkestrel/agent` `^0.0.60`, `@orkestrel/budget` `^0.0.25`, `@orkestrel/ndjson` `^0.0.25`, `@orkestrel/emitter` `^0.0.23`, `@orkestrel/process` `^0.0.27`, `@orkestrel/contract` `^0.0.31`
 - `@orkestrel/pdf`: runtime `@orkestrel/codec` `^0.0.19`, `@orkestrel/image` `^0.0.4`, `@orkestrel/queue` `^0.0.32`, `@orkestrel/worker` `^0.0.34`, `@orkestrel/contract` `^0.0.31`
 - `@orkestrel/pool`: runtime `@orkestrel/emitter` `^0.0.23`, `@orkestrel/contract` `^0.0.31`
 - `@orkestrel/probe`: runtime `@orkestrel/lsp` `^0.0.22`, `@orkestrel/mcp` `^0.0.51`, `@orkestrel/pool` `^0.0.28`, `@orkestrel/tool` `^0.0.31`, `@orkestrel/emitter` `^0.0.23`, `@orkestrel/process` `^0.0.27`, `@orkestrel/timeout` `^0.0.24`, `@orkestrel/contract` `^0.0.31`; peer `vitest` `^4.1.12 \|\| ^5.1.0`, `typescript` `^6.0.3 \|\| ^7.0.2`
