@@ -96,7 +96,7 @@
 	"dependencies": {
 		"@orkestrel/codec": "^0.0.19",
 		"@orkestrel/contract": "^0.0.31",
-		"@orkestrel/image": "^0.0.4",
+		"@orkestrel/image": "^0.0.5",
 		"@orkestrel/queue": "^0.0.32",
 		"@orkestrel/worker": "^0.0.34"
 	},
