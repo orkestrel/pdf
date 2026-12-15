@@ -2348,6 +2348,59 @@ describe('cutPDFTextRuns', () => {
 		})
 		expect(regions).toHaveLength(1)
 	})
+
+	it('keeps aligned tabular grids row-ordered across column gutters while cutting multi-column prose vertically', () => {
+		const ledger: readonly PDFTextRun[] = [
+			{ box: [72, 40, 260, 54], text: 'Ledger title', size: 14, hidden: false },
+			{ box: [72, 62, 220, 73], text: 'Serial 10482', size: 11, hidden: false },
+			{ box: [72, 86, 140, 97], text: 'Field label', size: 11, hidden: false },
+			{ box: [330, 86, 360, 97], text: 'Value', size: 11, hidden: false },
+			{ box: [430, 86, 452, 97], text: 'Unit', size: 11, hidden: false },
+			{ box: [72, 108, 138, 119], text: 'Gross weight', size: 11, hidden: false },
+			{ box: [330, 108, 348, 119], text: '42', size: 11, hidden: false },
+			{ box: [430, 108, 465, 119], text: 'tonnes', size: 11, hidden: false },
+			{ box: [72, 128, 130, 139], text: 'Crew count', size: 11, hidden: false },
+			{ box: [330, 128, 342, 139], text: '8', size: 11, hidden: false },
+		]
+		const ledgerCuts = cutPDFTextRuns(ledger, PDF_DEFAULT_TEXT_LAYOUT)
+		expect(ledgerCuts).toHaveLength(2)
+		expect(ledgerCuts[0]?.map((run) => run.text)).toStrictEqual(['Ledger title', 'Serial 10482'])
+		expect(ledgerCuts[1]?.length).toBe(8)
+
+		const formGrid: readonly PDFTextRun[] = [
+			{ box: [72, 40, 220, 54], text: 'Application form', size: 14, hidden: false },
+			{ box: [72, 76, 104, 87], text: 'Serial', size: 11, hidden: false },
+			{ box: [300, 76, 336, 87], text: '91420', size: 11, hidden: false },
+			{ box: [72, 102, 125, 113], text: 'Reference', size: 11, hidden: false },
+			{ box: [300, 102, 336, 113], text: '44812', size: 11, hidden: false },
+		]
+		const formCuts = cutPDFTextRuns(formGrid, PDF_DEFAULT_TEXT_LAYOUT)
+		expect(formCuts).toHaveLength(2)
+
+		const marginMemo: readonly PDFTextRun[] = [
+			{ box: [72, 80, 102, 88], text: 'Margin', size: 8, hidden: false },
+			{ box: [120, 80, 240, 91], text: '* First reading: 12', size: 11, hidden: false },
+			{ box: [120, 93, 240, 104], text: '* Second reading: 24', size: 11, hidden: false },
+			{ box: [120, 106, 240, 117], text: '* Third reading: 36', size: 11, hidden: false },
+		]
+		const memoCuts = cutPDFTextRuns(marginMemo, PDF_DEFAULT_TEXT_LAYOUT)
+		expect(memoCuts.map((region) => region.map((run) => run.text))).toStrictEqual([
+			['Margin'],
+			['* First reading: 12', '* Second reading: 24', '* Third reading: 36'],
+		])
+
+		const threeColProse: readonly PDFTextRun[] = [
+			{ box: [72, 80, 180, 91], text: 'Col one line one', size: 11, hidden: false },
+			{ box: [72, 93, 180, 104], text: 'Col one line two', size: 11, hidden: false },
+			{ box: [72, 120, 180, 131], text: 'Col one para two', size: 11, hidden: false },
+			{ box: [230, 80, 340, 91], text: 'Col two line one', size: 11, hidden: false },
+			{ box: [230, 93, 340, 104], text: 'Col two line two', size: 11, hidden: false },
+			{ box: [230, 120, 340, 131], text: 'Col two para two', size: 11, hidden: false },
+			{ box: [406, 80, 520, 91], text: 'Col three line one', size: 11, hidden: false },
+			{ box: [406, 93, 520, 104], text: 'Col three line two', size: 11, hidden: false },
+		]
+		expect(cutPDFTextRuns(threeColProse, PDF_DEFAULT_TEXT_LAYOUT)).toHaveLength(5)
+	})
 })
 
 describe('collectPDFTextLines', () => {
@@ -2365,11 +2418,47 @@ describe('collectPDFTextLines', () => {
 		)
 		expect(lines).toStrictEqual(['a bd2', 'c'])
 	})
+
+	it('aligns multi-row column gutters (>=2 spaces) and preserves leading indentation', () => {
+		const tableLines = collectPDFTextLines(
+			[
+				{ box: [72, 100, 125, 111], text: 'Reference', size: 11, hidden: false },
+				{ box: [130, 100, 190, 111], text: 'Field label', size: 11, hidden: false },
+				{ box: [360, 100, 390, 111], text: 'Value', size: 11, hidden: false },
+				{ box: [450, 100, 472, 111], text: 'Unit', size: 11, hidden: false },
+				{ box: [72, 122, 98, 133], text: 'RF-A', size: 11, hidden: false },
+				{ box: [130, 122, 200, 133], text: 'Gross weight', size: 11, hidden: false },
+				{ box: [360, 122, 378, 133], text: '42', size: 11, hidden: false },
+				{ box: [450, 122, 485, 133], text: 'tonnes', size: 11, hidden: false },
+				{ box: [72, 142, 98, 153], text: 'RF-B', size: 11, hidden: false },
+				{ box: [130, 142, 190, 153], text: 'Crew count', size: 11, hidden: false },
+				{ box: [360, 142, 372, 153], text: '8', size: 11, hidden: false },
+			],
+			PDF_DEFAULT_TEXT_LAYOUT,
+		)
+		expect(tableLines).toHaveLength(3)
+		expect(tableLines[0]).toMatch(/^Reference {2,}Field label {2,}Value {2,}Unit$/u)
+		expect(tableLines[1]).toMatch(/^RF-A {2,}Gross weight {2,}42 {2,}tonnes$/u)
+		expect(tableLines[2]).toMatch(/^RF-B {2,}Crew count {2,}8$/u)
+		expect(tableLines[0]?.indexOf('Field label')).toBe(tableLines[1]?.indexOf('Gross weight'))
+		expect(tableLines[0]?.indexOf('Value')).toBe(tableLines[2]?.indexOf('8'))
+
+		const indentedLines = collectPDFTextLines(
+			[
+				{ box: [72, 60, 200, 71], text: 'Schedule', size: 11, hidden: false },
+				{ box: [84, 78, 220, 89], text: '- Crew count: 8', size: 11, hidden: false },
+				{ box: [96, 92, 230, 103], text: '(a) Deck: 5', size: 11, hidden: false },
+			],
+			PDF_DEFAULT_TEXT_LAYOUT,
+		)
+		expect(indentedLines).toStrictEqual(['Schedule', '  - Crew count: 8', '    (a) Deck: 5'])
+	})
 })
 
 describe('normalizePDFText', () => {
-	it('composes to NFC, collapses whitespace, and trims', () => {
-		expect(normalizePDFText('  Due \n Date:\t2026-12-19 ')).toBe('Due Date: 2026-12-19')
+	it('composes to NFC, normalizes breaks, preserves leading indents and multi-space gutters, and trims ends', () => {
+		expect(normalizePDFText('  Due \n Date:\t2026-12-19 ')).toBe('  Due Date:  2026-12-19')
+		expect(normalizePDFText(' Total  Due ')).toBe(' Total  Due')
 		expect(normalizePDFText('Café')).toBe('Café')
 		expect(normalizePDFText(' \t ')).toBe('')
 	})
@@ -2413,7 +2502,7 @@ describe('renderPDFText', () => {
 			glyphs: 21,
 			unmapped: 0,
 		})
-		expect(text).toBe('Invoice\nTotal Due\n\nPaid')
+		expect(text).toBe('Invoice\n Total  Due\n\nPaid')
 		expect(
 			renderPDFText({ index: 0, width: 1, height: 1, blocks: [], glyphs: 0, unmapped: 0 }),
 		).toBe('')

@@ -3317,6 +3317,101 @@ export function cutPDFTextRuns(
 		layout.gutter * em,
 	)
 	if (columns.length > 0) {
+		const baselineRatio = PDF_TEXT_ASCENT / (PDF_TEXT_ASCENT + PDF_TEXT_DESCENT)
+		const sorted = [...runs].sort((left, right) => {
+			const leftBase = left.box[1] + (left.box[3] - left.box[1]) * baselineRatio
+			const rightBase = right.box[1] + (right.box[3] - right.box[1]) * baselineRatio
+			return leftBase - rightBase
+		})
+		const visualLines: Array<{
+			runs: PDFTextRun[]
+			y0: number
+			y1: number
+			baseline: number
+			size: number
+			cols: number
+		}> = []
+		for (const run of sorted) {
+			const previous = visualLines.at(-1)
+			const runH = Math.max(0, run.box[3] - run.box[1])
+			const runBase = run.box[1] + runH * baselineRatio
+			const prevH = previous === undefined ? 0 : Math.max(0, previous.y1 - previous.y0)
+			const overlap =
+				previous === undefined
+					? 0
+					: Math.min(previous.y1, run.box[3]) - Math.max(previous.y0, run.box[1])
+			const shorter = Math.min(prevH, runH)
+			const taller = Math.max(prevH, runH)
+			const baselineAligned =
+				previous !== undefined &&
+				(taller <= 1.5 * shorter || Math.abs(runBase - previous.baseline) <= layout.line * shorter)
+			const joins =
+				previous !== undefined && overlap > 0 && overlap >= layout.line * shorter && baselineAligned
+			if (previous === undefined || !joins) {
+				visualLines.push({
+					runs: [run],
+					y0: run.box[1],
+					y1: run.box[3],
+					baseline: runBase,
+					size: run.size,
+					cols: 0,
+				})
+			} else {
+				previous.runs.push(run)
+				const adopt =
+					(runH > prevH && runH <= 1.5 * prevH && run.size > previous.size) ||
+					(runH < prevH && prevH > 1.5 * runH)
+				if (adopt) {
+					previous.y0 = run.box[1]
+					previous.y1 = run.box[3]
+					previous.baseline = runBase
+					previous.size = run.size
+				}
+			}
+		}
+		for (const line of visualLines) {
+			line.cols = new Set(
+				line.runs.map((run) => columns.filter((gap) => gap[1] <= run.box[0]).length),
+			).size
+		}
+		const firstMultiCol = visualLines.findIndex((line) => line.cols >= 2)
+		const lastMultiCol = visualLines.findLastIndex((line) => line.cols >= 2)
+		const multiColCount = visualLines.filter((line) => line.cols >= 2).length
+		if (firstMultiCol > 0 && multiColCount >= 2) {
+			const before = visualLines[firstMultiCol - 1]
+			const at = visualLines[firstMultiCol]
+			if (before !== undefined && at !== undefined && at.y0 - before.y1 >= layout.block * em) {
+				const prefix = visualLines.slice(0, firstMultiCol).flatMap((line) => line.runs)
+				const suffix = visualLines.slice(firstMultiCol).flatMap((line) => line.runs)
+				return [...cutPDFTextRuns(prefix, layout), ...cutPDFTextRuns(suffix, layout)]
+			}
+		}
+		if (lastMultiCol >= 0 && lastMultiCol < visualLines.length - 1 && multiColCount >= 2) {
+			const at = visualLines[lastMultiCol]
+			const after = visualLines[lastMultiCol + 1]
+			if (at !== undefined && after !== undefined && after.y0 - at.y1 >= layout.block * em) {
+				const head = visualLines.slice(0, lastMultiCol + 1).flatMap((line) => line.runs)
+				const tail = visualLines.slice(lastMultiCol + 1).flatMap((line) => line.runs)
+				return [...cutPDFTextRuns(head, layout), ...cutPDFTextRuns(tail, layout)]
+			}
+		}
+		if (visualLines.length >= 2 && multiColCount >= 2) {
+			const gaps = visualLines
+				.slice(0, -1)
+				.map((line, index) => (visualLines[index + 1]?.y0 ?? line.y1) - line.y1)
+			const minGap = Math.min(...gaps)
+			const maxGap = Math.max(...gaps)
+			const tightAlignedTable =
+				multiColCount * 2 >= visualLines.length &&
+				(columns.length >= 2
+					? maxGap <= 1.5 * em &&
+						(minGap >= 0.55 * em || (minGap >= 0.45 * em && maxGap - minGap <= 0.6 * em))
+					: minGap >= 0.65 * em && maxGap <= 1.5 * em)
+			if (tightAlignedTable) return [runs]
+			if (minGap >= layout.block * em) {
+				return visualLines.map((line) => line.runs)
+			}
+		}
 		return Array.from({ length: columns.length + 1 }, (_, index) =>
 			runs.filter((run) => columns.filter((gap) => gap[1] <= run.box[0]).length === index),
 		).flatMap((column) => cutPDFTextRuns(column, layout))
@@ -3361,7 +3456,9 @@ export function cutPDFTextRuns(
  * @remarks
  * A run joins the line above it when their vertical overlap reaches `line` of the shorter
  * height. Two runs on a line join with a space when the gap between them is wider than `word` em
- * of the larger size. Each line reads through {@link normalizePDFText}, and an empty line drops.
+ * of the larger size, and expand to multiple spaces across wide horizontal column gutters while
+ * aligning multi-row column stops and leading indentation. Each line reads through
+ * {@link normalizePDFText}, and an empty line drops.
  *
  * @param runs - Runs of one region
  * @param layout - Resolved layout thresholds
@@ -3425,41 +3522,214 @@ export function collectPDFTextLines(
 		})
 	}
 	const count = (records.at(-1)?.line ?? -1) + 1
-	return Array.from({ length: count }, (_, line) =>
+	const groupedLines = Array.from({ length: count }, (_, line) =>
 		records
 			.filter((record) => record.line === line)
 			.map((record) => record.run)
 			.sort((left, right) => left.box[0] - right.box[0]),
+	).filter((line) => line.some((run) => run.text.trim() !== ''))
+	if (groupedLines.length === 0) return []
+	const visibleRuns = groupedLines.flat().filter((run) => run.text.trim() !== '')
+	const originX = visibleRuns.reduce(
+		(min, run) => Math.min(min, run.box[0]),
+		visibleRuns[0]?.box[0] ?? 0,
 	)
-		.map((line) =>
-			normalizePDFText(
-				line
-					.map((run, index) => {
-						if (run.text.trim() === '') return ' '
-						const before = line[index - 1]
-						if (before === undefined || before.text.trim() === '') return run.text
-						const threshold = layout.word * Math.max(run.size, before.size) + (before.tracking ?? 0)
-						return run.box[0] - before.box[2] > threshold ? ` ${run.text}` : run.text
+	const visibleSizes = visibleRuns.map((run) => run.size).sort((left, right) => left - right)
+	const regionEm = Math.max(1, visibleSizes[Math.floor(visibleSizes.length / 2)] ?? 1)
+	const colUnit = 0.5 * regionEm
+	const gutters =
+		groupedLines.length < 2
+			? []
+			: findPDFGaps(
+					visibleRuns.map((run) => [run.box[0], run.box[2]] as const),
+					0.3 * regionEm,
+				).filter(([gapStart, gapEnd]) => {
+					const bridges = groupedLines.filter((line) => {
+						const lineVisible = line.filter((run) => run.text.trim() !== '')
+						const leftEnd = lineVisible
+							.filter((run) => run.box[2] <= gapStart)
+							.reduce((max, run) => Math.max(max, run.box[2]), Number.NEGATIVE_INFINITY)
+						const rightStart = lineVisible
+							.filter((run) => run.box[0] >= gapEnd)
+							.reduce((min, run) => Math.min(min, run.box[0]), Number.POSITIVE_INFINITY)
+						return Number.isFinite(leftEnd) && Number.isFinite(rightStart)
 					})
-					.join(''),
-			),
-		)
+					if (bridges.length < 2) return false
+					const maxGap = bridges.reduce((best, line) => {
+						const lineVisible = line.filter((run) => run.text.trim() !== '')
+						const leftEnd = lineVisible
+							.filter((run) => run.box[2] <= gapStart)
+							.reduce((max, run) => Math.max(max, run.box[2]), Number.NEGATIVE_INFINITY)
+						const rightStart = lineVisible
+							.filter((run) => run.box[0] >= gapEnd)
+							.reduce((min, run) => Math.min(min, run.box[0]), Number.POSITIVE_INFINITY)
+						return Math.max(best, rightStart - leftEnd)
+					}, 0)
+					return maxGap >= 0.8 * regionEm
+				})
+	if (gutters.length > 0) {
+		const slotCount = gutters.length + 1
+		const cellGrid = groupedLines.map((line) => {
+			const slots = Array.from({ length: slotCount }, (): PDFTextRun[] => [])
+			for (const run of line) {
+				if (run.text.trim() === '') continue
+				const slot = gutters.filter(([, gapEnd]) => gapEnd <= run.box[0]).length
+				slots[slot]?.push(run)
+			}
+			const nonSpaceLines = slots.map((cellRuns) => {
+				if (cellRuns.length === 0) return { text: '', x0: Number.POSITIVE_INFINITY, size: regionEm }
+				const joined = cellRuns
+					.map((run, index) => {
+						if (index === 0) return run.text
+						const before = cellRuns[index - 1]
+						if (before === undefined) return run.text
+						const threshold = layout.word * Math.max(run.size, before.size) + (before.tracking ?? 0)
+						const hasSpaceBetween = line.some(
+							(gapRun) =>
+								gapRun.text.trim() === '' &&
+								gapRun.box[0] >= before.box[2] - 0.5 &&
+								gapRun.box[2] <= run.box[0] + 0.5,
+						)
+						return hasSpaceBetween || run.box[0] - before.box[2] > threshold
+							? ` ${run.text}`
+							: run.text
+					})
+					.join('')
+				return {
+					text: normalizePDFText(joined),
+					x0: cellRuns[0]?.box[0] ?? originX,
+					size: Math.max(1, cellRuns[0]?.size ?? regionEm),
+				}
+			})
+			return nonSpaceLines
+		})
+		const colStops = Array.from({ length: slotCount }, () => ({
+			minX: Number.POSITIVE_INFINITY,
+			maxEnd: 0,
+			start: 0,
+		}))
+		for (let slot = 0; slot < slotCount; slot += 1) {
+			const minX = cellGrid.reduce((min, row) => {
+				const cell = row[slot]
+				return cell !== undefined && cell.text !== '' ? Math.min(min, cell.x0) : min
+			}, Number.POSITIVE_INFINITY)
+			const prevStop = colStops[slot - 1]
+			const rawStart = Number.isFinite(minX)
+				? Math.max(0, Math.round((minX - originX) / colUnit))
+				: 0
+			const start =
+				slot === 0 ? 0 : Math.max(rawStart, (prevStop?.start ?? 0) + (prevStop?.maxEnd ?? 0) + 2)
+			const maxEnd = cellGrid.reduce((max, row) => {
+				const cell = row[slot]
+				if (cell === undefined || cell.text === '') return max
+				const indent =
+					slot === 0 && cell.x0 - originX >= 0.5 * cell.size
+						? Math.max(2, Math.round((cell.x0 - originX) / colUnit))
+						: 0
+				return Math.max(max, indent + cell.text.length)
+			}, 0)
+			const stop = colStops[slot]
+			if (stop !== undefined) {
+				stop.minX = minX
+				stop.maxEnd = maxEnd
+				stop.start = start
+			}
+		}
+		return cellGrid
+			.map((row) => {
+				const state = { out: '', col: 0 }
+				for (let slot = 0; slot < slotCount; slot += 1) {
+					const cell = row[slot]
+					if (cell === undefined || cell.text === '') continue
+					const baseStart = colStops[slot]?.start ?? state.col
+					const indent =
+						slot === 0 && cell.x0 - originX >= 0.5 * cell.size
+							? Math.max(2, Math.round((cell.x0 - originX) / colUnit))
+							: 0
+					const target = slot === 0 ? indent : Math.max(state.col + 2, baseStart)
+					if (target > state.col) state.out += ' '.repeat(target - state.col)
+					state.out += cell.text
+					state.col = target + cell.text.length
+				}
+				return normalizePDFText(state.out)
+			})
+			.filter((line) => line !== '')
+	}
+	return groupedLines
+		.map((line) => {
+			const firstIdx = line.findIndex((run) => run.text.trim() !== '')
+			const lastIdx = line.findLastIndex((run) => run.text.trim() !== '')
+			if (firstIdx < 0 || lastIdx < 0) return ''
+			const first = line[firstIdx]
+			if (first === undefined) return ''
+			const firstDx = first.box[0] - originX
+			const leadingSpaces =
+				firstDx >= 0.5 * Math.max(1, first.size) ? Math.max(2, Math.round(firstDx / colUnit)) : 0
+			const state: {
+				out: string
+				col: number
+				lastVisible: PDFTextRun | undefined
+				pendingSpaces: number
+			} = {
+				out: ' '.repeat(leadingSpaces),
+				col: leadingSpaces,
+				lastVisible: undefined,
+				pendingSpaces: 0,
+			}
+			for (let index = firstIdx; index <= lastIdx; index += 1) {
+				const run = line[index]
+				if (run === undefined) continue
+				if (run.text.trim() === '') {
+					state.pendingSpaces += Math.max(1, run.text.length)
+					continue
+				}
+				if (state.lastVisible !== undefined) {
+					const before = state.lastVisible
+					const maxSize = Math.max(run.size, before.size)
+					const tracking = before.tracking ?? 0
+					const geomGap = run.box[0] - before.box[2]
+					const wordThreshold = layout.word * maxSize + tracking
+					const gutterThreshold =
+						Math.max(layout.word, Math.min(layout.gutter, 1)) * maxSize + tracking
+					if (state.pendingSpaces >= 2 || geomGap > gutterThreshold) {
+						const targetCol = Math.round((run.box[0] - originX) / colUnit)
+						const spaces = Math.max(2, state.pendingSpaces, targetCol - state.col)
+						state.out += ' '.repeat(spaces)
+						state.col += spaces
+					} else if (state.pendingSpaces >= 1 || geomGap > wordThreshold) {
+						state.out += ' '
+						state.col += 1
+					}
+				}
+				state.out += run.text
+				state.col += run.text.length
+				state.lastVisible = run
+				state.pendingSpaces = 0
+			}
+			return normalizePDFText(state.out)
+		})
 		.filter((line) => line !== '')
 }
 
 /**
- * Normalizes extracted text: NFC composition, whitespace runs collapsed to one space, and the ends trimmed.
+ * Normalizes extracted text: NFC composition, normalized line breaks, preserved indentation and multi-space gutters, and trailing whitespace trimmed.
  *
  * @param text - Raw extracted text
  * @returns The normalized text
  *
  * @example
  * ```ts
- * normalizePDFText('  Due \n Date:\t2026-12-19 ') // 'Due Date: 2026-12-19'
+ * normalizePDFText('  Due \n Date:\t2026-12-19 ') // '  Due Date:  2026-12-19'
  * ```
  */
 export function normalizePDFText(text: string): string {
-	return text.normalize('NFC').replace(/\s+/gu, ' ').trim()
+	const nfc = text.normalize('NFC')
+	if (nfc.trim() === '') return ''
+	return nfc
+		.replace(/[ \t]*[\r\n\v\f\u2028\u2029]+[ \t]*/gu, ' ')
+		.replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]/gu, ' ')
+		.replace(/\t/gu, '  ')
+		.replace(/ +$/u, '')
 }
 
 /**
@@ -3524,7 +3794,7 @@ export function collectPDFTextBlocks(
  *
  * @example
  * ```ts
- * renderPDFText({ index: 0, width: 612, height: 792, blocks: [{ box: [0, 0, 1, 1], lines: ['Invoice', ' Total  Due '] }], glyphs: 17, unmapped: 0 }) // 'Invoice\nTotal Due'
+ * renderPDFText({ index: 0, width: 612, height: 792, blocks: [{ box: [0, 0, 1, 1], lines: ['Invoice', ' Total  Due '] }], glyphs: 17, unmapped: 0 }) // 'Invoice\n Total  Due'
  * ```
  */
 export function renderPDFText(page: PDFTextPage): string {

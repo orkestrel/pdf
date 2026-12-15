@@ -156,7 +156,7 @@ describe('PDFPageAnalyzer', () => {
 		const merged = await createPDFPageAnalyzer(await document.page(2), {
 			layout: { gutter: 1000 },
 		}).text()
-		expect(renderPDFText(merged)).toContain('Left alpha one Right gamma one')
+		expect(renderPDFText(merged)).toMatch(/Left alpha one {2,}Right gamma one/u)
 	})
 
 	it('profiles an invisible OCR layer over a scanned image as a scanned page', async () => {
@@ -375,5 +375,54 @@ describe('PDFPageAnalyzer', () => {
 		// Only INSIDE (6) + OCR (3) = 9 glyphs inside crop box; hidden = 3.
 		expect(prof2.glyphs).toBe(9)
 		expect(prof2.hidden).toBe(3)
+	})
+
+	it('preserves column gutters and outline indentation across itemized tables, form grids, and nested lists', async () => {
+		const pageStream = [
+			'BT /F1 14 Tf 72 740 Td (Berth Manifest) Tj ET',
+			'BT /F1 11 Tf 72 718 Td (Serial 10482) Tj ET',
+			'BT /F1 11 Tf 72 694 Td (Reference) Tj ET',
+			'BT /F1 11 Tf 130 694 Td (Field label) Tj ET',
+			'BT /F1 11 Tf 360 694 Td (Value) Tj ET',
+			'BT /F1 11 Tf 450 694 Td (Unit) Tj ET',
+			'BT /F1 11 Tf 72 672 Td (RF-A) Tj ET',
+			'BT /F1 11 Tf 130 672 Td (Gross weight) Tj ET',
+			'BT /F1 11 Tf 360 672 Td (42) Tj ET',
+			'BT /F1 11 Tf 450 672 Td (tonnes) Tj ET',
+			'BT /F1 11 Tf 72 652 Td (RF-B) Tj ET',
+			'BT /F1 11 Tf 130 652 Td (Crew count) Tj ET',
+			'BT /F1 11 Tf 360 652 Td (8) Tj ET',
+			'BT /F1 11 Tf 72 600 Td (Inspection notes) Tj ET',
+			'BT /F1 11 Tf 84 582 Td (- Hull check: 4) Tj ET',
+			'BT /F1 11 Tf 96 568 Td ((a) Valve pressure: 120) Tj ET',
+		].join('\n')
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+					),
+				},
+				{ id: 4, body: encodeASCIIBytes('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>') },
+				buildPDFStreamObject(5, '', encodeASCIIBytes(pageStream)),
+			],
+			1,
+		)
+		const doc = await createPDFDocument(pdf)
+		const extracted = renderPDFText(await createPDFPageAnalyzer(await doc.page(0)).text())
+		const lines = extracted.split('\n')
+		const header = lines.find((line) => line.startsWith('Reference'))
+		const rowA = lines.find((line) => line.startsWith('RF-A'))
+		const rowB = lines.find((line) => line.startsWith('RF-B'))
+		expect(header).toMatch(/^Reference {2,}Field label {2,}Value {2,}Unit$/u)
+		expect(rowA).toMatch(/^RF-A {2,}Gross weight {2,}42 {2,}tonnes$/u)
+		expect(rowB).toMatch(/^RF-B {2,}Crew count {2,}8$/u)
+		expect(header?.indexOf('Field label')).toBe(rowA?.indexOf('Gross weight'))
+		expect(header?.indexOf('Value')).toBe(rowB?.indexOf('8'))
+		expect(lines).toContain('  - Hull check: 4')
+		expect(lines).toContain('    (a) Valve pressure: 120')
 	})
 })
