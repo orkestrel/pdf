@@ -3401,14 +3401,43 @@ export function cutPDFTextRuns(
 				.map((line, index) => (visualLines[index + 1]?.y0 ?? line.y1) - line.y1)
 			const minGap = Math.min(...gaps)
 			const maxGap = Math.max(...gaps)
+			const firstGap = columns[0]
+			const twoColProse =
+				columns.length === 1 &&
+				firstGap !== undefined &&
+				visualLines.filter((line) => {
+					if (line.cols < 2) return false
+					const leftText = line.runs
+						.filter((run) => run.box[0] < firstGap[1])
+						.map((run) => run.text)
+						.join(' ')
+						.trim()
+					const rightText = line.runs
+						.filter((run) => run.box[0] >= firstGap[1])
+						.map((run) => run.text)
+						.join(' ')
+						.trim()
+					return (
+						leftText.length > 0 &&
+						rightText.length > 0 &&
+						(/[.?!]$/.test(leftText) || leftText.includes(': ')) &&
+						(/[.?!]$/.test(rightText) || rightText.includes(': '))
+					)
+				}).length *
+					2 >=
+					multiColCount
 			const tightAlignedTable =
 				multiColCount * 2 >= visualLines.length &&
 				(columns.length >= 2
-					? maxGap <= 1.5 * em &&
-						(minGap >= 0.55 * em || (minGap >= 0.45 * em && maxGap - minGap <= 0.6 * em))
-					: minGap >= 0.65 * em && maxGap <= 1.5 * em)
+					? (maxGap <= 1.5 * em &&
+							(minGap >= 0.55 * em || (minGap >= 0.45 * em && maxGap - minGap <= 0.6 * em))) ||
+						(minGap >= 0.45 * em && maxGap <= 2.5 * em && maxGap - minGap <= 0.6 * em)
+					: !twoColProse &&
+						minGap >= 0.65 * em &&
+						maxGap <= 2.5 * em &&
+						maxGap - minGap <= 0.6 * em)
 			if (tightAlignedTable) return [runs]
-			if (minGap >= layout.block * em) {
+			if (!twoColProse && minGap >= layout.block * em) {
 				return visualLines.map((line) => line.runs)
 			}
 		}

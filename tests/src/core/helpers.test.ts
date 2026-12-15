@@ -2400,6 +2400,44 @@ describe('cutPDFTextRuns', () => {
 			{ box: [406, 93, 520, 104], text: 'Col three line two', size: 11, hidden: false },
 		]
 		expect(cutPDFTextRuns(threeColProse, PDF_DEFAULT_TEXT_LAYOUT)).toHaveLength(5)
+
+		const spaciousGrid: readonly PDFTextRun[] = [
+			{ box: [54, 40, 220, 54], text: 'Application form', size: 14, hidden: false },
+			{ box: [54, 76, 90, 86], text: 'Serial', size: 10, hidden: false },
+			{ box: [300, 76, 336, 86], text: '91420', size: 10, hidden: false },
+			{ box: [54, 102, 110, 112], text: 'Reference', size: 10, hidden: false },
+			{ box: [300, 102, 336, 112], text: '44812', size: 10, hidden: false },
+			{ box: [54, 128, 118, 138], text: 'Net mass', size: 10, hidden: false },
+			{ box: [300, 128, 348, 138], text: '12.5 kg', size: 10, hidden: false },
+		]
+		const spaciousCuts = cutPDFTextRuns(spaciousGrid, PDF_DEFAULT_TEXT_LAYOUT)
+		expect(spaciousCuts).toHaveLength(2)
+		expect(spaciousCuts[0]?.map((run) => run.text)).toStrictEqual(['Application form'])
+		expect(spaciousCuts[1]?.length).toBe(6)
+
+		const indexedGrid: readonly PDFTextRun[] = [
+			{ box: [54, 40, 210, 54], text: 'Indexed worksheet', size: 14, hidden: false },
+			{ box: [54, 76, 120, 86], text: '(a) Mass', size: 10, hidden: false },
+			{ box: [330, 76, 368, 86], text: '12 kg', size: 10, hidden: false },
+			{ box: [54, 102, 120, 112], text: '(b) Height', size: 10, hidden: false },
+			{ box: [330, 102, 368, 112], text: '4.5 m', size: 10, hidden: false },
+		]
+		expect(cutPDFTextRuns(indexedGrid, PDF_DEFAULT_TEXT_LAYOUT)).toHaveLength(2)
+
+		const twoColBulletin: readonly PDFTextRun[] = [
+			{ box: [54, 80, 190, 90], text: 'Metric A: 12 meters.', size: 10, hidden: false },
+			{ box: [342, 80, 480, 90], text: 'Metric B: 24 meters.', size: 10, hidden: false },
+			{ box: [54, 104, 190, 114], text: 'Metric C: 36 meters.', size: 10, hidden: false },
+			{ box: [342, 104, 480, 114], text: 'Metric D: 48 meters.', size: 10, hidden: false },
+		]
+		expect(
+			cutPDFTextRuns(twoColBulletin, PDF_DEFAULT_TEXT_LAYOUT).map((r) => r.map((x) => x.text)),
+		).toStrictEqual([
+			['Metric A: 12 meters.'],
+			['Metric C: 36 meters.'],
+			['Metric B: 24 meters.'],
+			['Metric D: 48 meters.'],
+		])
 	})
 })
 
