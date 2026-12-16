@@ -53,8 +53,10 @@ import type {
 } from './types.js'
 import { decodeLatin1, decodeUTF8 } from '@orkestrel/codec'
 import {
+	INTRINSICS,
 	isArray,
 	isFiniteNumber,
+	isFunction,
 	isNonNegativeInteger,
 	isRecord,
 	isSafeInteger,
@@ -1789,6 +1791,17 @@ export function colorToPDFRGB(
 	space: PDFColorSpace,
 	values: readonly number[],
 ): readonly [number, number, number] {
+	const rawTint: unknown = INTRINSICS.describe(space, Symbol.for('@orkestrel/pdf.colorTint'))?.value
+	if (isRecord(rawTint) && isRecord(rawTint.alternate) && isFunction(rawTint.evaluate)) {
+		const rawAlt: unknown = rawTint.evaluate(values)
+		if (isArray(rawAlt)) {
+			const altValues = rawAlt.map((entry) => (isFiniteNumber(entry) ? entry : 0))
+			const altCategory = rawTint.alternate.category
+			if (altCategory === 'gray') return colorToPDFRGB({ category: 'gray' }, altValues)
+			if (altCategory === 'cmyk') return colorToPDFRGB({ category: 'cmyk' }, altValues)
+			return colorToPDFRGB({ category: 'rgb' }, altValues)
+		}
+	}
 	if (space.category === 'gray') {
 		const v = Math.max(0, Math.min(255, Math.round((values[0] ?? 0) * 255)))
 		return [v, v, v]
@@ -1806,7 +1819,18 @@ export function colorToPDFRGB(
 	}
 	if (space.category === 'indexed') {
 		const idx = Math.max(0, Math.min(space.hival, Math.round(values[0] ?? 0)))
-		const compCount = space.base.category === 'gray' ? 1 : space.base.category === 'cmyk' ? 4 : 3
+		const baseTint: unknown = INTRINSICS.describe(
+			space.base,
+			Symbol.for('@orkestrel/pdf.colorTint'),
+		)?.value
+		const compCount =
+			isRecord(baseTint) && isNonNegativeInteger(baseTint.inputs) && baseTint.inputs > 0
+				? baseTint.inputs
+				: space.base.category === 'gray'
+					? 1
+					: space.base.category === 'cmyk'
+						? 4
+						: 3
 		const baseOffset = idx * compCount
 		const baseValues: number[] = []
 		for (let c = 0; c < compCount; c += 1) {
@@ -1887,18 +1911,52 @@ export function buildPDFDecodedImage(
 	maskColorRange?: readonly number[],
 	smask?: PDFImageMask,
 ): PDFDecodedImage {
+	const rawTint: unknown = isMask
+		? undefined
+		: INTRINSICS.describe(space, Symbol.for('@orkestrel/pdf.colorTint'))?.value
+	const tint =
+		isRecord(rawTint) &&
+		isNonNegativeInteger(rawTint.inputs) &&
+		rawTint.inputs > 0 &&
+		isRecord(rawTint.alternate) &&
+		isFunction(rawTint.evaluate)
+			? {
+					inputs: rawTint.inputs,
+					altCategory: rawTint.alternate.category,
+					evaluate: rawTint.evaluate,
+				}
+			: undefined
+	const rawBaseTint: unknown =
+		!isMask && space.category === 'indexed'
+			? INTRINSICS.describe(space.base, Symbol.for('@orkestrel/pdf.colorTint'))?.value
+			: undefined
+	const baseTint =
+		isRecord(rawBaseTint) &&
+		isNonNegativeInteger(rawBaseTint.inputs) &&
+		rawBaseTint.inputs > 0 &&
+		isRecord(rawBaseTint.alternate) &&
+		isFunction(rawBaseTint.evaluate)
+			? {
+					inputs: rawBaseTint.inputs,
+					altCategory: rawBaseTint.alternate.category,
+					evaluate: rawBaseTint.evaluate,
+				}
+			: undefined
 	const compCount = isMask
 		? 1
-		: space.category === 'gray' || space.category === 'indexed'
-			? 1
-			: space.category === 'cmyk'
-				? 4
-				: 3
+		: tint !== undefined
+			? tint.inputs
+			: space.category === 'gray' || space.category === 'indexed'
+				? 1
+				: space.category === 'cmyk'
+					? 4
+					: 3
 	const pixelCount = width * height
 	const rgb = new Uint8Array(pixelCount * 3)
 	const needsAlpha = isMask || maskColorRange !== undefined || smask !== undefined
 	if (
 		!needsAlpha &&
+		tint === undefined &&
 		bpc === 8 &&
 		decode === undefined &&
 		(space.category === 'rgb' || space.category === 'gray')
@@ -2031,6 +2089,63 @@ export function buildPDFDecodedImage(
 					alpha[pixIdx] = smask !== undefined ? Math.round((baseA * smaskEff) / 255) : baseA
 				}
 			} else {
+				if (tint !== undefined) {
+					const tintInputs: number[] = []
+					const tintRaw: number[] = []
+					for (let c = 0; c < compCount; c += 1) {
+						const rawC =
+							bpc === 8
+								? (rawSamples[rowStart + sampleBase + c] ?? 0)
+								: bpc === 16
+									? ((rawSamples[rowStart + (sampleBase + c) * 2] ?? 0) << 8) |
+										(rawSamples[rowStart + (sampleBase + c) * 2 + 1] ?? 0)
+									: ((rawSamples[rowStart + Math.floor((sampleBase + c) / perByte)] ?? 0) >>>
+											((perByte - 1 - ((sampleBase + c) % perByte)) * bpc)) &
+										sampleMask
+						tintRaw.push(rawC)
+						const dMinC = decode?.[c * 2] ?? 0
+						const dScaleC = ((decode?.[c * 2 + 1] ?? defaultMax) - dMinC) / maxSampleVal
+						const nRawC = dMinC + rawC * dScaleC
+						const matteC = matte?.[c] ?? 0
+						tintInputs.push(
+							invMatteAlpha > 0
+								? Math.max(0, Math.min(1, matteC + (nRawC - matteC) * invMatteAlpha))
+								: nRawC,
+						)
+					}
+					const rawAlt: unknown = tint.evaluate(tintInputs)
+					const alt0 = isArray(rawAlt) && isFiniteNumber(rawAlt[0]) ? rawAlt[0] : 0
+					const alt1 = isArray(rawAlt) && isFiniteNumber(rawAlt[1]) ? rawAlt[1] : 0
+					const alt2 = isArray(rawAlt) && isFiniteNumber(rawAlt[2]) ? rawAlt[2] : 0
+					const alt3 = isArray(rawAlt) && isFiniteNumber(rawAlt[3]) ? rawAlt[3] : 0
+					if (tint.altCategory === 'gray') {
+						const v = Math.max(0, Math.min(255, Math.round(alt0 * 255)))
+						rgb[dst] = v
+						rgb[dst + 1] = v
+						rgb[dst + 2] = v
+					} else if (tint.altCategory === 'cmyk') {
+						const invAltK = 1 - alt3
+						rgb[dst] = Math.max(0, Math.min(255, Math.round(255 * (1 - alt0) * invAltK)))
+						rgb[dst + 1] = Math.max(0, Math.min(255, Math.round(255 * (1 - alt1) * invAltK)))
+						rgb[dst + 2] = Math.max(0, Math.min(255, Math.round(255 * (1 - alt2) * invAltK)))
+					} else {
+						rgb[dst] = Math.max(0, Math.min(255, Math.round(alt0 * 255)))
+						rgb[dst + 1] = Math.max(0, Math.min(255, Math.round(alt1 * 255)))
+						rgb[dst + 2] = Math.max(0, Math.min(255, Math.round(alt2 * 255)))
+					}
+					if (alpha !== undefined) {
+						const keyed =
+							maskColorRange !== undefined &&
+							tintRaw.every(
+								(rawVal, idx) =>
+									rawVal >= (maskColorRange[idx * 2] ?? 0) &&
+									rawVal <= (maskColorRange[idx * 2 + 1] ?? -1),
+							)
+						const baseA = keyed ? 0 : 255
+						alpha[pixIdx] = smask !== undefined ? Math.round((baseA * smaskEff) / 255) : baseA
+					}
+					continue
+				}
 				if (space.category === 'gray') {
 					const v = Math.max(0, Math.min(255, Math.round(n0 * 255)))
 					rgb[dst] = v
@@ -2047,26 +2162,54 @@ export function buildPDFDecodedImage(
 					rgb[dst + 2] = Math.max(0, Math.min(255, Math.round(255 * (1 - n2) * invK)))
 				} else {
 					const idx = Math.max(0, Math.min(space.hival, Math.round(n0)))
-					const baseSpace = space.base
-					if (baseSpace.category === 'gray') {
-						const v = space.lookup[idx] ?? 0
-						rgb[dst] = v
-						rgb[dst + 1] = v
-						rgb[dst + 2] = v
-					} else if (baseSpace.category === 'cmyk') {
-						const bo = idx * 4
-						const bc = (space.lookup[bo] ?? 0) / 255
-						const bm = (space.lookup[bo + 1] ?? 0) / 255
-						const by = (space.lookup[bo + 2] ?? 0) / 255
-						const bk = 1 - (space.lookup[bo + 3] ?? 0) / 255
-						rgb[dst] = Math.max(0, Math.min(255, Math.round(255 * (1 - bc) * bk)))
-						rgb[dst + 1] = Math.max(0, Math.min(255, Math.round(255 * (1 - bm) * bk)))
-						rgb[dst + 2] = Math.max(0, Math.min(255, Math.round(255 * (1 - by) * bk)))
+					if (baseTint !== undefined) {
+						const bo = idx * baseTint.inputs
+						const baseInputs: number[] = []
+						for (let c = 0; c < baseTint.inputs; c += 1) {
+							baseInputs.push((space.lookup[bo + c] ?? 0) / 255)
+						}
+						const rawAlt: unknown = baseTint.evaluate(baseInputs)
+						const alt0 = isArray(rawAlt) && isFiniteNumber(rawAlt[0]) ? rawAlt[0] : 0
+						const alt1 = isArray(rawAlt) && isFiniteNumber(rawAlt[1]) ? rawAlt[1] : 0
+						const alt2 = isArray(rawAlt) && isFiniteNumber(rawAlt[2]) ? rawAlt[2] : 0
+						const alt3 = isArray(rawAlt) && isFiniteNumber(rawAlt[3]) ? rawAlt[3] : 0
+						if (baseTint.altCategory === 'gray') {
+							const v = Math.max(0, Math.min(255, Math.round(alt0 * 255)))
+							rgb[dst] = v
+							rgb[dst + 1] = v
+							rgb[dst + 2] = v
+						} else if (baseTint.altCategory === 'cmyk') {
+							const invAltK = 1 - alt3
+							rgb[dst] = Math.max(0, Math.min(255, Math.round(255 * (1 - alt0) * invAltK)))
+							rgb[dst + 1] = Math.max(0, Math.min(255, Math.round(255 * (1 - alt1) * invAltK)))
+							rgb[dst + 2] = Math.max(0, Math.min(255, Math.round(255 * (1 - alt2) * invAltK)))
+						} else {
+							rgb[dst] = Math.max(0, Math.min(255, Math.round(alt0 * 255)))
+							rgb[dst + 1] = Math.max(0, Math.min(255, Math.round(alt1 * 255)))
+							rgb[dst + 2] = Math.max(0, Math.min(255, Math.round(alt2 * 255)))
+						}
 					} else {
-						const bo = idx * 3
-						rgb[dst] = space.lookup[bo] ?? 0
-						rgb[dst + 1] = space.lookup[bo + 1] ?? 0
-						rgb[dst + 2] = space.lookup[bo + 2] ?? 0
+						const baseSpace = space.base
+						if (baseSpace.category === 'gray') {
+							const v = space.lookup[idx] ?? 0
+							rgb[dst] = v
+							rgb[dst + 1] = v
+							rgb[dst + 2] = v
+						} else if (baseSpace.category === 'cmyk') {
+							const bo = idx * 4
+							const bc = (space.lookup[bo] ?? 0) / 255
+							const bm = (space.lookup[bo + 1] ?? 0) / 255
+							const by = (space.lookup[bo + 2] ?? 0) / 255
+							const bk = 1 - (space.lookup[bo + 3] ?? 0) / 255
+							rgb[dst] = Math.max(0, Math.min(255, Math.round(255 * (1 - bc) * bk)))
+							rgb[dst + 1] = Math.max(0, Math.min(255, Math.round(255 * (1 - bm) * bk)))
+							rgb[dst + 2] = Math.max(0, Math.min(255, Math.round(255 * (1 - by) * bk)))
+						} else {
+							const bo = idx * 3
+							rgb[dst] = space.lookup[bo] ?? 0
+							rgb[dst + 1] = space.lookup[bo + 1] ?? 0
+							rgb[dst + 2] = space.lookup[bo + 2] ?? 0
+						}
 					}
 				}
 				if (alpha !== undefined) {
@@ -4523,6 +4666,12 @@ export function readPDFXRefTable(
 			}
 			const id = startId + idx
 			if (!entries.has(id)) {
+				if (entries.size >= 1_000_000) {
+					throw new PDFError('XRef table entry count exceeds limit of 1000000.', {
+						code: 'LIMIT',
+						context: { entries: entries.size, limit: 1_000_000 },
+					})
+				}
 				entries.set(
 					id,
 					flagTok[0] === 'n'
@@ -4616,12 +4765,20 @@ export function readPDFXRefStreamEntries(
 			const f2 = readPDFBigEndianUint(decoded, cursor + w0 + w1, w2)
 			cursor += entryWidth
 			if (!entries.has(id)) {
-				if (entryType === 0) {
-					entries.set(id, { category: 'free', next: f1, generation: f2 })
-				} else if (entryType === 1) {
-					entries.set(id, { category: 'inuse', offset: f1, generation: f2 })
-				} else if (entryType === 2) {
-					entries.set(id, { category: 'compressed', stream: f1, index: f2 })
+				if (entryType === 0 || entryType === 1 || entryType === 2) {
+					if (entries.size >= 1_000_000) {
+						throw new PDFError('/XRef stream entry count exceeds limit of 1000000.', {
+							code: 'LIMIT',
+							context: { entries: entries.size, limit: 1_000_000 },
+						})
+					}
+					if (entryType === 0) {
+						entries.set(id, { category: 'free', next: f1, generation: f2 })
+					} else if (entryType === 1) {
+						entries.set(id, { category: 'inuse', offset: f1, generation: f2 })
+					} else {
+						entries.set(id, { category: 'compressed', stream: f1, index: f2 })
+					}
 				}
 			}
 		}
@@ -5388,7 +5545,721 @@ export function resolvePDFColorSpace(
 			return { category: 'indexed', base, hival, lookup }
 		}
 		if (head === 'Separation' || head === 'DeviceN') {
-			return resolvePDFColorSpace(value[2], decode)
+			const alternate = resolvePDFColorSpace(value[2], decode)
+			const rawTint = value[3]
+			if (rawTint === undefined || rawTint === null) return alternate
+			const fnDict = isPDFStream(rawTint)
+				? rawTint.dictionary
+				: isPDFDictionary(rawTint)
+					? rawTint
+					: undefined
+			if (fnDict === undefined) return alternate
+			const inputsCount =
+				head === 'Separation' ? 1 : isArray(value[1]) && value[1].length > 0 ? value[1].length : 1
+			const outputsCount =
+				alternate.category === 'gray'
+					? 1
+					: alternate.category === 'cmyk'
+						? 4
+						: alternate.category === 'rgb'
+							? 3
+							: alternate.base.category === 'gray'
+								? 1
+								: alternate.base.category === 'cmyk'
+									? 4
+									: 3
+			const rawDomain = fnDict.get('Domain')
+			const domain = isArray(rawDomain)
+				? rawDomain.filter((entry): entry is number => isFiniteNumber(entry))
+				: []
+			const rawRange = fnDict.get('Range')
+			const range = isArray(rawRange)
+				? rawRange.filter((entry): entry is number => isFiniteNumber(entry))
+				: undefined
+			const defaultOutputs: number[] = []
+			for (let j = 0; j < outputsCount; j += 1) {
+				if (range !== undefined && range.length >= (j + 1) * 2) {
+					const r0 = range[j * 2] ?? 0
+					const r1 = range[j * 2 + 1] ?? 1
+					const rMin = Math.min(r0, r1)
+					const rMax = Math.max(r0, r1)
+					defaultOutputs.push(Math.max(rMin, Math.min(rMax, 0)))
+				} else {
+					defaultOutputs.push(0)
+				}
+			}
+			const fnType = fnDict.get('FunctionType')
+			const cleanAlternate: PDFColorSpace =
+				alternate.category === 'gray'
+					? { category: 'gray' }
+					: alternate.category === 'cmyk'
+						? { category: 'cmyk' }
+						: alternate.category === 'rgb'
+							? { category: 'rgb' }
+							: {
+									category: 'indexed',
+									base: alternate.base,
+									hival: alternate.hival,
+									lookup: alternate.lookup,
+								}
+			if (fnType === 2) {
+				const exponent = fnDict.get('N')
+				if (isFiniteNumber(exponent)) {
+					const rawC0 = fnDict.get('C0')
+					const c0 = isArray(rawC0)
+						? rawC0.filter((entry): entry is number => isFiniteNumber(entry))
+						: [0]
+					const rawC1 = fnDict.get('C1')
+					const c1 = isArray(rawC1)
+						? rawC1.filter((entry): entry is number => isFiniteNumber(entry))
+						: [1]
+					const d0 = domain[0] ?? 0
+					const d1 = domain[1] ?? 1
+					const dMin = Math.min(d0, d1)
+					const dMax = Math.max(d0, d1)
+					INTRINSICS.define(cleanAlternate, Symbol.for('@orkestrel/pdf.colorTint'), {
+						value: {
+							inputs: inputsCount,
+							alternate,
+							evaluate: (values: readonly number[]): readonly number[] => {
+								const x = Math.max(dMin, Math.min(dMax, values[0] ?? 0))
+								const tPow = exponent === 1 ? x : Math.pow(x, exponent)
+								if (!Number.isFinite(tPow)) return defaultOutputs
+								const out: number[] = []
+								for (let j = 0; j < outputsCount; j += 1) {
+									const v0 = c0[j] ?? 0
+									const v1 = c1[j] ?? 1
+									const rawVal = v0 + tPow * (v1 - v0)
+									if (range !== undefined && range.length >= (j + 1) * 2) {
+										const r0 = range[j * 2] ?? 0
+										const r1 = range[j * 2 + 1] ?? 1
+										out.push(Math.max(Math.min(r0, r1), Math.min(Math.max(r0, r1), rawVal)))
+									} else {
+										out.push(rawVal)
+									}
+								}
+								return out
+							},
+						},
+					})
+					return cleanAlternate
+				}
+			} else if (fnType === 0 && isPDFStream(rawTint)) {
+				const sampleBytes = decode !== undefined ? decode(rawTint) : new Uint8Array(rawTint.raw)
+				const rawSize = fnDict.get('Size')
+				const size = isArray(rawSize)
+					? rawSize.filter((entry): entry is number => isNonNegativeInteger(entry) && entry >= 1)
+					: []
+				const bps = fnDict.get('BitsPerSample')
+				const validBps =
+					bps === 1 ||
+					bps === 2 ||
+					bps === 4 ||
+					bps === 8 ||
+					bps === 12 ||
+					bps === 16 ||
+					bps === 24 ||
+					bps === 32
+						? bps
+						: 0
+				const totalSamples = size.length > 0 ? size.reduce((acc, dim) => acc * dim, 1) : 0
+				if (
+					size.length >= 1 &&
+					validBps > 0 &&
+					totalSamples > 0 &&
+					totalSamples <= 4_194_304 &&
+					Math.ceil((totalSamples * outputsCount * validBps) / 8) <= sampleBytes.length
+				) {
+					const rawEncode = fnDict.get('Encode')
+					const encode = isArray(rawEncode)
+						? rawEncode.filter((entry): entry is number => isFiniteNumber(entry))
+						: undefined
+					const rawDecode = fnDict.get('Decode')
+					const decodeBounds = isArray(rawDecode)
+						? rawDecode.filter((entry): entry is number => isFiniteNumber(entry))
+						: range
+					const dims = Math.min(inputsCount, size.length)
+					const maxSample = 2 ** validBps - 1
+					INTRINSICS.define(cleanAlternate, Symbol.for('@orkestrel/pdf.colorTint'), {
+						value: {
+							inputs: inputsCount,
+							alternate,
+							evaluate: (values: readonly number[]): readonly number[] => {
+								const loCoords: number[] = []
+								const hiCoords: number[] = []
+								const fracs: number[] = []
+								for (let i = 0; i < dims; i += 1) {
+									const d0 = domain[i * 2] ?? 0
+									const d1 = domain[i * 2 + 1] ?? 1
+									const x = Math.max(Math.min(d0, d1), Math.min(Math.max(d0, d1), values[i] ?? 0))
+									const dimSize = size[i] ?? 1
+									const maxIdx = dimSize - 1
+									const e0 =
+										encode !== undefined && encode.length >= (i + 1) * 2 ? (encode[i * 2] ?? 0) : 0
+									const e1 =
+										encode !== undefined && encode.length >= (i + 1) * 2
+											? (encode[i * 2 + 1] ?? maxIdx)
+											: maxIdx
+									const dSpan = d1 - d0
+									const eVal = dSpan === 0 ? e0 : e0 + ((x - d0) * (e1 - e0)) / dSpan
+									const ec = Math.max(0, Math.min(maxIdx, eVal))
+									const lo = Math.floor(ec)
+									const hi = Math.min(maxIdx, lo + 1)
+									loCoords.push(lo)
+									hiCoords.push(hi)
+									fracs.push(ec - lo)
+								}
+								const accum = new Float64Array(outputsCount)
+								if (dims <= 8) {
+									const corners = 1 << dims
+									for (let corner = 0; corner < corners; corner += 1) {
+										let weight = 1
+										let sampleIdx = 0
+										let stride = 1
+										for (let i = 0; i < dims; i += 1) {
+											const useHi = ((corner >>> i) & 1) !== 0
+											const frac = fracs[i] ?? 0
+											weight *= useHi ? frac : 1 - frac
+											const coord = useHi ? (hiCoords[i] ?? 0) : (loCoords[i] ?? 0)
+											sampleIdx += coord * stride
+											stride *= size[i] ?? 1
+										}
+										if (weight === 0) continue
+										for (let j = 0; j < outputsCount; j += 1) {
+											const compIdx = sampleIdx * outputsCount + j
+											if (validBps === 8) {
+												accum[j] = (accum[j] ?? 0) + weight * ((sampleBytes[compIdx] ?? 0) / 255)
+											} else {
+												const bitStart = compIdx * validBps
+												let sampleVal = 0
+												for (let bitOffset = 0; bitOffset < validBps; bitOffset += 1) {
+													const bitIndex = bitStart + bitOffset
+													const byte = sampleBytes[bitIndex >>> 3] ?? 0
+													const bit = (byte >>> (7 - (bitIndex & 7))) & 1
+													sampleVal = sampleVal * 2 + bit
+												}
+												accum[j] = (accum[j] ?? 0) + weight * (sampleVal / maxSample)
+											}
+										}
+									}
+								} else {
+									let sampleIdx = 0
+									let stride = 1
+									for (let i = 0; i < dims; i += 1) {
+										const frac = fracs[i] ?? 0
+										const coord = frac >= 0.5 ? (hiCoords[i] ?? 0) : (loCoords[i] ?? 0)
+										sampleIdx += coord * stride
+										stride *= size[i] ?? 1
+									}
+									for (let j = 0; j < outputsCount; j += 1) {
+										const compIdx = sampleIdx * outputsCount + j
+										if (validBps === 8) {
+											accum[j] = (sampleBytes[compIdx] ?? 0) / 255
+										} else {
+											const bitStart = compIdx * validBps
+											let sampleVal = 0
+											for (let bitOffset = 0; bitOffset < validBps; bitOffset += 1) {
+												const bitIndex = bitStart + bitOffset
+												const byte = sampleBytes[bitIndex >>> 3] ?? 0
+												const bit = (byte >>> (7 - (bitIndex & 7))) & 1
+												sampleVal = sampleVal * 2 + bit
+											}
+											accum[j] = sampleVal / maxSample
+										}
+									}
+								}
+								const out: number[] = []
+								for (let j = 0; j < outputsCount; j += 1) {
+									const norm = accum[j] ?? 0
+									const decoded =
+										decodeBounds !== undefined && decodeBounds.length >= (j + 1) * 2
+											? (decodeBounds[j * 2] ?? 0) +
+												norm * ((decodeBounds[j * 2 + 1] ?? 1) - (decodeBounds[j * 2] ?? 0))
+											: norm
+									if (range !== undefined && range.length >= (j + 1) * 2) {
+										const r0 = range[j * 2] ?? 0
+										const r1 = range[j * 2 + 1] ?? 1
+										out.push(Math.max(Math.min(r0, r1), Math.min(Math.max(r0, r1), decoded)))
+									} else {
+										out.push(decoded)
+									}
+								}
+								return out
+							},
+						},
+					})
+					return cleanAlternate
+				}
+			} else if (fnType === 4 && isPDFStream(rawTint)) {
+				const codeBytes = decode !== undefined ? decode(rawTint) : new Uint8Array(rawTint.raw)
+				const text = decodeLatin1(codeBytes)
+				const frames: Array<Array<string | number | boolean | readonly unknown[]>> = []
+				const supportedOps = new Set([
+					'abs',
+					'add',
+					'atan',
+					'ceiling',
+					'cos',
+					'cvi',
+					'cvr',
+					'div',
+					'exp',
+					'floor',
+					'idiv',
+					'ln',
+					'log',
+					'mod',
+					'mul',
+					'neg',
+					'round',
+					'sin',
+					'sqrt',
+					'sub',
+					'truncate',
+					'and',
+					'bitshift',
+					'eq',
+					'ge',
+					'gt',
+					'le',
+					'lt',
+					'ne',
+					'not',
+					'or',
+					'xor',
+					'if',
+					'ifelse',
+					'copy',
+					'dup',
+					'exch',
+					'index',
+					'pop',
+					'roll',
+				])
+				let pos = 0
+				let parseFailed = false
+				let rootProgram: readonly unknown[] | undefined = undefined
+				for (let at = 0; at < text.length; at = pos) {
+					const ch = text.charCodeAt(at)
+					if (ch === 0 || ch === 9 || ch === 10 || ch === 12 || ch === 13 || ch === 32) {
+						pos = at + 1
+						continue
+					}
+					if (ch === 37) {
+						const nl = text.indexOf('\n', at + 1)
+						const cr = text.indexOf('\r', at + 1)
+						pos =
+							nl >= 0 && cr >= 0
+								? Math.min(nl, cr) + 1
+								: nl >= 0
+									? nl + 1
+									: cr >= 0
+										? cr + 1
+										: text.length
+						continue
+					}
+					if (rootProgram !== undefined) {
+						parseFailed = true
+						break
+					}
+					if (ch === 123) {
+						if (frames.length >= 64) {
+							parseFailed = true
+							break
+						}
+						frames.push([])
+						pos = at + 1
+						continue
+					}
+					if (ch === 125) {
+						const finished = frames.pop()
+						if (finished === undefined) {
+							parseFailed = true
+							break
+						}
+						if (frames.length === 0) {
+							rootProgram = finished
+						} else {
+							frames[frames.length - 1]?.push(finished)
+						}
+						pos = at + 1
+						continue
+					}
+					if (frames.length === 0) {
+						parseFailed = true
+						break
+					}
+					let end = at + 1
+					for (let k = at + 1; k < text.length; k += 1) {
+						const code = text.charCodeAt(k)
+						if (
+							code === 0 ||
+							code === 9 ||
+							code === 10 ||
+							code === 12 ||
+							code === 13 ||
+							code === 32 ||
+							code === 37 ||
+							code === 123 ||
+							code === 125
+						) {
+							break
+						}
+						end = k + 1
+					}
+					pos = end
+					const word = text.slice(at, end)
+					const target = frames[frames.length - 1]
+					if (word === 'true') {
+						target?.push(true)
+					} else if (word === 'false') {
+						target?.push(false)
+					} else if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/u.test(word)) {
+						const num = Number(word)
+						if (!Number.isFinite(num)) {
+							parseFailed = true
+							break
+						}
+						target?.push(num)
+					} else if (supportedOps.has(word)) {
+						target?.push(word)
+					} else {
+						parseFailed = true
+						break
+					}
+				}
+				if (!parseFailed && frames.length === 0 && rootProgram !== undefined) {
+					const program = rootProgram
+					INTRINSICS.define(cleanAlternate, Symbol.for('@orkestrel/pdf.colorTint'), {
+						value: {
+							inputs: inputsCount,
+							alternate,
+							evaluate: (values: readonly number[]): readonly number[] => {
+								const stack: Array<number | boolean | readonly unknown[]> = []
+								for (let i = 0; i < inputsCount; i += 1) {
+									const d0 = domain[i * 2] ?? 0
+									const d1 = domain[i * 2 + 1] ?? 1
+									stack.push(Math.max(Math.min(d0, d1), Math.min(Math.max(d0, d1), values[i] ?? 0)))
+								}
+								const callStack: Array<readonly [readonly unknown[], number]> = [[program, 0]]
+								let execFailed = false
+								for (let iter = 0; iter < 4096 && callStack.length > 0; iter += 1) {
+									const frame = callStack.pop()
+									if (frame === undefined) break
+									const [code, pc] = frame
+									if (pc >= code.length) continue
+									if (pc + 1 < code.length) callStack.push([code, pc + 1])
+									const tok = code[pc]
+									if (typeof tok === 'number' || typeof tok === 'boolean' || isArray(tok)) {
+										if (stack.length >= 256) {
+											execFailed = true
+											break
+										}
+										stack.push(tok)
+										continue
+									}
+									if (typeof tok !== 'string') {
+										execFailed = true
+										break
+									}
+									if (tok === 'dup') {
+										const top = stack[stack.length - 1]
+										if (top === undefined || stack.length >= 256) {
+											execFailed = true
+											break
+										}
+										stack.push(top)
+									} else if (tok === 'pop') {
+										if (stack.pop() === undefined) {
+											execFailed = true
+											break
+										}
+									} else if (tok === 'exch') {
+										const b = stack.pop()
+										const a = stack.pop()
+										if (a === undefined || b === undefined) {
+											execFailed = true
+											break
+										}
+										stack.push(b, a)
+									} else if (tok === 'copy') {
+										const n = stack.pop()
+										if (
+											typeof n !== 'number' ||
+											!Number.isInteger(n) ||
+											n < 0 ||
+											n > stack.length ||
+											stack.length + n > 256
+										) {
+											execFailed = true
+											break
+										}
+										const base = stack.length - n
+										for (let k = 0; k < n; k += 1) {
+											const item = stack[base + k]
+											if (item !== undefined) stack.push(item)
+										}
+									} else if (tok === 'index') {
+										const n = stack.pop()
+										if (
+											typeof n !== 'number' ||
+											!Number.isInteger(n) ||
+											n < 0 ||
+											n >= stack.length ||
+											stack.length >= 256
+										) {
+											execFailed = true
+											break
+										}
+										const item = stack[stack.length - 1 - n]
+										if (item === undefined) {
+											execFailed = true
+											break
+										}
+										stack.push(item)
+									} else if (tok === 'roll') {
+										const j = stack.pop()
+										const n = stack.pop()
+										if (
+											typeof n !== 'number' ||
+											typeof j !== 'number' ||
+											!Number.isInteger(n) ||
+											!Number.isInteger(j) ||
+											n < 0 ||
+											n > stack.length
+										) {
+											execFailed = true
+											break
+										}
+										if (n > 1) {
+											const shift = ((j % n) + n) % n
+											const base = stack.length - n
+											const slice = stack.slice(base)
+											for (let k = 0; k < n; k += 1) {
+												const item = slice[(k - shift + n) % n]
+												if (item !== undefined) stack[base + k] = item
+											}
+										}
+									} else if (tok === 'if') {
+										const proc = stack.pop()
+										const cond = stack.pop()
+										if (!isArray(proc) || typeof cond !== 'boolean') {
+											execFailed = true
+											break
+										}
+										if (cond) {
+											if (callStack.length >= 64) {
+												execFailed = true
+												break
+											}
+											callStack.push([proc, 0])
+										}
+									} else if (tok === 'ifelse') {
+										const procFalse = stack.pop()
+										const procTrue = stack.pop()
+										const cond = stack.pop()
+										if (!isArray(procFalse) || !isArray(procTrue) || typeof cond !== 'boolean') {
+											execFailed = true
+											break
+										}
+										if (callStack.length >= 64) {
+											execFailed = true
+											break
+										}
+										callStack.push([cond ? procTrue : procFalse, 0])
+									} else if (
+										tok === 'abs' ||
+										tok === 'ceiling' ||
+										tok === 'cos' ||
+										tok === 'cvi' ||
+										tok === 'cvr' ||
+										tok === 'floor' ||
+										tok === 'ln' ||
+										tok === 'log' ||
+										tok === 'neg' ||
+										tok === 'round' ||
+										tok === 'sin' ||
+										tok === 'sqrt' ||
+										tok === 'truncate'
+									) {
+										const a = stack.pop()
+										if (typeof a !== 'number') {
+											execFailed = true
+											break
+										}
+										const res =
+											tok === 'abs'
+												? Math.abs(a)
+												: tok === 'ceiling'
+													? Math.ceil(a)
+													: tok === 'cos'
+														? Math.cos((a * Math.PI) / 180)
+														: tok === 'cvi' || tok === 'truncate'
+															? Math.trunc(a)
+															: tok === 'cvr'
+																? a
+																: tok === 'floor'
+																	? Math.floor(a)
+																	: tok === 'ln'
+																		? a > 0
+																			? Math.log(a)
+																			: Number.NaN
+																		: tok === 'log'
+																			? a > 0
+																				? Math.log10(a)
+																				: Number.NaN
+																			: tok === 'neg'
+																				? -a
+																				: tok === 'round'
+																					? Math.floor(a + 0.5)
+																					: tok === 'sin'
+																						? Math.sin((a * Math.PI) / 180)
+																						: a >= 0
+																							? Math.sqrt(a)
+																							: Number.NaN
+										if (!Number.isFinite(res)) {
+											execFailed = true
+											break
+										}
+										stack.push(res)
+									} else if (tok === 'not') {
+										const a = stack.pop()
+										if (typeof a === 'boolean') {
+											stack.push(!a)
+										} else if (typeof a === 'number' && Number.isInteger(a)) {
+											stack.push(~(a | 0))
+										} else {
+											execFailed = true
+											break
+										}
+									} else {
+										const b = stack.pop()
+										const a = stack.pop()
+										if (a === undefined || b === undefined) {
+											execFailed = true
+											break
+										}
+										if (tok === 'and' || tok === 'or' || tok === 'xor') {
+											if (typeof a === 'boolean' && typeof b === 'boolean') {
+												stack.push(tok === 'and' ? a && b : tok === 'or' ? a || b : a !== b)
+											} else if (
+												typeof a === 'number' &&
+												typeof b === 'number' &&
+												Number.isInteger(a) &&
+												Number.isInteger(b)
+											) {
+												stack.push(
+													tok === 'and'
+														? (a | 0) & (b | 0)
+														: tok === 'or'
+															? a | 0 | (b | 0)
+															: (a | 0) ^ (b | 0),
+												)
+											} else {
+												execFailed = true
+												break
+											}
+										} else if (tok === 'eq' || tok === 'ne') {
+											if (
+												(typeof a === 'number' && typeof b === 'number') ||
+												(typeof a === 'boolean' && typeof b === 'boolean')
+											) {
+												stack.push(tok === 'eq' ? a === b : a !== b)
+											} else {
+												execFailed = true
+												break
+											}
+										} else if (typeof a !== 'number' || typeof b !== 'number') {
+											execFailed = true
+											break
+										} else if (tok === 'gt' || tok === 'ge' || tok === 'lt' || tok === 'le') {
+											stack.push(
+												tok === 'gt'
+													? a > b
+													: tok === 'ge'
+														? a >= b
+														: tok === 'lt'
+															? a < b
+															: a <= b,
+											)
+										} else if (tok === 'bitshift') {
+											if (!Number.isInteger(a) || !Number.isInteger(b)) {
+												execFailed = true
+												break
+											}
+											stack.push(
+												Math.abs(b) >= 32
+													? 0
+													: b >= 0
+														? ((a >>> 0) << b) | 0
+														: ((a >>> 0) >>> -b) | 0,
+											)
+										} else {
+											const res =
+												tok === 'add'
+													? a + b
+													: tok === 'sub'
+														? a - b
+														: tok === 'mul'
+															? a * b
+															: tok === 'div'
+																? b === 0
+																	? Number.NaN
+																	: a / b
+																: tok === 'idiv'
+																	? Math.trunc(b) === 0
+																		? Number.NaN
+																		: Math.trunc(Math.trunc(a) / Math.trunc(b))
+																	: tok === 'mod'
+																		? Math.trunc(b) === 0
+																			? Number.NaN
+																			: Math.trunc(a) % Math.trunc(b)
+																		: tok === 'exp'
+																			? Math.pow(a, b)
+																			: a === 0 && b === 0
+																				? Number.NaN
+																				: ((Math.atan2(a, b) * 180) / Math.PI + 360) % 360
+											if (!Number.isFinite(res)) {
+												execFailed = true
+												break
+											}
+											stack.push(res)
+										}
+									}
+								}
+								if (execFailed || callStack.length > 0 || stack.length < outputsCount) {
+									return defaultOutputs
+								}
+								const out: number[] = []
+								const base = stack.length - outputsCount
+								for (let j = 0; j < outputsCount; j += 1) {
+									const rawVal = stack[base + j]
+									if (typeof rawVal !== 'number' || !Number.isFinite(rawVal)) {
+										return defaultOutputs
+									}
+									if (range !== undefined && range.length >= (j + 1) * 2) {
+										const r0 = range[j * 2] ?? 0
+										const r1 = range[j * 2 + 1] ?? 1
+										out.push(Math.max(Math.min(r0, r1), Math.min(Math.max(r0, r1), rawVal)))
+									} else {
+										out.push(rawVal)
+									}
+								}
+								return out
+							},
+						},
+					})
+					return cleanAlternate
+				}
+			}
+			INTRINSICS.define(cleanAlternate, Symbol.for('@orkestrel/pdf.colorTint'), {
+				value: {
+					inputs: inputsCount,
+					alternate,
+					evaluate: (): readonly number[] => defaultOutputs,
+				},
+			})
+			return cleanAlternate
 		}
 	}
 	return { category: 'rgb' }
@@ -6104,12 +6975,77 @@ export async function readPDFColorSpace(
 			const profile = await readPDFObject(document, resolved[1], signal)
 			if (isPDFStream(profile)) {
 				const channels = profile.dictionary.get('N')
-				return channels === 1
-					? { category: 'gray' }
-					: channels === 4
-						? { category: 'cmyk' }
-						: { category: 'rgb' }
+				if (channels === 1) return { category: 'gray' }
+				if (channels === 4) return { category: 'cmyk' }
+				const alt = profile.dictionary.get('Alternate')
+				if (alt !== undefined) return readPDFColorSpace(document, alt, signal)
+				return { category: 'rgb' }
 			}
+		}
+		if (head === 'Separation' || head === 'DeviceN') {
+			const resolvedNames =
+				head === 'DeviceN' ? await readPDFObject(document, resolved[1], signal) : resolved[1]
+			const alternate = await readPDFColorSpace(document, resolved[2], signal)
+			const rawTint = await readPDFObject(document, resolved[3], signal)
+			if (rawTint === undefined || rawTint === null) return alternate
+			const tintDict = isPDFStream(rawTint)
+				? rawTint.dictionary
+				: isPDFDictionary(rawTint)
+					? rawTint
+					: undefined
+			const expandedPairs =
+				tintDict === undefined
+					? undefined
+					: await Promise.all(
+							(['Domain', 'Range', 'Size', 'C0', 'C1', 'Encode', 'Decode'] as const).map(
+								async (key): Promise<readonly [string, PDFObject] | undefined> => {
+									const entry = tintDict.get(key)
+									return isPDFReference(entry)
+										? [key, await readPDFObject(document, entry, signal)]
+										: undefined
+								},
+							),
+						)
+			const expandedDict =
+				tintDict === undefined
+					? undefined
+					: new Map<string, PDFObject>([
+							...tintDict,
+							...(expandedPairs ?? []).filter(
+								(pair): pair is readonly [string, PDFObject] => pair !== undefined,
+							),
+						])
+			const resolvedTint: PDFObject =
+				expandedDict === undefined
+					? rawTint
+					: isPDFStream(rawTint)
+						? { category: 'stream', dictionary: expandedDict, raw: rawTint.raw }
+						: expandedDict
+			const syntheticAlt: PDFObject =
+				alternate.category === 'gray'
+					? { category: 'name', value: 'DeviceGray' }
+					: alternate.category === 'cmyk'
+						? { category: 'name', value: 'DeviceCMYK' }
+						: alternate.category === 'rgb'
+							? { category: 'name', value: 'DeviceRGB' }
+							: [
+									{ category: 'name', value: 'Indexed' },
+									{
+										category: 'name',
+										value:
+											alternate.base.category === 'gray'
+												? 'DeviceGray'
+												: alternate.base.category === 'cmyk'
+													? 'DeviceCMYK'
+													: 'DeviceRGB',
+									},
+									alternate.hival,
+									alternate.lookup,
+								]
+			return resolvePDFColorSpace(
+				[resolved[0], resolvedNames ?? null, syntheticAlt, resolvedTint],
+				(stream) => document.decode(stream),
+			)
 		}
 	}
 	return resolvePDFColorSpace(resolved, (stream) => document.decode(stream))

@@ -14,6 +14,7 @@ import {
 	captureThrown,
 	deflateZlibWeb,
 	encodeASCIIBytes,
+	joinPDFBytes,
 } from '../../../setup.js'
 
 describe('PDFDocument', () => {
@@ -241,5 +242,22 @@ describe('PDFDocument', () => {
 			inflate: (bytes, limit) => inflateNativeRaw(bytes, { limit }),
 		})
 		await expect((await limitedNative.page(0)).contents()).rejects.toMatchObject({ code: 'LIMIT' })
+	})
+
+	it('rejects crafted multi-million-entry /XRef stream payloads deterministically with LIMIT', async () => {
+		const entryCount = 1_000_001
+		const compressedXRef = await deflateZlibWeb(new Uint8Array(entryCount).fill(1))
+		const header = encodeASCIIBytes('%PDF-1.5\n')
+		const xrefOffset = header.length
+		const xrefObj = joinPDFBytes([
+			encodeASCIIBytes(
+				`1 0 obj\n<< /Type /XRef /Size ${entryCount} /W [1 0 0] /Root 2 0 R /Filter /FlateDecode /Length ${compressedXRef.length} >>\nstream\n`,
+			),
+			compressedXRef,
+			encodeASCIIBytes('\nendstream\nendobj\n'),
+		])
+		const tail = encodeASCIIBytes(`startxref\n${xrefOffset}\n%%EOF\n`)
+		const craftedPdf = joinPDFBytes([header, xrefObj, tail])
+		await expect(createPDFDocument(craftedPdf)).rejects.toMatchObject({ code: 'LIMIT' })
 	})
 })

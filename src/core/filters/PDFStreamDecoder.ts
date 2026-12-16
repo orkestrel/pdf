@@ -209,7 +209,9 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 
 	// Decodes a PDF `ASCIIHexDecode` byte stream up to its `>` marker under configured limits.
 	#decodeASCIIHex(bytes: Uint8Array, limit: number): Uint8Array<ArrayBuffer> {
-		const nibbles: number[] = []
+		const out = new Uint8Array(Math.min(limit, Math.ceil(bytes.length / 2)))
+		let outLength = 0
+		let pending = -1
 		for (let index = 0; index < bytes.length; index += 1) {
 			const b = bytes[index] ?? 0
 			if (b === 62) break
@@ -221,27 +223,33 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 					context: { offset: index, byte: b },
 				})
 			}
-			if (Math.ceil((nibbles.length + 1) / 2) > limit) {
-				throw new PDFError(`ASCIIHexDecode output exceeded limit of ${limit} bytes.`, {
-					code: 'LIMIT',
-					context: { limit },
-				})
+			if (pending < 0) {
+				if (outLength + 1 > limit) {
+					throw new PDFError(`ASCIIHexDecode output exceeded limit of ${limit} bytes.`, {
+						code: 'LIMIT',
+						context: { limit },
+					})
+				}
+				pending = val
+			} else {
+				out[outLength] = (pending << 4) | val
+				outLength += 1
+				pending = -1
 			}
-			nibbles.push(val)
 		}
-		const outLength = Math.ceil(nibbles.length / 2)
-		const out = new Uint8Array(outLength)
-		for (let index = 0; index < outLength; index += 1) {
-			out[index] = ((nibbles[index * 2] ?? 0) << 4) | (nibbles[index * 2 + 1] ?? 0)
+		const finalLength = pending >= 0 ? outLength + 1 : outLength
+		if (pending >= 0) {
+			out[outLength] = pending << 4
 		}
-		return out
+		return finalLength === out.length ? out : out.subarray(0, finalLength)
 	}
 
 	// Decodes a PDF `ASCII85Decode` byte stream up to its `~>` marker under configured limits.
 	#decodeASCII85(bytes: Uint8Array, limit: number): Uint8Array<ArrayBuffer> {
-		const out: number[] = []
-		// Appends every base-85 digit read; a full group of five closes whenever the count reaches a multiple of five.
-		const digits: number[] = []
+		let out: Uint8Array<ArrayBuffer> = new Uint8Array(Math.min(limit, Math.max(64, bytes.length)))
+		let outPos = 0
+		let tuple = 0
+		let count = 0
 		let sawTilde = false
 		for (let index = 0; index < bytes.length; index += 1) {
 			const b = bytes[index] ?? 0
@@ -258,7 +266,7 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 				continue
 			}
 			if (b === 122) {
-				if (digits.length % 5 !== 0) {
+				if (count !== 0) {
 					throw new PDFError(
 						`ASCII85Decode "z" shortcut inside partial tuple at offset ${index}.`,
 						{
@@ -267,13 +275,22 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 						},
 					)
 				}
-				if (out.length + 4 > limit) {
+				if (outPos + 4 > limit) {
 					throw new PDFError(`ASCII85Decode output exceeded limit of ${limit} bytes.`, {
 						code: 'LIMIT',
 						context: { limit },
 					})
 				}
-				out.push(0, 0, 0, 0)
+				if (outPos + 4 > out.length) {
+					const grown = new Uint8Array(Math.min(limit, Math.max(out.length * 2, outPos + 4, 64)))
+					grown.set(out.subarray(0, outPos))
+					out = grown
+				}
+				out[outPos] = 0
+				out[outPos + 1] = 0
+				out[outPos + 2] = 0
+				out[outPos + 3] = 0
+				outPos += 4
 				continue
 			}
 			if (b < 33 || b > 117) {
@@ -282,57 +299,71 @@ export class PDFStreamDecoder implements PDFStreamDecoderInterface {
 					context: { offset: index, byte: b },
 				})
 			}
-			digits.push(b - 33)
-			if (digits.length % 5 === 0) {
-				const group = digits.slice(digits.length - 5)
-				const value =
-					((((group[0] ?? 0) * 85 + (group[1] ?? 0)) * 85 + (group[2] ?? 0)) * 85 +
-						(group[3] ?? 0)) *
-						85 +
-					(group[4] ?? 0)
-				if (value > 0xffffffff) {
+			tuple = tuple * 85 + (b - 33)
+			count += 1
+			if (count === 5) {
+				if (tuple > 0xffffffff) {
 					throw new PDFError(`ASCII85Decode 5-tuple overflow at offset ${index}.`, {
 						code: 'FORMAT',
 						context: { offset: index },
 					})
 				}
-				if (out.length + 4 > limit) {
+				if (outPos + 4 > limit) {
 					throw new PDFError(`ASCII85Decode output exceeded limit of ${limit} bytes.`, {
 						code: 'LIMIT',
 						context: { limit },
 					})
 				}
-				out.push((value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff)
+				if (outPos + 4 > out.length) {
+					const grown = new Uint8Array(Math.min(limit, Math.max(out.length * 2, outPos + 4, 64)))
+					grown.set(out.subarray(0, outPos))
+					out = grown
+				}
+				out[outPos] = (tuple >>> 24) & 0xff
+				out[outPos + 1] = (tuple >>> 16) & 0xff
+				out[outPos + 2] = (tuple >>> 8) & 0xff
+				out[outPos + 3] = tuple & 0xff
+				outPos += 4
+				tuple = 0
+				count = 0
 			}
 		}
-		const group = digits.slice(digits.length - (digits.length % 5))
-		if (group.length === 1) {
+		if (count === 1) {
 			throw new PDFError('ASCII85Decode stream ended with a single dangling digit.', {
 				code: 'FORMAT',
 			})
 		}
-		if (group.length > 1) {
-			const emit = group.length - 1
-			if (out.length + emit > limit) {
+		if (count > 1) {
+			const emit = count - 1
+			if (outPos + emit > limit) {
 				throw new PDFError(`ASCII85Decode output exceeded limit of ${limit} bytes.`, {
 					code: 'LIMIT',
 					context: { limit },
 				})
 			}
-			const padded = [group[0] ?? 84, group[1] ?? 84, group[2] ?? 84, group[3] ?? 84, 84]
-			const value =
-				((((padded[0] ?? 84) * 85 + (padded[1] ?? 84)) * 85 + (padded[2] ?? 84)) * 85 +
-					(padded[3] ?? 84)) *
-					85 +
-				84
-			if (value > 0xffffffff) {
+			const padded =
+				count === 2
+					? ((tuple * 85 + 84) * 85 + 84) * 85 + 84
+					: count === 3
+						? (tuple * 85 + 84) * 85 + 84
+						: tuple * 85 + 84
+			if (padded > 0xffffffff) {
 				throw new PDFError('ASCII85Decode final tuple overflow.', { code: 'FORMAT' })
 			}
-			if (emit >= 1) out.push((value >>> 24) & 0xff)
-			if (emit >= 2) out.push((value >>> 16) & 0xff)
-			if (emit >= 3) out.push((value >>> 8) & 0xff)
+			if (outPos + emit <= out.length) {
+				if (emit >= 1) out[outPos] = (padded >>> 24) & 0xff
+				if (emit >= 2) out[outPos + 1] = (padded >>> 16) & 0xff
+				if (emit >= 3) out[outPos + 2] = (padded >>> 8) & 0xff
+				return outPos + emit === out.length ? out : out.subarray(0, outPos + emit)
+			}
+			const finalOut = new Uint8Array(outPos + emit)
+			finalOut.set(out.subarray(0, outPos))
+			if (emit >= 1) finalOut[outPos] = (padded >>> 24) & 0xff
+			if (emit >= 2) finalOut[outPos + 1] = (padded >>> 16) & 0xff
+			if (emit >= 3) finalOut[outPos + 2] = (padded >>> 8) & 0xff
+			return finalOut
 		}
-		return new Uint8Array(out)
+		return outPos === out.length ? out : out.subarray(0, outPos)
 	}
 
 	// Decodes a PDF/TIFF `LZWDecode` byte stream supporting `EarlyChange` `0` and `1` under limits.

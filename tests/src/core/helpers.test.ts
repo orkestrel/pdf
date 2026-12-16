@@ -1203,6 +1203,238 @@ describe('colorToPDFRGB', () => {
 		const gray = { ...space, base: { category: 'gray' }, lookup: Uint8Array.of(0, 255) } as const
 		expect(colorToPDFRGB(gray, [1])).toStrictEqual([255, 255, 255])
 	})
+
+	it('evaluates Separation and DeviceN tint functions before converting to RGB', () => {
+		const expSpot = resolvePDFColorSpace([
+			{ category: 'name', value: 'Separation' },
+			{ category: 'name', value: 'SpotRed' },
+			{ category: 'name', value: 'DeviceCMYK' },
+			new Map<string, PDFObject>([
+				['FunctionType', 2],
+				['Domain', [0, 1]],
+				['C0', [0, 0, 0, 0]],
+				['C1', [0, 0.9, 0.8, 0]],
+				['N', 1],
+			]),
+		])
+		expect(colorToPDFRGB(expSpot, [1])).toStrictEqual([255, 25, 51])
+		expect(colorToPDFRGB(expSpot, [0])).toStrictEqual([255, 255, 255])
+
+		const curvedSpot = resolvePDFColorSpace([
+			{ category: 'name', value: 'Separation' },
+			{ category: 'name', value: 'SpotRed' },
+			{ category: 'name', value: 'DeviceCMYK' },
+			new Map<string, PDFObject>([
+				['FunctionType', 2],
+				['Domain', [0, 1]],
+				['C0', [0, 0, 0, 0]],
+				['C1', [0, 0.9, 0.8, 0]],
+				['N', 2],
+			]),
+		])
+		expect(colorToPDFRGB(curvedSpot, [0.5])).toStrictEqual([255, 198, 204])
+
+		const sampledSpot = resolvePDFColorSpace([
+			{ category: 'name', value: 'Separation' },
+			{ category: 'name', value: 'SampledTeal' },
+			{ category: 'name', value: 'DeviceRGB' },
+			{
+				category: 'stream',
+				dictionary: new Map<string, PDFObject>([
+					['FunctionType', 0],
+					['Domain', [0, 1]],
+					['Range', [0, 1, 0, 1, 0, 1]],
+					['Size', [2]],
+					['BitsPerSample', 8],
+				]),
+				raw: Uint8Array.of(255, 255, 255, 0, 128, 128),
+			},
+		])
+		expect(colorToPDFRGB(sampledSpot, [0.5])).toStrictEqual([128, 192, 192])
+
+		const calcDeviceN = resolvePDFColorSpace([
+			{ category: 'name', value: 'DeviceN' },
+			[
+				{ category: 'name', value: 'Warm' },
+				{ category: 'name', value: 'Cool' },
+			],
+			{ category: 'name', value: 'DeviceCMYK' },
+			{
+				category: 'stream',
+				dictionary: new Map<string, PDFObject>([
+					['FunctionType', 4],
+					['Domain', [0, 1, 0, 1]],
+					['Range', [0, 1, 0, 1, 0, 1, 0, 1]],
+				]),
+				raw: encodeASCIIBytes('{ 0 3 1 roll exch dup 0.5 mul }'),
+			},
+		])
+		// Input [Warm=0.8, Cool=0.6] -> [0, 0.6, 0.8, 0.4] CMYK -> RGB [153, 61, 31].
+		expect(colorToPDFRGB(calcDeviceN, [0.8, 0.6])).toStrictEqual([153, 61, 31])
+
+		const calcSpot = resolvePDFColorSpace([
+			{ category: 'name', value: 'Separation' },
+			{ category: 'name', value: 'CalcSpot' },
+			{ category: 'name', value: 'DeviceCMYK' },
+			{
+				category: 'stream',
+				dictionary: new Map<string, PDFObject>([
+					['FunctionType', 4],
+					['Domain', [0, 1]],
+					['Range', [0, 1, 0, 1, 0, 1, 0, 1]],
+				]),
+				raw: encodeASCIIBytes('{ % spot red\n 0 exch dup 0.8 mul exch 0.4 mul 0 }'),
+			},
+		])
+		expect(colorToPDFRGB(calcSpot, [1])).toStrictEqual([255, 51, 153])
+
+		const indexedSpot = resolvePDFColorSpace([
+			{ category: 'name', value: 'Indexed' },
+			[
+				{ category: 'name', value: 'Separation' },
+				{ category: 'name', value: 'SpotRed' },
+				{ category: 'name', value: 'DeviceCMYK' },
+				new Map<string, PDFObject>([
+					['FunctionType', 2],
+					['Domain', [0, 1]],
+					['C0', [0, 0, 0, 0]],
+					['C1', [0, 1, 1, 0]],
+					['N', 1],
+				]),
+			],
+			1,
+			Uint8Array.of(0, 255),
+		])
+		expect(colorToPDFRGB(indexedSpot, [0])).toStrictEqual([255, 255, 255])
+		expect(colorToPDFRGB(indexedSpot, [1])).toStrictEqual([255, 0, 0])
+
+		// 2-input DeviceN bilinear sampled FunctionType 0 at 12 BitsPerSample.
+		// 2x2 grid in DeviceRGB (3 outputs/sample * 12 bits = 36 bits/sample; 4 samples = 144 bits = 18 bytes).
+		// (0,0)=[0,0,0], (1,0)=[1,0,0], (0,1)=[0,1,0], (1,1)=[1,1,1] (all 0 or 4095 = 0xfff).
+		const sampled2D = resolvePDFColorSpace([
+			{ category: 'name', value: 'DeviceN' },
+			[
+				{ category: 'name', value: 'R' },
+				{ category: 'name', value: 'G' },
+			],
+			{ category: 'name', value: 'DeviceRGB' },
+			{
+				category: 'stream',
+				dictionary: new Map<string, PDFObject>([
+					['FunctionType', 0],
+					['Domain', [0, 1, 0, 1]],
+					['Range', [0, 1, 0, 1, 0, 1]],
+					['Size', [2, 2]],
+					['BitsPerSample', 12],
+				]),
+				// Bits (12 per comp, 3 comps per sample):
+				// S(0,0): 000,000,000 -> 00 00 00 00 0 (4.5 bytes)
+				// S(1,0): fff,000,000 -> ff f0 00 00 0
+				// S(0,1): 000,fff,000 -> 00 0f ff 00 0
+				// S(1,1): fff,fff,fff -> ff ff ff ff f
+				raw: Uint8Array.of(
+					0x00,
+					0x00,
+					0x00,
+					0x00,
+					0x0f,
+					0xff,
+					0x00,
+					0x00,
+					0x00,
+					0x00,
+					0x0f,
+					0xff,
+					0x00,
+					0x0f,
+					0xff,
+					0xff,
+					0xff,
+					0xff,
+				),
+			},
+		])
+		expect(colorToPDFRGB(sampled2D, [0.5, 0.5])).toStrictEqual([128, 128, 64])
+
+		const decodedSpotImg = buildPDFDecodedImage(Uint8Array.of(0, 255), 2, 1, expSpot, 8)
+		expect(decodedSpotImg.rgb).toStrictEqual(Uint8Array.of(255, 255, 255, 255, 25, 51))
+	})
+
+	it('falls back to the alternate default when a FunctionType 4 program uses an unsupported operator', () => {
+		const unsupported = resolvePDFColorSpace([
+			{ category: 'name', value: 'Separation' },
+			{ category: 'name', value: 'BadSpot' },
+			{ category: 'name', value: 'DeviceCMYK' },
+			{
+				category: 'stream',
+				dictionary: new Map<string, PDFObject>([
+					['FunctionType', 4],
+					['Domain', [0, 1]],
+					['Range', [0, 1, 0, 1, 0, 1, 0, 1]],
+				]),
+				raw: encodeASCIIBytes('{ bogusop 0 0 0 }'),
+			},
+		])
+		// Fallback to CMYK default [0, 0, 0, 0] -> white [255, 255, 255], never pure cyan [0, 255, 255].
+		expect(colorToPDFRGB(unsupported, [1])).toStrictEqual([255, 255, 255])
+
+		const conditional = resolvePDFColorSpace([
+			{ category: 'name', value: 'DeviceN' },
+			[
+				{ category: 'name', value: 'A' },
+				{ category: 'name', value: 'B' },
+			],
+			{ category: 'name', value: 'DeviceRGB' },
+			{
+				category: 'stream',
+				dictionary: new Map<string, PDFObject>([
+					['FunctionType', 4],
+					['Domain', [0, 1, 0, 1]],
+					['Range', [0, 1, 0, 1, 0, 1]],
+				]),
+				raw: encodeASCIIBytes('{ 2 copy gt { pop 0.2 0.4 } { exch pop 0.8 0.1 } ifelse }'),
+			},
+		])
+		// When A=0.9 > B=0.1: true branch leaves [0.9, 0.2, 0.4] -> [230, 51, 102]
+		expect(colorToPDFRGB(conditional, [0.9, 0.1])).toStrictEqual([230, 51, 102])
+		// When A=0.1 <= B=0.7: false branch leaves [0.7, 0.8, 0.1] -> [179, 204, 26]
+		expect(colorToPDFRGB(conditional, [0.1, 0.7])).toStrictEqual([179, 204, 26])
+
+		// Stack overflow in Type 4 calculator falls back cleanly to alternate default.
+		const overflow = resolvePDFColorSpace([
+			{ category: 'name', value: 'Separation' },
+			{ category: 'name', value: 'OverflowSpot' },
+			{ category: 'name', value: 'DeviceCMYK' },
+			{
+				category: 'stream',
+				dictionary: new Map<string, PDFObject>([
+					['FunctionType', 4],
+					['Domain', [0, 1]],
+					['Range', [0, 1, 0, 1, 0, 1, 0, 1]],
+				]),
+				raw: encodeASCIIBytes('{ 1 2 copy 4 copy 8 copy 16 copy 32 copy 64 copy 128 copy 1 }'),
+			},
+		])
+		expect(colorToPDFRGB(overflow, [1])).toStrictEqual([255, 255, 255])
+
+		// Trig, math, bitwise, and stack operators (sin/cos/atan/exp/ln/log/sqrt/bitshift/index/copy/if).
+		const mathSpot = resolvePDFColorSpace([
+			{ category: 'name', value: 'Separation' },
+			{ category: 'name', value: 'MathSpot' },
+			{ category: 'name', value: 'DeviceRGB' },
+			{
+				category: 'stream',
+				dictionary: new Map<string, PDFObject>([
+					['FunctionType', 4],
+					['Domain', [0, 1]],
+					['Range', [0, 1, 0, 1, 0, 1]],
+				]),
+				// t=1 -> R = 90 sin (1.0), G = 0.25 sqrt (0.5), B = 1 2 bitshift 4 div (4 / 4 = 1.0? wait 1 1 bitshift = 2, 4 div = 0.5 -> [255, 128, 128])
+				raw: encodeASCIIBytes('{ pop 90 sin 0.25 sqrt 1 1 bitshift 4 div }'),
+			},
+		])
+		expect(colorToPDFRGB(mathSpot, [1])).toStrictEqual([255, 128, 128])
+	})
 })
 
 describe('buildPDFClipRegion', () => {
@@ -2933,6 +3165,18 @@ describe('readPDFXRefTable', () => {
 			captureThrown(() => readPDFXRefTable(encodeASCIIBytes('xref\n0 0\ntrailer\n[1]'))),
 		).toMatchObject({ code: 'FORMAT' })
 	})
+
+	it('refuses classic xref tables past the XRef entry limit with LIMIT', () => {
+		const overLimit = 1_000_001
+		const body = '0000000010 00000 n \n'.repeat(overLimit)
+		expect(
+			captureThrown(() =>
+				readPDFXRefTable(
+					encodeASCIIBytes(`xref\n0 ${overLimit}\n${body}trailer\n<< /Size ${overLimit} >>`),
+				),
+			),
+		).toMatchObject({ code: 'LIMIT' })
+	})
 })
 
 describe('readPDFXRefStreamEntries', () => {
@@ -2977,6 +3221,18 @@ describe('readPDFXRefStreamEntries', () => {
 		})
 		expect(captureThrown(() => readPDFXRefStreamEntries(indexed, Uint8Array.of(1)))).toMatchObject({
 			code: 'FORMAT',
+		})
+	})
+
+	it('refuses /XRef streams past the XRef entry limit with LIMIT', () => {
+		const overLimit = 1_000_001
+		const dictionary = new Map<string, PDFObject>([
+			['W', [1, 0, 0]],
+			['Size', overLimit],
+		])
+		const payload = new Uint8Array(overLimit).fill(1)
+		expect(captureThrown(() => readPDFXRefStreamEntries(dictionary, payload))).toMatchObject({
+			code: 'LIMIT',
 		})
 	})
 })
@@ -3668,6 +3924,43 @@ describe('PDF font and resource readers', () => {
 		expect(await readPDFColorSpace(document, spaces[1]?.[1])).toStrictEqual({ category: 'gray' })
 		expect(await readPDFColorSpace(document, spaces[2]?.[1])).toStrictEqual({ category: 'cmyk' })
 		expect(await readPDFColorSpace(document, undefined)).toStrictEqual({ category: 'rgb' })
+	})
+
+	it('resolves indirect alternate color spaces and tint functions for Separation and DeviceN', async () => {
+		const indirectSpotPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /ColorSpace << /Spot [/Separation /SpotMagenta 4 0 R 5 0 R] /DevN [/DeviceN [/A /B] 4 0 R 6 0 R] >> >> >>',
+					),
+				},
+				{ id: 4, body: encodeASCIIBytes('[/ICCBased 7 0 R]') },
+				{
+					id: 5,
+					body: encodeASCIIBytes(
+						'<< /FunctionType 2 /Domain 8 0 R /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>',
+					),
+				},
+				buildPDFStreamObject(
+					6,
+					'/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]',
+					encodeASCIIBytes('{ 0 0 4 2 roll }'),
+				),
+				buildPDFStreamObject(7, '/N 4', Uint8Array.of(0)),
+				{ id: 8, body: encodeASCIIBytes('[0 1]') },
+			],
+			1,
+		)
+		const document = await createPDFDocument(indirectSpotPdf)
+		const resources = await (await document.page(0)).resources()
+		const entries = await readPDFEntries(document, resources?.get('ColorSpace'))
+		const spotSpace = await readPDFColorSpace(document, entries[0]?.[1])
+		const devnSpace = await readPDFColorSpace(document, entries[1]?.[1])
+		expect(colorToPDFRGB(spotSpace, [1])).toStrictEqual([255, 0, 255])
+		expect(colorToPDFRGB(devnSpace, [1, 0.5])).toStrictEqual([128, 128, 0])
 	})
 
 	it('reads a resource bundle keeping only fonts, streams, and dictionaries of the right kind', async () => {

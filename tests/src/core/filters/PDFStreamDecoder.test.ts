@@ -382,4 +382,75 @@ describe('PDFStreamDecoder', () => {
 		const page = await doc.page(0)
 		expect(await page.contents()).toStrictEqual(payload)
 	})
+
+	it('decodes ASCIIHexDecode odd nibbles, whitespace, and exact limit boundaries without array churn', () => {
+		const paddedHex = decoder.decode(
+			buildFilteredStream('ASCIIHexDecode', encodeASCIIBytes(' \t\r\n4 8\x00656C 6c 6F A>ignored')),
+		)
+		expect(paddedHex).toStrictEqual(Uint8Array.of(0x48, 0x65, 0x6c, 0x6c, 0x6f, 0xa0))
+
+		const exactDecoder = new PDFStreamDecoder({ limits: { bytes: 3, ratio: 10, floor: 3 } })
+		expect(
+			exactDecoder.decode(buildFilteredStream('AHx', encodeASCIIBytes('0102A>'))),
+		).toStrictEqual(Uint8Array.of(1, 2, 0xa0))
+		expect(
+			captureThrown(() =>
+				exactDecoder.decode(buildFilteredStream('AHx', encodeASCIIBytes('0102030>'))),
+			),
+		).toMatchObject({ code: 'LIMIT' })
+	})
+
+	it('decodes ASCII85Decode full, z-shortcut, and partial final tuples with FORMAT and LIMIT checks', () => {
+		// 2-digit, 3-digit, 4-digit partial tuples and multi-tuple with 'z' shortcut.
+		expect(
+			decoder.decode(
+				buildFilteredStream(
+					'A85',
+					encodeASCIIBytes(
+						"z\n9jqo^BlbD-BleB1DJ+*+F(f,q/0JhKF<GL>Cj@.4Gp$d7F!,L7@<6@)/0JDEF<G%<+EV:2F!,O<DJ+*.@<*K0@<6L(Df-\\0Ec5e;DffZ(EZee.Bl.9pF\"AGXBPCsi+DGm>@3BB/F*&OCAfu2/AKYi(DIb:@FD,*)+C]U=@3BN#EcYf8ATD3s@q?d$AftVqCh[NqF<G:8+EV:.+Cf>-FD5W8ARlolDIal(DId<j@<?3r@:F%a+D58'ATD4$Bl@l3De:,-DJs`8ARoFb/0JMK@qB4^F!,R<AKZ&-DfTqBG%G>uD.RTpAKYo'+CT/5+Cei#DII?(E,9)oF*2M7/c~>ignored",
+					),
+				),
+			),
+		).toStrictEqual(
+			Uint8Array.of(
+				0,
+				0,
+				0,
+				0,
+				...encodeASCIIBytes(
+					'Man is distinguished, not only by his reason, but by this singular passion from other animals, which is a lust of the mind, that by a perseverance of delight in the continued and indefatigable generation of knowledge, exceeds the short vehemence of any carnal pleasure.',
+				),
+			),
+		)
+		// 2-digit -> 1 byte, 3-digit -> 2 bytes, 4-digit -> 3 bytes
+		expect(decoder.decode(buildFilteredStream('A85', encodeASCIIBytes('87~>')))).toStrictEqual(
+			Uint8Array.of(72),
+		)
+		expect(decoder.decode(buildFilteredStream('A85', encodeASCIIBytes('87c~>')))).toStrictEqual(
+			Uint8Array.of(72, 101),
+		)
+		expect(decoder.decode(buildFilteredStream('A85', encodeASCIIBytes('87cU~>')))).toStrictEqual(
+			Uint8Array.of(72, 101, 108),
+		)
+		// Refusals: dangling single digit, z inside partial tuple, invalid char after ~, tuple overflow, and LIMIT.
+		expect(
+			captureThrown(() => decoder.decode(buildFilteredStream('A85', encodeASCIIBytes('8~>')))),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureThrown(() => decoder.decode(buildFilteredStream('A85', encodeASCIIBytes('8z~>')))),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureThrown(() => decoder.decode(buildFilteredStream('A85', encodeASCIIBytes('87~x>')))),
+		).toMatchObject({ code: 'FORMAT' })
+		expect(
+			captureThrown(() => decoder.decode(buildFilteredStream('A85', encodeASCIIBytes('s8W-"~>')))),
+		).toMatchObject({ code: 'FORMAT' })
+		const tight = new PDFStreamDecoder({ limits: { bytes: 4, ratio: 10, floor: 4 } })
+		expect(tight.decode(buildFilteredStream('A85', encodeASCIIBytes('z~>')))).toStrictEqual(
+			Uint8Array.of(0, 0, 0, 0),
+		)
+		expect(
+			captureThrown(() => tight.decode(buildFilteredStream('A85', encodeASCIIBytes('z87~>')))),
+		).toMatchObject({ code: 'LIMIT' })
+	})
 })

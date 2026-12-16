@@ -1592,4 +1592,42 @@ describe('PDFPageRenderer', () => {
 		expect(decoded?.width).toBe(6)
 		expect(decoded?.height).toBe(4)
 	})
+
+	it('renders Separation spot colors and Separation image XObjects using their tint function instead of cyan fallback', async () => {
+		const spotPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4 4] /Resources << /ColorSpace << /CS1 [/Separation /SpotRed 4 0 R 5 0 R] >> /XObject << /Im1 6 0 R >> >> /Contents 7 0 R >>',
+					),
+				},
+				{ id: 4, body: encodeASCIIBytes('/DeviceCMYK') },
+				{
+					id: 5,
+					body: encodeASCIIBytes(
+						'<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.9 0.8 0] /N 1 >>',
+					),
+				},
+				buildPDFStreamObject(
+					6,
+					'/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /CS1 /BitsPerComponent 8',
+					Uint8Array.of(255),
+				),
+				buildPDFStreamObject(
+					7,
+					'',
+					encodeASCIIBytes('/CS1 cs 1 scn 0 0 2 4 re f q 2 0 0 4 2 0 cm /Im1 Do Q'),
+				),
+			],
+			1,
+		)
+		const page = await (await createPDFDocument(spotPdf)).page(0)
+		const rendered = await createPDFPageRenderer(page, { width: 4, height: 4, rows: 4 }).render()
+		// Left half (fill rectangle) and right half (image) must both render spot red [255, 25, 51], not pure cyan [0, 255, 255].
+		expect(Array.from(rendered.pixels.subarray(0, 3))).toStrictEqual([255, 25, 51])
+		expect(Array.from(rendered.pixels.subarray(3 * 3, 4 * 3))).toStrictEqual([255, 25, 51])
+	})
 })

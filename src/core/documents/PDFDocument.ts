@@ -921,6 +921,12 @@ export class PDFDocument implements PDFDocumentInterface {
 		const mergedXRef = new Map(
 			sections.toReversed().flatMap((section) => Array.from(section.entries)),
 		)
+		if (mergedXRef.size > 1_000_000) {
+			throw new PDFError('Merged XRef table entry count exceeds limit of 1000000.', {
+				code: 'LIMIT',
+				context: { entries: mergedXRef.size, limit: 1_000_000 },
+			})
+		}
 		const rootRef = primaryTrailer.get('Root')
 		if (!isPDFReference(rootRef)) {
 			throw new PDFError('PDF trailer is missing a valid /Root catalog reference.', {

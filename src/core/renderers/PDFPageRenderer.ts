@@ -31,9 +31,12 @@ import type {
 } from '../types.js'
 import {
 	defaultOption,
+	INTRINSICS,
 	isBoolean,
 	isFiniteNumber,
 	isInstance,
+	isNonNegativeInteger,
+	isRecord,
 	optionFaultToError,
 	resolveOptionFields,
 } from '@orkestrel/contract'
@@ -664,7 +667,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		if (cs.category === 'gray') {
 			return decode.length >= 2 && decode[0] === 0 && decode[1] === 1
 		}
-		if (cs.category === 'cmyk') {
+		if (cs.category === 'cmyk' && this.#countColorComponents(cs) === 4) {
 			const expected =
 				adobeTransform !== undefined ? [1, 0, 1, 0, 1, 0, 1, 0] : [0, 1, 0, 1, 0, 1, 0, 1]
 			return decode.length >= 8 && expected.every((v, idx) => decode[idx] === v)
@@ -782,13 +785,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		}
 
 		const decodedSamples = this.#document.decode(stream)
-		const compCount = isMask
-			? 1
-			: cs.category === 'gray' || cs.category === 'indexed'
-				? 1
-				: cs.category === 'cmyk'
-					? 4
-					: 3
+		const compCount = isMask ? 1 : this.#countColorComponents(cs)
 		const expectedBytes = Math.ceil((width * compCount * bpc) / 8) * height
 		if (decodedSamples.length < expectedBytes) {
 			throw new PDFError(
@@ -824,7 +821,7 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 		maskColorRange: readonly number[] | undefined,
 		smaskData: PDFImageMask | undefined,
 	): PDFDecodedImage {
-		if (cs.category === 'cmyk') {
+		if (cs.category === 'cmyk' && this.#countColorComponents(cs) === 4) {
 			const adobeTransform = this.#readJPEGAdobeTransform(dctBytes)
 			const isAdobeDecode =
 				decode !== undefined &&
@@ -2142,6 +2139,19 @@ export class PDFPageRenderer implements PDFPageRendererInterface {
 				Math.ceil(bounds[3]),
 			],
 		})
+	}
+
+	// Returns the expected raw sample component count for a resolved color space.
+	#countColorComponents(space: PDFColorSpace): number {
+		const tint: unknown = INTRINSICS.describe(space, Symbol.for('@orkestrel/pdf.colorTint'))?.value
+		if (isRecord(tint) && isNonNegativeInteger(tint.inputs) && tint.inputs > 0) {
+			return tint.inputs
+		}
+		return space.category === 'gray' || space.category === 'indexed'
+			? 1
+			: space.category === 'cmyk'
+				? 4
+				: 3
 	}
 
 	// Records one image command mapping the unit square through the current transformation matrix.
