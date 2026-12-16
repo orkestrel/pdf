@@ -307,6 +307,36 @@ export const PDF_CMAP_ENTRY_LIMIT = 262_144
 export const PDF_CMAP_SPAN_LIMIT = 65_536
 
 /**
+ * Bounds the horizontal and vertical rule edges collected per painted path operator.
+ *
+ * @example
+ * ```ts
+ * PDF_PATH_EDGE_LIMIT // 4096
+ * ```
+ */
+export const PDF_PATH_EDGE_LIMIT = 4096
+
+/**
+ * Bounds the total rule edges retained across one analyzed page.
+ *
+ * @example
+ * ```ts
+ * PDF_PAGE_EDGE_LIMIT // 8192
+ * ```
+ */
+export const PDF_PAGE_EDGE_LIMIT = 8192
+
+/**
+ * Bounds the elementary cells reconstructed for one candidate ruled table grid.
+ *
+ * @example
+ * ```ts
+ * PDF_TABLE_CELL_LIMIT // 4096
+ * ```
+ */
+export const PDF_TABLE_CELL_LIMIT = 4096
+
+/**
  * Matches one `/ToUnicode` CMap token in a single linear pass: a hex string, an array bracket, or a word.
  *
  * @example

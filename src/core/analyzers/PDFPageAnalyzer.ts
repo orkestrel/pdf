@@ -16,12 +16,13 @@ import type {
 	PDFTextLayoutOptions,
 	PDFTextPage,
 } from '../types.js'
-import { PDF_FORM_DEPTH_LIMIT, PDF_TEXT_INITIAL } from '../constants.js'
+import { PDF_FORM_DEPTH_LIMIT, PDF_PAGE_EDGE_LIMIT, PDF_TEXT_INITIAL } from '../constants.js'
 import {
 	advancePDFAnalysis,
 	applyPDFFormMatrix,
 	checkPDFPageExtent,
 	checkPDFSignal,
+	collectPDFPathEdges,
 	collectPDFTextBlocks,
 	computePDFPageAnalysis,
 	computePDFPageTransform,
@@ -87,13 +88,13 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 	 */
 	async text(signal?: AbortSignal): Promise<PDFTextPage> {
 		checkPDFSignal(signal, 'Extracting PDF page text')
-		const { runs, profile } = await this.#prepare(signal)
+		const { runs, edges, profile } = await this.#prepare(signal)
 		const page = this.#page
 		return {
 			index: page.index,
 			width: page.width,
 			height: page.height,
-			blocks: collectPDFTextBlocks(runs, this.#layout),
+			blocks: collectPDFTextBlocks(runs, this.#layout, edges),
 			glyphs: profile.glyphs,
 			unmapped: profile.unmapped,
 		}
@@ -131,7 +132,14 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 			marks: [],
 		}
 		const steps = groupPDFContentTokens(readPDFContentTokens(content))
-		const marks = await this.#interpretSteps(steps, resources, start, 0, signal)
+		const marks = await this.#interpretSteps(
+			steps,
+			resources,
+			start,
+			0,
+			{ remaining: PDF_PAGE_EDGE_LIMIT },
+			signal,
+		)
 		return computePDFPageAnalysis(marks, page.width, page.height)
 	}
 
@@ -141,6 +149,7 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 		resources: PDFDictionary | undefined,
 		start: PDFAnalysisState,
 		depth: number,
+		edgeBudget: { remaining: number },
 		signal: AbortSignal | undefined,
 	): Promise<readonly PDFPageMark[]> {
 		if (depth > PDF_FORM_DEPTH_LIMIT) return []
@@ -153,7 +162,24 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 			const step = steps[idx]
 			if (step === undefined) continue
 			current = advancePDFAnalysis(current, step, bundle)
-			for (const mark of current.marks) collected.push(mark)
+			for (const mark of current.marks) {
+				if (mark.category !== 'path') {
+					collected.push(mark)
+					continue
+				}
+				if (edgeBudget.remaining <= 0) {
+					collected.push(mark)
+					continue
+				}
+				const edges = collectPDFPathEdges(steps, idx, current.ctm)
+				if (edges.length > 0) {
+					const kept = edges.slice(0, edgeBudget.remaining)
+					edgeBudget.remaining -= kept.length
+					collected.push({ category: 'path', edges: kept })
+				} else {
+					collected.push(mark)
+				}
+			}
 		}
 		// Each mark is followed by the marks of the form it invokes, which keeps content stream order.
 		const ordered: Array<readonly PDFPageMark[]> = []
@@ -167,6 +193,7 @@ export class PDFPageAnalyzer implements PDFPageAnalyzerInterface {
 					isPDFDictionary(form.own) ? form.own : resources,
 					{ ctm: applyPDFFormMatrix(mark.ctm, form.matrix), stack: [], text: mark.text, marks: [] },
 					depth + 1,
+					edgeBudget,
 					signal,
 				),
 			)

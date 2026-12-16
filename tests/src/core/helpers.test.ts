@@ -82,31 +82,42 @@ import type {
 	PDFPageProfile,
 	PDFResourceBundle,
 	PDFStream,
+	PDFTextPage,
 	PDFTextRun,
 } from '@src/core'
 import {
 	advancePDFAnalysis,
 	advancePDFText,
+	collectPDFPathEdges,
 	collectPDFTextBlocks,
 	collectPDFTextLines,
+	collectPDFTextTables,
 	computePDFCoverage,
 	computePDFPageAnalysis,
 	cutPDFTextRuns,
 	decodePDFGlyph,
+	escapePDFMarkdown,
+	extractPDFTextRows,
 	findPDFGaps,
 	inferPDFPageCategory,
 	isPDFError,
+	joinPDFTextLines,
 	collectPDFDifferences,
 	measurePDFUnitSquare,
 	normalizePDFText,
 	readPDFContentTokens,
 	PDF_GRAPHICS_DEPTH_LIMIT,
 	PDF_DEFAULT_PAGE_THRESHOLD,
+	PDF_PAGE_EDGE_LIMIT,
+	PDF_PATH_EDGE_LIMIT,
+	PDF_TABLE_CELL_LIMIT,
 	PDF_TEXT_INITIAL,
 	PDF_DEFAULT_TEXT_LAYOUT,
+	renderPDFMarkdown,
 	renderPDFText,
 	resolvePDFTextLayout,
 	showPDFText,
+	turnPDFBox,
 } from '@src/core'
 import { collectPDFJobBuffers, compactPDFBytes } from '@src/core'
 import {
@@ -2779,6 +2790,709 @@ describe('renderPDFText', () => {
 	})
 })
 
+describe('turnPDFBox and rotated text orientation', () => {
+	it('projects boxes across 90, 180, and 270 degree quarter-turns and restores via inverse turns', () => {
+		const box: PDFBox = [10, 20, 30, 50]
+		expect(turnPDFBox(box, 90)).toStrictEqual([20, -30, 50, -10])
+		expect(turnPDFBox(turnPDFBox(box, 90), 270)).toStrictEqual(box)
+		expect(turnPDFBox(turnPDFBox(box, 180), 180)).toStrictEqual(box)
+		expect(turnPDFBox(turnPDFBox(box, 270), 90)).toStrictEqual(box)
+	})
+
+	it('classifies 90, 180, 270 runs, omits rotate on upright and 45 oblique runs, and ignores input order', () => {
+		const font: PDFResolvedFont = {
+			composite: false,
+			widths: { missing: 500, codes: new Map() },
+			encoding: {
+				names: new Map(),
+				unicodes: new Map([
+					[65, 65],
+					[66, 66],
+				]),
+			},
+		}
+		const bundle: PDFResourceBundle = {
+			fonts: new Map([['F1', font]]),
+			xobjects: new Map(),
+			states: new Map(),
+			spaces: new Map(),
+		}
+		const btState = advancePDFAnalysis(
+			{ ctm: [1, 0, 0, 1, 0, 0], stack: [], text: PDF_TEXT_INITIAL, marks: [] },
+			{ token: { category: 'operator', value: 'BT' }, operands: [] },
+			bundle,
+		)
+		const rot90 = advancePDFAnalysis(
+			btState,
+			{
+				token: { category: 'operator', value: 'Tf' },
+				operands: [
+					{ category: 'name', value: 'F1' },
+					{ category: 'number', value: 10 },
+				],
+			},
+			bundle,
+		)
+		const withTm90 = advancePDFAnalysis(
+			rot90,
+			{
+				token: { category: 'operator', value: 'Tm' },
+				operands: [0, 1, -1, 0, 20, 200].map((value) => ({ category: 'number', value })),
+			},
+			bundle,
+		)
+		const withGlyph90 = advancePDFAnalysis(
+			withTm90,
+			{
+				token: { category: 'operator', value: 'Tj' },
+				operands: [{ category: 'bytes', value: Uint8Array.from([65]) }],
+			},
+			bundle,
+		)
+		const glyphMark90 = withGlyph90.marks.find((mark) => mark.category === 'glyph')
+		expect(glyphMark90?.category === 'glyph' ? glyphMark90.run.rotate : undefined).toBe(90)
+
+		const withTm180 = advancePDFAnalysis(
+			rot90,
+			{
+				token: { category: 'operator', value: 'Tm' },
+				operands: [-1, 0, 0, -1, 200, 200].map((value) => ({ category: 'number', value })),
+			},
+			bundle,
+		)
+		const withGlyph180 = advancePDFAnalysis(
+			withTm180,
+			{
+				token: { category: 'operator', value: 'Tj' },
+				operands: [{ category: 'bytes', value: Uint8Array.from([65]) }],
+			},
+			bundle,
+		)
+		const glyphMark180 = withGlyph180.marks.find((mark) => mark.category === 'glyph')
+		expect(glyphMark180?.category === 'glyph' ? glyphMark180.run.rotate : undefined).toBe(180)
+
+		const withTm270 = advancePDFAnalysis(
+			rot90,
+			{
+				token: { category: 'operator', value: 'Tm' },
+				operands: [0, -1, 1, 0, 200, 20].map((value) => ({ category: 'number', value })),
+			},
+			bundle,
+		)
+		const withGlyph270 = advancePDFAnalysis(
+			withTm270,
+			{
+				token: { category: 'operator', value: 'Tj' },
+				operands: [{ category: 'bytes', value: Uint8Array.from([65]) }],
+			},
+			bundle,
+		)
+		const glyphMark270 = withGlyph270.marks.find((mark) => mark.category === 'glyph')
+		expect(glyphMark270?.category === 'glyph' ? glyphMark270.run.rotate : undefined).toBe(270)
+
+		const withTm45 = advancePDFAnalysis(
+			rot90,
+			{
+				token: { category: 'operator', value: 'Tm' },
+				operands: [0.707, 0.707, -0.707, 0.707, 100, 100].map((value) => ({
+					category: 'number',
+					value,
+				})),
+			},
+			bundle,
+		)
+		const withGlyph45 = advancePDFAnalysis(
+			withTm45,
+			{
+				token: { category: 'operator', value: 'Tj' },
+				operands: [{ category: 'bytes', value: Uint8Array.from([66]) }],
+			},
+			bundle,
+		)
+		const glyphMark45 = withGlyph45.marks.find((mark) => mark.category === 'glyph')
+		expect(glyphMark45?.category === 'glyph' ? glyphMark45.run.rotate : 'missing').toBeUndefined()
+
+		const uprightRun: PDFTextRun = { box: [40, 20, 100, 32], text: 'Body', size: 10, hidden: false }
+		const rotated90A: PDFTextRun = {
+			box: [10, 112, 20, 150],
+			text: 'Alpha',
+			size: 10,
+			hidden: false,
+			rotate: 90,
+		}
+		const rotated90B: PDFTextRun = {
+			box: [10, 70, 20, 108],
+			text: 'Beta',
+			size: 10,
+			hidden: false,
+			rotate: 90,
+		}
+		const rotated180: PDFTextRun = {
+			box: [80, 300, 140, 312],
+			text: 'Flip',
+			size: 10,
+			hidden: false,
+			rotate: 180,
+		}
+		const rotated270: PDFTextRun = {
+			box: [560, 40, 570, 90],
+			text: 'RightMargin',
+			size: 10,
+			hidden: false,
+			rotate: 270,
+		}
+		const ordered = collectPDFTextBlocks([
+			rotated270,
+			rotated90B,
+			rotated180,
+			uprightRun,
+			rotated90A,
+		])
+		expect(ordered.map((block) => [block.rotate, block.lines[0]])).toStrictEqual([
+			[undefined, 'Body'],
+			[90, 'Beta Alpha'],
+			[180, 'Flip'],
+			[270, 'RightMargin'],
+		])
+		expect(collectPDFTextBlocks([rotated90A, uprightRun, rotated90B])).toStrictEqual(
+			collectPDFTextBlocks([rotated90B, rotated90A, uprightRun]),
+		)
+	})
+
+	it('attaches raised footnote superscripts to host lines while keeping small-body lines distinct', () => {
+		const lines = collectPDFTextLines(
+			[
+				{ box: [40, 100, 90, 112], text: 'Eligible', size: 10, hidden: false },
+				{ box: [92, 100, 130, 112], text: 'tests)', size: 10, hidden: false },
+				{ box: [130.5, 97, 134.5, 105], text: '2', size: 6, hidden: false },
+				{ box: [40, 120, 120, 132], text: 'Next row', size: 10, hidden: false },
+			],
+			PDF_DEFAULT_TEXT_LAYOUT,
+		)
+		expect(lines).toStrictEqual(['Eligible tests)2', 'Next row'])
+
+		const uniformSmall = collectPDFTextLines(
+			[
+				{ box: [40, 200, 120, 206], text: 'Footnote one', size: 6, hidden: false },
+				{ box: [40, 208, 120, 214], text: 'Footnote two', size: 6, hidden: false },
+			],
+			PDF_DEFAULT_TEXT_LAYOUT,
+		)
+		expect(uniformSmall).toStrictEqual(['Footnote one', 'Footnote two'])
+
+		const stackedMicroLabel = collectPDFTextLines(
+			[
+				{ box: [40, 93, 95, 99], text: 'Small label', size: 5, hidden: false },
+				{ box: [40, 100, 100, 112], text: 'Main value', size: 10, hidden: false },
+			],
+			PDF_DEFAULT_TEXT_LAYOUT,
+		)
+		expect(stackedMicroLabel).toStrictEqual(['Small label', 'Main value'])
+	})
+})
+
+describe('collectPDFPathEdges', () => {
+	it('extracts CTM-scoped stroked/filled thin bars, handles q..cm..re f Q without doubling CTM, ignores sibling/clip leakage, and enforces cap', () => {
+		const rawSteps: ReadonlyArray<readonly [string, ...number[]]> = [
+			['re', 0, 0, 300, 300],
+			['W'],
+			['n'],
+			['q'],
+			['cm', 1, 0, 0, 1, 40, 50],
+			['re', 0, 0, 100, 2],
+			['Q'],
+			['f'],
+			['re', 0, 0, 2, 2],
+			['f'],
+			['re', 0, 0, 20, 20],
+			['f'],
+			['re', 10, 10, 60, 0],
+			['W'],
+			['S'],
+		]
+		const steps: PDFContentStep[] = rawSteps.map(([opName, ...nums]) => ({
+			token: { category: 'operator', value: opName },
+			operands: nums.map((value): PDFContentToken => ({ category: 'number', value })),
+		}))
+		expect(collectPDFPathEdges(steps, 2, [1, 0, 0, 1, 0, 0])).toStrictEqual([])
+		expect(collectPDFPathEdges(steps, 7, [1, 0, 0, 1, 0, 0])).toStrictEqual([[40, 51, 140, 51]])
+		expect(collectPDFPathEdges(steps, 9, [1, 0, 0, 1, 0, 0])).toStrictEqual([])
+		expect(collectPDFPathEdges(steps, 11, [1, 0, 0, 1, 0, 0])).toStrictEqual([])
+		expect(collectPDFPathEdges(steps, 14, [1, 0, 0, 1, 0, 0])).toStrictEqual([[10, 10, 70, 10]])
+
+		// P0-1 regression: paint INSIDE q..cm..Q where ctm already includes cm, preceded by closed sibling q..re f Q
+		const nestedSteps: PDFContentStep[] = [
+			{ token: { category: 'operator', value: 'q' }, operands: [] },
+			{
+				token: { category: 'operator', value: 're' },
+				operands: [0, 0, 80, 2].map((value): PDFContentToken => ({ category: 'number', value })),
+			},
+			{ token: { category: 'operator', value: 'f' }, operands: [] },
+			{ token: { category: 'operator', value: 'Q' }, operands: [] },
+			{ token: { category: 'operator', value: 'q' }, operands: [] },
+			{
+				token: { category: 'operator', value: 'cm' },
+				operands: [1, 0, 0, 1, 40, 50].map((value): PDFContentToken => ({
+					category: 'number',
+					value,
+				})),
+			},
+			{
+				token: { category: 'operator', value: 're' },
+				operands: [0, 0, 100, 2].map((value): PDFContentToken => ({ category: 'number', value })),
+			},
+			{ token: { category: 'operator', value: 'f' }, operands: [] },
+			{ token: { category: 'operator', value: 'Q' }, operands: [] },
+		]
+		expect(collectPDFPathEdges(nestedSteps, 7, [1, 0, 0, 1, 40, 50])).toStrictEqual([
+			[40, 51, 140, 51],
+		])
+
+		const denseSteps: PDFContentStep[] = []
+		for (let i = 0; i < PDF_PATH_EDGE_LIMIT + 120; i += 1) {
+			denseSteps.push({
+				token: { category: 'operator', value: 'm' },
+				operands: [
+					{ category: 'number', value: 0 },
+					{ category: 'number', value: i },
+				],
+			})
+			denseSteps.push({
+				token: { category: 'operator', value: 'l' },
+				operands: [
+					{ category: 'number', value: 50 },
+					{ category: 'number', value: i },
+				],
+			})
+		}
+		denseSteps.push({ token: { category: 'operator', value: 'S' }, operands: [] })
+		expect(collectPDFPathEdges(denseSteps, denseSteps.length - 1, [1, 0, 0, 1, 0, 0]).length).toBe(
+			PDF_PATH_EDGE_LIMIT,
+		)
+	})
+})
+
+describe('collectPDFTextTables and extractPDFTextRows', () => {
+	it('reconstructs ruled tables with span fill-down, walled empty cells, banner/footnote trimming, grouped headers, and subdivisions', () => {
+		expect(PDF_TABLE_CELL_LIMIT).toBe(4096)
+		const spannedEdges: PDFBox[] = [
+			// outer & horizontal dividers y = 40 (top banner), 60 (header), 80, 100, 120 (bottom), 200 (tall footnote box)
+			[40, 40, 340, 40],
+			[40, 60, 340, 60],
+			[40, 80, 340, 80],
+			[140, 100, 340, 100], // col 0 spans rows 1 & 2 (missing interior horizontal divider)
+			[40, 120, 340, 120],
+			[40, 200, 340, 200], // tall un-divided footnote box at bottom
+			// verticals x = 40, 140, 240, 340 across data area 60..120 plus outer borders 40..200
+			[40, 40, 40, 200],
+			[340, 40, 340, 200],
+			[140, 60, 140, 120],
+			[240, 60, 240, 120],
+		]
+		const spannedRuns: PDFTextRun[] = [
+			{ box: [50, 44, 200, 54], text: 'Table 1 Title Banner', size: 10, hidden: false },
+			{ box: [50, 65, 100, 75], text: 'Status', size: 10, hidden: false },
+			{ box: [150, 65, 190, 75], text: 'Age', size: 10, hidden: false },
+			{ box: [250, 65, 300, 75], text: 'Limit', size: 10, hidden: false },
+			{ box: [50, 85, 90, 95], text: 'Single', size: 10, hidden: false },
+			{ box: [150, 85, 200, 95], text: 'under 65', size: 10, hidden: false },
+			{ box: [250, 85, 295, 95], text: '$15,750', size: 10, hidden: false },
+			{ box: [150, 105, 210, 115], text: '65 or older', size: 10, hidden: false },
+			// walled empty cell at (row 2, col 2) stays ''
+			{ box: [50, 130, 300, 142], text: '* Footnote outside data grid', size: 9, hidden: false },
+		]
+		const blocks = collectPDFTextBlocks(spannedRuns, PDF_DEFAULT_TEXT_LAYOUT, spannedEdges)
+		const tableBlock = blocks.find((block) => block.rows !== undefined)
+		expect(tableBlock?.rows).toStrictEqual([
+			['Status', 'Age', 'Limit'],
+			['Single', 'under 65', '$15,750'],
+			['Single', '65 or older', ''],
+		])
+		const proseText = blocks
+			.filter((block) => block.rows === undefined)
+			.flatMap((block) => block.lines)
+			.join('\n')
+		expect(proseText).toContain('Table 1 Title Banner')
+		expect(proseText).toContain('* Footnote outside data grid')
+
+		// Grouped super-header + tall boxed unruled subdivision
+		const groupedEdges: PDFBox[] = [
+			[40, 40, 340, 40],
+			[140, 58, 340, 58], // Item spans vertically across rows 0..1
+			[40, 76, 340, 76],
+			[40, 178, 340, 178], // tall unruled band (height 102pt >= 3*10) with multi-line wrapped rows
+			[40, 40, 40, 178],
+			[140, 40, 140, 178],
+			[240, 58, 240, 178],
+			[340, 40, 340, 178],
+		]
+		const groupedTables = collectPDFTextTables(
+			[
+				{ box: [50, 52, 85, 62], text: 'Item', size: 10, hidden: false },
+				{ box: [190, 44, 240, 54], text: 'Values', size: 10, hidden: false },
+				{ box: [150, 62, 185, 72], text: 'Min', size: 10, hidden: false },
+				{ box: [250, 62, 285, 72], text: 'Max', size: 10, hidden: false },
+				{ box: [50, 82, 80, 90], text: 'Row A', size: 8, hidden: false },
+				{ box: [50, 92, 80, 100], text: 'part 1', size: 8, hidden: false },
+				{ box: [150, 82, 170, 90], text: '10', size: 8, hidden: false },
+				{ box: [250, 82, 270, 90], text: '20', size: 8, hidden: false },
+				{ box: [50, 114, 80, 122], text: 'Row B', size: 8, hidden: false },
+				{ box: [50, 124, 80, 132], text: 'part 2', size: 8, hidden: false },
+				{ box: [150, 114, 170, 122], text: '30', size: 8, hidden: false },
+				{ box: [250, 114, 270, 122], text: '40', size: 8, hidden: false },
+				{ box: [50, 146, 80, 154], text: 'Row C', size: 8, hidden: false },
+				{ box: [50, 156, 80, 164], text: 'part 3', size: 8, hidden: false },
+				{ box: [150, 146, 170, 154], text: '50', size: 8, hidden: false },
+				{ box: [250, 146, 270, 154], text: '60', size: 8, hidden: false },
+			],
+			groupedEdges,
+			PDF_DEFAULT_TEXT_LAYOUT,
+		)
+		expect(groupedTables[0]?.rows).toStrictEqual([
+			['Item', 'Values\nMin', 'Values\nMax'],
+			['Row A\npart 1', '10', '20'],
+			['Row B\npart 2', '30', '40'],
+			['Row C\npart 3', '50', '60'],
+		])
+		// P0-2 regression: grouped super-header tier text must remain in lines/renderPDFText
+		const groupedLinesText = groupedTables[0]?.lines.join('\n') ?? ''
+		expect(groupedLinesText).toContain('Item')
+		expect(groupedLinesText).toContain('Values')
+		expect(groupedLinesText).toContain('Min')
+		expect(groupedLinesText).toContain('Max')
+
+		// P1-1 regression: vertical row label span without partial horizontal colspan must NOT merge rows 0 & 1
+		const noColspanTables = collectPDFTextTables(
+			[
+				{ box: [50, 44, 80, 54], text: 'Jan', size: 10, hidden: false },
+				{ box: [150, 44, 180, 54], text: '10', size: 10, hidden: false },
+				{ box: [150, 64, 180, 74], text: '20', size: 10, hidden: false },
+				{ box: [50, 84, 80, 94], text: 'Feb', size: 10, hidden: false },
+				{ box: [150, 84, 180, 94], text: '30', size: 10, hidden: false },
+			],
+			[
+				[40, 40, 240, 40],
+				[140, 58, 240, 58],
+				[40, 78, 240, 78],
+				[40, 98, 240, 98],
+				[40, 40, 40, 98],
+				[140, 40, 140, 98],
+				[240, 40, 240, 98],
+			],
+			PDF_DEFAULT_TEXT_LAYOUT,
+		)
+		expect(noColspanTables[0]?.rows).toStrictEqual([
+			['Jan', '10'],
+			['Jan', '20'],
+			['Feb', '30'],
+		])
+
+		// P1-5c regression: L-shaped merged region around walled (0, 0) never overwrites (0, 0)
+		const lShapedTables = collectPDFTextTables(
+			[
+				{ box: [50, 44, 90, 54], text: 'Corner', size: 10, hidden: false },
+				{ box: [150, 44, 190, 54], text: 'TopRight', size: 10, hidden: false },
+				{ box: [50, 84, 90, 94], text: 'BotLeft', size: 10, hidden: false },
+				{ box: [150, 84, 190, 94], text: 'BotRight', size: 10, hidden: false },
+			],
+			[
+				[40, 40, 240, 40],
+				[40, 60, 140, 60], // wall below (0,0) only; (0,1)+(1,1)+(1,0) open L-shape
+				[40, 80, 240, 80],
+				[40, 100, 240, 100],
+				[40, 40, 40, 100],
+				[140, 40, 140, 60],
+				[140, 80, 140, 100],
+				[240, 40, 240, 100],
+			],
+			PDF_DEFAULT_TEXT_LAYOUT,
+		)
+		expect(lShapedTables[0]?.rows?.[0]?.[0]).toBe('Corner')
+
+		// Rotated 90-degree table round-trip through collectPDFTextBlocks
+		const rotTableRuns: PDFTextRun[] = [
+			{ box: [65, 50, 75, 85], text: 'ColA', size: 10, hidden: false, rotate: 90 },
+			{ box: [65, 150, 75, 185], text: 'ColB', size: 10, hidden: false, rotate: 90 },
+			{ box: [45, 50, 55, 70], text: '1', size: 10, hidden: false, rotate: 90 },
+			{ box: [45, 150, 55, 170], text: '2', size: 10, hidden: false, rotate: 90 },
+		]
+		const rotTableEdges: PDFBox[] = [
+			[40, 40, 40, 240],
+			[60, 40, 60, 240],
+			[80, 40, 80, 240],
+			[40, 40, 80, 40],
+			[40, 140, 80, 140],
+			[40, 240, 80, 240],
+		]
+		const rotBlocks = collectPDFTextBlocks(rotTableRuns, PDF_DEFAULT_TEXT_LAYOUT, rotTableEdges)
+		const rotTable = rotBlocks.find((block) => block.rows !== undefined)
+		expect(rotTable?.rotate).toBe(90)
+		expect(rotTable?.rows).toStrictEqual([
+			['ColA', 'ColB'],
+			['1', '2'],
+		])
+	})
+
+	it('rejects all 5 negative-control traps (banner, prose box, sparse form, flowchart, empty column)', () => {
+		// 1. Bordered title banner (no interior vertical wall)
+		expect(
+			collectPDFTextTables(
+				[
+					{ box: [50, 44, 150, 54], text: 'Banner Heading', size: 10, hidden: false },
+					{ box: [50, 64, 150, 74], text: 'Subheading', size: 10, hidden: false },
+					{ box: [50, 84, 150, 94], text: 'Line 3', size: 10, hidden: false },
+					{ box: [50, 104, 150, 114], text: 'Line 4', size: 10, hidden: false },
+				],
+				[
+					[40, 40, 300, 40],
+					[40, 60, 300, 60],
+					[40, 120, 300, 120],
+					[40, 40, 40, 120],
+					[300, 40, 300, 120],
+				],
+				PDF_DEFAULT_TEXT_LAYOUT,
+			),
+		).toStrictEqual([])
+
+		// 2. Bordered prose box with only 1 column split on a tiny ornament
+		expect(
+			collectPDFTextTables(
+				[
+					{ box: [50, 45, 250, 55], text: 'Notice paragraph one', size: 10, hidden: false },
+					{ box: [50, 65, 250, 75], text: 'Notice paragraph two', size: 10, hidden: false },
+					{ box: [50, 85, 250, 95], text: 'Notice paragraph three', size: 10, hidden: false },
+					{ box: [50, 105, 250, 115], text: 'Notice paragraph four', size: 10, hidden: false },
+				],
+				[
+					[40, 40, 300, 40],
+					[40, 120, 300, 120],
+					[40, 40, 40, 120],
+					[300, 40, 300, 120],
+				],
+				PDF_DEFAULT_TEXT_LAYOUT,
+			),
+		).toStrictEqual([])
+
+		// 3. Sparse form/worksheet (< 35% cell fill)
+		expect(
+			collectPDFTextTables(
+				[
+					{ box: [50, 44, 90, 54], text: 'Name:', size: 10, hidden: false },
+					{ box: [250, 44, 280, 54], text: 'Year', size: 10, hidden: false },
+					{ box: [50, 64, 90, 74], text: '1a', size: 10, hidden: false },
+					{ box: [50, 84, 90, 94], text: '2b', size: 10, hidden: false },
+					{ box: [50, 104, 90, 114], text: '3c', size: 10, hidden: false },
+					{ box: [50, 124, 90, 134], text: '4d', size: 10, hidden: false },
+				],
+				[
+					[40, 40, 340, 40],
+					[40, 60, 340, 60],
+					[40, 80, 340, 80],
+					[40, 100, 340, 100],
+					[40, 120, 340, 120],
+					[40, 140, 340, 140],
+					[40, 40, 40, 140],
+					[140, 40, 140, 140],
+					[240, 40, 240, 140],
+					[340, 40, 340, 140],
+				],
+				PDF_DEFAULT_TEXT_LAYOUT,
+			),
+		).toStrictEqual([])
+
+		// 4. Flowchart disconnected horizontal boxes & stems
+		expect(
+			collectPDFTextTables(
+				[
+					{ box: [50, 45, 90, 55], text: 'Start', size: 10, hidden: false },
+					{ box: [190, 45, 230, 55], text: 'Branch', size: 10, hidden: false },
+					{ box: [50, 105, 90, 115], text: 'Yes', size: 10, hidden: false },
+					{ box: [190, 105, 230, 115], text: 'No', size: 10, hidden: false },
+				],
+				[
+					[40, 40, 110, 40],
+					[180, 40, 250, 40],
+					[145, 50, 145, 110],
+				],
+				PDF_DEFAULT_TEXT_LAYOUT,
+			),
+		).toStrictEqual([])
+
+		// 5. Divided frame whose second column is 100% empty
+		expect(
+			collectPDFTextTables(
+				[
+					{ box: [50, 45, 100, 55], text: 'Line 1', size: 10, hidden: false },
+					{ box: [50, 65, 100, 75], text: 'Line 2', size: 10, hidden: false },
+					{ box: [50, 85, 100, 95], text: 'Line 3', size: 10, hidden: false },
+					{ box: [50, 105, 100, 115], text: 'Line 4', size: 10, hidden: false },
+				],
+				[
+					[40, 40, 300, 40],
+					[40, 60, 300, 60],
+					[40, 80, 300, 80],
+					[40, 100, 300, 100],
+					[40, 120, 300, 120],
+					[40, 40, 40, 120],
+					[170, 40, 170, 120],
+					[300, 40, 300, 120],
+				],
+				PDF_DEFAULT_TEXT_LAYOUT,
+			),
+		).toStrictEqual([])
+	})
+
+	it('extracts valid >= 3x3 borderless tables and rejects 2x3, incomplete headers, and TOC dot leaders', () => {
+		const valid = extractPDFTextRows(
+			[
+				{ box: [40, 40, 70, 50], text: 'Code', size: 10, hidden: false },
+				{ box: [120, 40, 160, 50], text: 'Name', size: 10, hidden: false },
+				{ box: [220, 40, 250, 50], text: 'Qty', size: 10, hidden: false },
+				{ box: [40, 58, 70, 68], text: 'A-1', size: 10, hidden: false },
+				{ box: [120, 58, 170, 68], text: 'Widget', size: 10, hidden: false },
+				{ box: [220, 58, 240, 68], text: '12', size: 10, hidden: false },
+				{ box: [40, 76, 70, 86], text: 'B-2', size: 10, hidden: false },
+				{ box: [120, 76, 170, 86], text: 'Gadget', size: 10, hidden: false },
+				{ box: [220, 76, 240, 86], text: '34', size: 10, hidden: false },
+			],
+			PDF_DEFAULT_TEXT_LAYOUT,
+		)
+		expect(valid).toStrictEqual([
+			['Code', 'Name', 'Qty'],
+			['A-1', 'Widget', '12'],
+			['B-2', 'Gadget', '34'],
+		])
+
+		// 2-column grid rejected (< 3 columns)
+		expect(
+			extractPDFTextRows(
+				[
+					{ box: [40, 40, 80, 50], text: 'Key', size: 10, hidden: false },
+					{ box: [140, 40, 190, 50], text: 'Value', size: 10, hidden: false },
+					{ box: [40, 58, 80, 68], text: 'One', size: 10, hidden: false },
+					{ box: [140, 58, 180, 68], text: '1', size: 10, hidden: false },
+					{ box: [40, 76, 80, 86], text: 'Two', size: 10, hidden: false },
+					{ box: [140, 76, 180, 86], text: '2', size: 10, hidden: false },
+				],
+				PDF_DEFAULT_TEXT_LAYOUT,
+			),
+		).toBeUndefined()
+
+		// 3x3 borderless table with raised footnote superscript attached in header (P1-4 sync)
+		const withSuper = extractPDFTextRows(
+			[
+				{ box: [40, 40, 70, 50], text: 'Code', size: 10, hidden: false },
+				{ box: [120, 40, 160, 50], text: 'Name', size: 10, hidden: false },
+				{ box: [160.5, 37, 164.5, 45], text: '1', size: 6, hidden: false },
+				{ box: [220, 40, 250, 50], text: 'Qty', size: 10, hidden: false },
+				{ box: [40, 58, 70, 68], text: 'A-1', size: 10, hidden: false },
+				{ box: [120, 58, 170, 68], text: 'Widget', size: 10, hidden: false },
+				{ box: [220, 58, 240, 68], text: '12', size: 10, hidden: false },
+				{ box: [40, 76, 70, 86], text: 'B-2', size: 10, hidden: false },
+				{ box: [120, 76, 170, 86], text: 'Gadget', size: 10, hidden: false },
+				{ box: [220, 76, 240, 86], text: '34', size: 10, hidden: false },
+			],
+			PDF_DEFAULT_TEXT_LAYOUT,
+		)
+		expect(withSuper).toStrictEqual([
+			['Code', 'Name1', 'Qty'],
+			['A-1', 'Widget', '12'],
+			['B-2', 'Gadget', '34'],
+		])
+
+		// TOC dot leaders rejected
+		expect(
+			extractPDFTextRows(
+				[
+					{ box: [40, 40, 80, 50], text: 'Sec', size: 10, hidden: false },
+					{ box: [120, 40, 180, 50], text: 'Topic', size: 10, hidden: false },
+					{ box: [260, 40, 290, 50], text: 'Page', size: 10, hidden: false },
+					{ box: [40, 58, 70, 68], text: 'Ch 1', size: 10, hidden: false },
+					{ box: [120, 58, 220, 68], text: 'Intro . . . . .', size: 10, hidden: false },
+					{ box: [260, 58, 280, 68], text: '1', size: 10, hidden: false },
+					{ box: [40, 76, 70, 86], text: 'Ch 2', size: 10, hidden: false },
+					{ box: [120, 76, 220, 86], text: 'Rules . . . . .', size: 10, hidden: false },
+					{ box: [260, 76, 280, 86], text: '5', size: 10, hidden: false },
+				],
+				PDF_DEFAULT_TEXT_LAYOUT,
+			),
+		).toBeUndefined()
+	})
+})
+
+describe('joinPDFTextLines, escapePDFMarkdown, and renderPDFMarkdown', () => {
+	it('joins soft hyphens at line wraps, restores mid-line U+00AD as hyphen, and gates ASCII wrap joining behind dehyphenated', () => {
+		expect(joinPDFTextLines(['exam\u00AD', 'ple', '555\u00AD1234', '\u00AD5'])).toStrictEqual([
+			'example',
+			'555-1234',
+			'-5',
+		])
+		expect(joinPDFTextLines(['compu-', 'ter', 'in-', 'come-producing'], false)).toStrictEqual([
+			'compu-',
+			'ter',
+			'in-',
+			'come-producing',
+		])
+		expect(
+			joinPDFTextLines(
+				['compu-', 'ter', 'in-', 'come-producing', 'Form W-', '4', 'a-', 'half'],
+				true,
+			),
+		).toStrictEqual(['computer', 'income-producing', 'Form W-', '4', 'a-', 'half'])
+	})
+
+	it('escapes Markdown delimiters and ATX prefixes while keeping bullet prefixes intact', () => {
+		expect(escapePDFMarkdown('a | b * c_1 [x] <y> \\ z')).toBe(
+			'a \\| b \\* c\\_1 \\[x\\] \\<y> \\\\ z',
+		)
+		expect(escapePDFMarkdown('# Not heading')).toBe('\\# Not heading')
+		expect(escapePDFMarkdown('> Quote')).toBe('\\> Quote')
+		expect(escapePDFMarkdown('---')).toBe('\\---')
+		expect(escapePDFMarkdown('-')).toBe('\\-')
+		expect(escapePDFMarkdown('--')).toBe('\\--')
+		expect(escapePDFMarkdown('=')).toBe('\\=')
+		expect(escapePDFMarkdown('- - -')).toBe('\\- - -')
+		expect(escapePDFMarkdown('~~~js [x]')).toBe('\\~~~js \\[x\\]')
+		expect(escapePDFMarkdown('- Keep | bullet')).toBe('- Keep \\| bullet')
+		expect(escapePDFMarkdown('* Star *item*')).toBe('* Star \\*item\\*')
+		expect(escapePDFMarkdown('+ Plus [a]')).toBe('+ Plus \\[a\\]')
+		expect(escapePDFMarkdown('1. Step [one]')).toBe('1. Step \\[one\\]')
+	})
+
+	it('renders pipe tables and dehyphenated prose cleanly, and validates options', () => {
+		const page: PDFTextPage = {
+			index: 0,
+			width: 612,
+			height: 792,
+			blocks: [
+				{ box: [0, 0, 100, 12], lines: ['docu\u00AD', 'ment compu-', 'ter note | v1'] },
+				{
+					box: [0, 20, 200, 80],
+					lines: ['Col A  Col B'],
+					rows: [
+						['Col A', 'Col B | Ref'],
+						['in-\ncome-producing', 'multi\nline'],
+					],
+				},
+			],
+			glyphs: 40,
+			unmapped: 0,
+		}
+		expect(renderPDFMarkdown(page)).toBe(
+			'document compu-\nter note \\| v1\n\n| Col A | Col B \\| Ref |\n| --- | --- |\n| in-come-producing | multi line |',
+		)
+		expect(renderPDFMarkdown(page, { dehyphenated: true })).toBe(
+			'document computer note \\| v1\n\n| Col A | Col B \\| Ref |\n| --- | --- |\n| income-producing | multi line |',
+		)
+		const badOpts = captureThrown(() => renderPDFMarkdown(page, JSON.parse('"bad"')))
+		expect(isPDFError(badOpts) ? badOpts.code : undefined).toBe('FORMAT')
+		const badFlag = captureThrown(() =>
+			renderPDFMarkdown(page, JSON.parse('{"dehyphenated":"yes"}')),
+		)
+		expect(isPDFError(badFlag) ? badFlag.code : undefined).toBe('FORMAT')
+	})
+})
+
 describe('computePDFCoverage', () => {
 	it('measures the union of boxes clipped to the page', () => {
 		expect(
@@ -2835,6 +3549,7 @@ describe('computePDFPageAnalysis', () => {
 			10,
 		)
 		expect(analysis.runs).toStrictEqual([visible])
+		expect(analysis.edges).toBeUndefined()
 		expect(analysis.profile).toStrictEqual({
 			glyphs: 2,
 			unmapped: 1,
@@ -2843,6 +3558,31 @@ describe('computePDFPageAnalysis', () => {
 			paths: 1,
 			coverage: 1,
 		})
+
+		const cappedMarks = Array.from({ length: PDF_PAGE_EDGE_LIMIT + 32 }, (_, idx) => ({
+			category: 'path' as const,
+			edges: [
+				[0, idx % 10, 40, idx % 10] as const,
+				[-50, -50, -10, -10] as const, // off-page edge must be discarded before clamping
+				[0, 120, 50, 120] as const,
+			],
+		}))
+		const cappedAnalysis = computePDFPageAnalysis(cappedMarks, 100, 100)
+		expect(cappedAnalysis.edges?.length).toBe(PDF_PAGE_EDGE_LIMIT)
+		const offPageOnly = computePDFPageAnalysis(
+			[
+				{
+					category: 'path',
+					edges: [
+						[-50, 0, -10, 50],
+						[0, 120, 50, 120],
+					],
+				},
+			],
+			100,
+			100,
+		)
+		expect(offPageOnly.edges).toBeUndefined()
 	})
 })
 

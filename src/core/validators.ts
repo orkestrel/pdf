@@ -375,13 +375,25 @@ export function isPDFTextPage(value: unknown): value is PDFTextPage {
 			isNonNegativeInteger(value.unmapped) &&
 			isSafeInteger(value.unmapped) &&
 			isArray(value.blocks) &&
-			value.blocks.every(
-				(block) =>
-					isRecord(block) &&
-					isPDFBox(block.box) &&
-					isArray(block.lines) &&
-					block.lines.every((line) => isString(line)),
-			),
+			value.blocks.every((block) => {
+				if (
+					!isRecord(block) ||
+					!isPDFBox(block.box) ||
+					!isArray(block.lines) ||
+					!block.lines.every((line) => isString(line))
+				) {
+					return false
+				}
+				const rotate = block.rotate
+				if (rotate !== undefined && rotate !== 90 && rotate !== 180 && rotate !== 270) return false
+				const rows = block.rows
+				if (rows === undefined) return true
+				if (!isArray(rows) || rows.length < 2) return false
+				const first = rows[0]
+				if (!isArray(first) || first.length < 2) return false
+				const cols = first.length
+				return rows.every((row) => isArray(row) && row.length === cols && row.every(isString))
+			}),
 	)
 }
 

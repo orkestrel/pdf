@@ -1510,6 +1510,8 @@ export interface PDFTextRun {
 	readonly hidden: boolean
 	/** Holds extra character spacing (`Tc`) in page points applied after this glyph, when positive. */
 	readonly tracking?: number
+	/** Clockwise quarter turn of the text in upright page coordinates; omitted when upright (`0`). */
+	readonly rotate?: 90 | 180 | 270
 }
 
 /**
@@ -1525,6 +1527,23 @@ export interface PDFTextBlock {
 	readonly box: PDFBox
 	/** Holds the block's lines, top to bottom, each with its runs joined left to right. */
 	readonly lines: readonly string[]
+	/** Holds rectangular table cells top to bottom when the block forms a table; omitted otherwise. */
+	readonly rows?: ReadonlyArray<readonly string[]>
+	/** Clockwise quarter turn of the text in upright page coordinates; omitted when upright (`0`). */
+	readonly rotate?: 90 | 180 | 270
+}
+
+/**
+ * Configures plain GFM Markdown rendering in {@link renderPDFMarkdown}.
+ *
+ * @example
+ * ```ts
+ * const options: PDFMarkdownOptions = { dehyphenated: true }
+ * ```
+ */
+export interface PDFMarkdownOptions {
+	/** If `true`, joins ASCII `-` line wraps before a lowercase letter; soft hyphens (`\u00AD`) always join. Default: `false`. */
+	readonly dehyphenated?: boolean
 }
 
 /**
@@ -1630,7 +1649,7 @@ export type PDFPageCategory = 'blank' | 'scanned' | 'digital' | 'mixed'
 export type PDFPageMark =
 	| { readonly category: 'glyph'; readonly run: PDFTextRun; readonly mapped: boolean }
 	| { readonly category: 'image'; readonly box: PDFBox }
-	| { readonly category: 'path' }
+	| { readonly category: 'path'; readonly edges?: readonly PDFBox[] }
 	| {
 			readonly category: 'form'
 			readonly stream: PDFStream
@@ -1668,6 +1687,8 @@ export interface PDFAnalysisState {
 export interface PDFPageAnalysis {
 	/** Holds the visible and invisible text runs with a Unicode mapping, in content order. */
 	readonly runs: readonly PDFTextRun[]
+	/** Holds the straight horizontal and vertical rule boxes painted on the page; omitted when empty. */
+	readonly edges?: readonly PDFBox[]
 	/** Holds the page profile. */
 	readonly profile: PDFPageProfile
 }

@@ -129,8 +129,80 @@ describe('core PDF job validators', () => {
 		expect(
 			isPDFTextPage({ ...text, blocks: [{ box: [0, 0, 10, 10], lines: ['Invoice', 'Total'] }] }),
 		).toBe(true)
+		const structured = structuredClone({
+			...text,
+			blocks: [
+				{
+					box: [0, 0, 100, 40],
+					lines: ['Item  Qty', 'Pen   2'],
+					rows: [
+						['Item', 'Qty'],
+						['Pen', '2'],
+					],
+				},
+				{ box: [5, 10, 15, 90], lines: ['Banner'], rotate: 90 },
+			],
+		})
+		expect(isPDFTextPage(structured)).toBe(true)
 		expect(isPDFTextPage({ ...text, blocks: [{ lines: [] }] })).toBe(false)
 		expect(isPDFTextPage({ ...text, blocks: [{ box: [0, 0, 10, 10], lines: [1] }] })).toBe(false)
+		expect(
+			isPDFTextPage({
+				...text,
+				blocks: [{ box: [0, 0, 10, 10], lines: ['Banner'], rotate: 45 }],
+			}),
+		).toBe(false)
+		expect(
+			isPDFTextPage({
+				...text,
+				blocks: [{ box: [0, 0, 10, 10], lines: ['Banner'], rotate: 0 }],
+			}),
+		).toBe(false)
+		expect(
+			isPDFTextPage({
+				...text,
+				blocks: [{ box: [0, 0, 10, 10], lines: ['Banner'], rotate: '90' }],
+			}),
+		).toBe(false)
+		expect(
+			isPDFTextPage({
+				...text,
+				blocks: [{ box: [0, 0, 10, 10], lines: ['A  B'], rows: [['A', 'B']] }],
+			}),
+		).toBe(false)
+		expect(
+			isPDFTextPage({
+				...text,
+				blocks: [{ box: [0, 0, 10, 10], lines: ['A', '1'], rows: [['A'], ['1']] }],
+			}),
+		).toBe(false)
+		expect(
+			isPDFTextPage({
+				...text,
+				blocks: [
+					{
+						box: [0, 0, 10, 10],
+						lines: ['A  B', '1'],
+						rows: [['A', 'B'], ['1']],
+					},
+				],
+			}),
+		).toBe(false)
+		expect(
+			isPDFTextPage({
+				...text,
+				blocks: [
+					{
+						box: [0, 0, 10, 10],
+						lines: ['A  1', '2  3'],
+						rows: [
+							['A', 1],
+							['2', '3'],
+						],
+					},
+				],
+			}),
+		).toBe(false)
 		expect(isPDFTextPage({ ...text, glyphs: -1 })).toBe(false)
 		expect(isPDFTextPage({ ...text, width: 0 })).toBe(false)
 	})

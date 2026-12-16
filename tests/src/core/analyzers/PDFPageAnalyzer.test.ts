@@ -4,8 +4,10 @@ import {
 	createPDFPageAnalyzer,
 	inferPDFPageCategory,
 	isPDFError,
+	isPDFTextPage,
 	PDF_FORM_DEPTH_LIMIT,
 	PDFPageAnalyzer,
+	renderPDFMarkdown,
 	renderPDFText,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
@@ -412,7 +414,14 @@ describe('PDFPageAnalyzer', () => {
 			1,
 		)
 		const doc = await createPDFDocument(pdf)
-		const extracted = renderPDFText(await createPDFPageAnalyzer(await doc.page(0)).text())
+		const textPage = await createPDFPageAnalyzer(await doc.page(0)).text()
+		const tableBlock = textPage.blocks.find((block) => block.rows !== undefined)
+		expect(tableBlock?.rows).toStrictEqual([
+			['Reference', 'Field label', 'Value', 'Unit'],
+			['RF-A', 'Gross weight', '42', 'tonnes'],
+			['RF-B', 'Crew count', '8', ''],
+		])
+		const extracted = renderPDFText(textPage)
 		const lines = extracted.split('\n')
 		const header = lines.find((line) => line.startsWith('Reference'))
 		const rowA = lines.find((line) => line.startsWith('RF-A'))
@@ -424,5 +433,60 @@ describe('PDFPageAnalyzer', () => {
 		expect(header?.indexOf('Value')).toBe(rowB?.indexOf('8'))
 		expect(lines).toContain('  - Hull check: 4')
 		expect(lines).toContain('    (a) Valve pressure: 120')
+	})
+
+	it('extracts Form XObject ruled tables with filled rules, ignores W n clips, and places 90-degree margin banners after upright blocks', async () => {
+		const formContent = [
+			'0 0 300 200 re W n',
+			'40 120 200 2 re f',
+			'40 100 200 2 re f',
+			'40 80 200 2 re f',
+			'40 80 2 42 re f',
+			'140 80 2 42 re f',
+			'240 80 2 42 re f',
+			'BT /F1 10 Tf 1 0 0 1 50 106 Tm (Col A) Tj 1 0 0 1 150 106 Tm (Col B) Tj ET',
+			'BT /F1 10 Tf 1 0 0 1 50 86 Tm (Alpha) Tj 1 0 0 1 150 86 Tm (10) Tj ET',
+		].join('\n')
+		const pageStream = [
+			'BT /F1 10 Tf 40 200 Td (Intro | Note) Tj ET',
+			'/FmT Do',
+			'BT /F1 9 Tf 0 -1 1 0 18 200 Tm (Side Banner) Tj ET',
+		].join('\n')
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 240] /Resources << /Font << /F1 4 0 R >> /XObject << /FmT 5 0 R >> >> /Contents 6 0 R >>',
+					),
+				},
+				{ id: 4, body: encodeASCIIBytes('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>') },
+				buildPDFStreamObject(
+					5,
+					'/Type /XObject /Subtype /Form /BBox [0 0 300 240] /Resources << /Font << /F1 4 0 R >> >>',
+					encodeASCIIBytes(formContent),
+				),
+				buildPDFStreamObject(6, '', encodeASCIIBytes(pageStream)),
+			],
+			1,
+		)
+		const doc = await createPDFDocument(pdf)
+		const textPage = await createPDFPageAnalyzer(await doc.page(0)).text()
+		expect(isPDFTextPage(structuredClone(textPage))).toBe(true)
+		const tableBlock = textPage.blocks.find((block) => block.rows !== undefined)
+		expect(tableBlock?.rows).toStrictEqual([
+			['Col A', 'Col B'],
+			['Alpha', '10'],
+		])
+		const rotated = textPage.blocks.filter((block) => block.rotate !== undefined)
+		expect(rotated.map((block) => [block.rotate, block.lines[0]])).toStrictEqual([
+			[90, 'Side Banner'],
+		])
+		expect(textPage.blocks.at(-1)?.rotate).toBe(90)
+		const md = renderPDFMarkdown(textPage)
+		expect(md).toContain('Intro \\| Note')
+		expect(md).toContain('| Col A | Col B |\n| --- | --- |\n| Alpha | 10 |')
 	})
 })

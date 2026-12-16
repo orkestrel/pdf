@@ -25,6 +25,7 @@ import type {
 	PDFLimitInput,
 	PDFLimitPolicy,
 	PDFMatrix,
+	PDFMarkdownOptions,
 	PDFObject,
 	PDFOutline,
 	PDFPoint,
@@ -55,6 +56,7 @@ import { decodeLatin1, decodeUTF8 } from '@orkestrel/codec'
 import {
 	INTRINSICS,
 	isArray,
+	isBoolean,
 	isFiniteNumber,
 	isFunction,
 	isNonNegativeInteger,
@@ -78,10 +80,13 @@ import {
 	PDF_GRID_PRESET_TOKENS,
 	PDF_HELVETICA_WIDTHS,
 	PDF_MACROMAN_UNICODE,
+	PDF_PAGE_EDGE_LIMIT,
 	PDF_PAINT_OPERATORS,
+	PDF_PATH_EDGE_LIMIT,
 	PDF_PIECE_LIMIT,
 	PDF_STANDARD_ENCODING_NAMES,
 	PDF_STANDARD_STROKES,
+	PDF_TABLE_CELL_LIMIT,
 	PDF_TAIL_SCAN_BYTES,
 	PDF_TEXT_ASCENT,
 	PDF_TEXT_DESCENT,
@@ -3135,6 +3140,19 @@ export function advancePDFAnalysis(
 						charSpacing > 0 && fontSize > 1e-6
 							? (charSpacing / fontSize) * Math.hypot(matrix[0], matrix[1])
 							: 0
+					const advX = matrix[0]
+					const advY = matrix[1]
+					const advLen = Math.hypot(advX, advY)
+					const rotate: 90 | 180 | 270 | undefined =
+						advLen < 1e-6
+							? undefined
+							: Math.abs(advY) >= 4 * Math.abs(advX)
+								? advY > 0
+									? 90
+									: 270
+								: advX < 0 && Math.abs(advX) >= 4 * Math.abs(advY)
+									? 180
+									: undefined
 					return {
 						category: 'glyph',
 						run: {
@@ -3150,6 +3168,7 @@ export function advancePDFAnalysis(
 							size: Math.hypot(matrix[2], matrix[3]),
 							hidden,
 							...(tracking > 0 ? { tracking } : {}),
+							...(rotate !== undefined ? { rotate } : {}),
 						},
 						mapped: decoded !== undefined,
 					}
@@ -3428,7 +3447,7 @@ export function resolvePDFTextLayout(
 }
 
 /**
- * Cuts text runs into reading-order regions with a recursive geometric XY cut.
+ * Cuts text runs into reading-order regions with a recursive geometric XY cut, partitioning by text orientation first.
  *
  * @remarks
  * A region whose runs leave a vertical gutter at least `gutter` em wide splits into columns, left
@@ -3453,6 +3472,29 @@ export function cutPDFTextRuns(
 	layout: Required<PDFTextLayoutOptions>,
 ): ReadonlyArray<readonly PDFTextRun[]> {
 	if (runs.length < 2) return runs.length === 0 ? [] : [runs]
+	const angles: ReadonlyArray<90 | 180 | 270 | undefined> = [undefined, 90, 180, 270]
+	const present = angles.filter((angle) => runs.some((run) => run.rotate === angle))
+	if (present.length > 1 || (present.length === 1 && present[0] !== undefined)) {
+		return present.flatMap((angle) => {
+			const subset = runs.filter((run) => run.rotate === angle)
+			if (angle === undefined) return cutPDFTextRuns(subset, layout)
+			const map = new Map<PDFTextRun, PDFTextRun>()
+			const projected = subset.map((run) => {
+				const turned: PDFTextRun = {
+					box: turnPDFBox(run.box, angle),
+					text: run.text,
+					size: run.size,
+					hidden: run.hidden,
+					...(run.tracking !== undefined ? { tracking: run.tracking } : {}),
+				}
+				map.set(turned, run)
+				return turned
+			})
+			return cutPDFTextRuns(projected, layout).map((region) =>
+				region.map((run) => map.get(run) ?? run),
+			)
+		})
+	}
 	const sizes = runs.map((run) => run.size).sort((left, right) => left - right)
 	const em = Math.max(1, sizes[Math.floor(sizes.length / 2)] ?? 1)
 	const columns = findPDFGaps(
@@ -3627,10 +3669,10 @@ export function cutPDFTextRuns(
  *
  * @remarks
  * A run joins the line above it when their vertical overlap reaches `line` of the shorter
- * height. Two runs on a line join with a space when the gap between them is wider than `word` em
- * of the larger size, and expand to multiple spaces across wide horizontal column gutters while
- * aligning multi-row column stops and leading indentation. Each line reads through
- * {@link normalizePDFText}, and an empty line drops.
+ * height, with raised footnote marks attached to host lines without separating them from small text.
+ * Two runs on a line join with a space when the gap between them is wider than `word` em of the
+ * larger size, and expand to multiple spaces across wide horizontal column gutters while aligning
+ * multi-row column stops and leading indentation. Each line reads through {@link normalizePDFText}.
  *
  * @param runs - Runs of one region
  * @param layout - Resolved layout thresholds
@@ -3649,22 +3691,42 @@ export function collectPDFTextLines(
 	runs: readonly PDFTextRun[],
 	layout: Required<PDFTextLayoutOptions>,
 ): readonly string[] {
+	if (runs.length === 0 || !runs.some((run) => run.text.trim() !== '')) return []
+	const angles = new Set(runs.map((run) => run.rotate))
+	const uniformAngle = angles.size === 1 ? [...angles][0] : undefined
+	const orientedRuns =
+		uniformAngle === undefined
+			? runs
+			: runs.map((run) => ({ ...run, box: turnPDFBox(run.box, uniformAngle) }))
+	const visibleSizes = orientedRuns
+		.filter((run) => run.text.trim() !== '')
+		.map((run) => run.size)
+		.sort((left, right) => left - right)
+	const regionEm = Math.max(1, visibleSizes[Math.floor(visibleSizes.length / 2)] ?? 1)
+	const primaryRuns = orientedRuns.filter(
+		(run) => run.text.trim() === '' || run.size >= 0.72 * regionEm,
+	)
+	const tinyRuns = orientedRuns.filter(
+		(run) => run.text.trim() !== '' && run.size < 0.72 * regionEm,
+	)
 	const baselineRatio = PDF_TEXT_ASCENT / (PDF_TEXT_ASCENT + PDF_TEXT_DESCENT)
-	const sorted = [...runs].sort((left, right) => {
+	const buckets: Array<{
+		readonly runs: PDFTextRun[]
+		y0: number
+		y1: number
+		baseline: number
+		size: number
+	}> = []
+	const primaryInput = primaryRuns.some((run) => run.text.trim() !== '')
+		? primaryRuns
+		: orientedRuns
+	const sortedPrimary = [...primaryInput].sort((left, right) => {
 		const leftBase = left.box[1] + (left.box[3] - left.box[1]) * baselineRatio
 		const rightBase = right.box[1] + (right.box[3] - right.box[1]) * baselineRatio
 		return leftBase - rightBase
 	})
-	const records: Array<{
-		readonly run: PDFTextRun
-		readonly line: number
-		readonly y0: number
-		readonly y1: number
-		readonly baseline: number
-		readonly size: number
-	}> = []
-	for (const run of sorted) {
-		const previous = records.at(-1)
+	for (const run of sortedPrimary) {
+		const previous = buckets.at(-1)
 		const runH = Math.max(0, run.box[3] - run.box[1])
 		const runBase = run.box[1] + runH * baselineRatio
 		const prevH = previous === undefined ? 0 : Math.max(0, previous.y1 - previous.y0)
@@ -3679,35 +3741,101 @@ export function collectPDFTextLines(
 			(taller <= 1.5 * shorter || Math.abs(runBase - previous.baseline) <= layout.line * shorter)
 		const joins =
 			previous !== undefined && overlap > 0 && overlap >= layout.line * shorter && baselineAligned
-		const adoptRunSpan =
-			previous === undefined ||
-			!joins ||
-			(runH > prevH && runH <= 1.5 * prevH && run.size > previous.size) ||
-			(runH < prevH && prevH > 1.5 * runH)
-		records.push({
-			run,
-			line: previous === undefined ? 0 : joins ? previous.line : previous.line + 1,
-			y0: adoptRunSpan ? run.box[1] : previous.y0,
-			y1: adoptRunSpan ? run.box[3] : previous.y1,
-			baseline: adoptRunSpan ? runBase : previous.baseline,
-			size: adoptRunSpan ? run.size : previous.size,
-		})
+		if (previous === undefined || !joins) {
+			buckets.push({
+				runs: [run],
+				y0: run.box[1],
+				y1: run.box[3],
+				baseline: runBase,
+				size: run.size,
+			})
+		} else {
+			previous.runs.push(run)
+			const adopt =
+				(runH > prevH && runH <= 1.5 * prevH && run.size > previous.size) ||
+				(runH < prevH && prevH > 1.5 * runH)
+			if (adopt) {
+				previous.y0 = run.box[1]
+				previous.y1 = run.box[3]
+				previous.baseline = runBase
+				previous.size = run.size
+			}
+		}
 	}
-	const count = (records.at(-1)?.line ?? -1) + 1
-	const groupedLines = Array.from({ length: count }, (_, line) =>
-		records
-			.filter((record) => record.line === line)
-			.map((record) => record.run)
-			.sort((left, right) => left.box[0] - right.box[0]),
-	).filter((line) => line.some((run) => run.text.trim() !== ''))
+	if (primaryRuns.some((run) => run.text.trim() !== '') && tinyRuns.length > 0) {
+		const unattached: PDFTextRun[] = []
+		for (const tiny of tinyRuns) {
+			const cy = (tiny.box[1] + tiny.box[3]) * 0.5
+			const best = buckets.reduce<
+				| {
+						readonly bucket: (typeof buckets)[number]
+						readonly dist: number
+				  }
+				| undefined
+			>((chosen, bucket) => {
+				const vis = bucket.runs.filter((run) => run.text.trim() !== '')
+				if (vis.length === 0 || bucket.size >= 2 * regionEm) return chosen
+				const lineH = Math.max(1, bucket.y1 - bucket.y0)
+				if (cy < bucket.y0 - 0.35 * lineH || cy > bucket.y1 + 0.15 * lineH) return chosen
+				const lineX0 = vis.reduce((min, run) => Math.min(min, run.box[0]), Number.POSITIVE_INFINITY)
+				const lineX1 = vis.reduce((max, run) => Math.max(max, run.box[2]), Number.NEGATIVE_INFINITY)
+				if (tiny.box[2] < lineX0 - 2 * regionEm || tiny.box[0] > lineX1 + 2 * regionEm)
+					return chosen
+				const overlapsHoriz = vis.some(
+					(host) =>
+						Math.min(host.box[2], tiny.box[2]) - Math.max(host.box[0], tiny.box[0]) >
+						0.25 * Math.max(1, tiny.box[2] - tiny.box[0]),
+				)
+				if (overlapsHoriz) return chosen
+				const dist = Math.abs(cy - (bucket.y0 + bucket.y1) * 0.5)
+				return chosen === undefined || dist < chosen.dist ? { bucket, dist } : chosen
+			}, undefined)
+			if (best !== undefined) best.bucket.runs.push(tiny)
+			else unattached.push(tiny)
+		}
+		if (unattached.length > 0) {
+			const sortedTiny = [...unattached].sort((left, right) => {
+				const leftBase = left.box[1] + (left.box[3] - left.box[1]) * baselineRatio
+				const rightBase = right.box[1] + (right.box[3] - right.box[1]) * baselineRatio
+				return leftBase - rightBase
+			})
+			const tinyBuckets: typeof buckets = []
+			for (const run of sortedTiny) {
+				const previous = tinyBuckets.at(-1)
+				const runH = Math.max(0, run.box[3] - run.box[1])
+				const runBase = run.box[1] + runH * baselineRatio
+				const prevH = previous === undefined ? 0 : Math.max(0, previous.y1 - previous.y0)
+				const overlap =
+					previous === undefined
+						? 0
+						: Math.min(previous.y1, run.box[3]) - Math.max(previous.y0, run.box[1])
+				const shorter = Math.min(prevH, runH)
+				const joins = previous !== undefined && overlap > 0 && overlap >= layout.line * shorter
+				if (previous === undefined || !joins) {
+					tinyBuckets.push({
+						runs: [run],
+						y0: run.box[1],
+						y1: run.box[3],
+						baseline: runBase,
+						size: run.size,
+					})
+				} else {
+					previous.runs.push(run)
+				}
+			}
+			for (const tb of tinyBuckets) buckets.push(tb)
+			buckets.sort((left, right) => left.baseline - right.baseline)
+		}
+	}
+	const groupedLines = buckets
+		.map((bucket) => [...bucket.runs].sort((left, right) => left.box[0] - right.box[0]))
+		.filter((line) => line.some((run) => run.text.trim() !== ''))
 	if (groupedLines.length === 0) return []
 	const visibleRuns = groupedLines.flat().filter((run) => run.text.trim() !== '')
 	const originX = visibleRuns.reduce(
 		(min, run) => Math.min(min, run.box[0]),
 		visibleRuns[0]?.box[0] ?? 0,
 	)
-	const visibleSizes = visibleRuns.map((run) => run.size).sort((left, right) => left - right)
-	const regionEm = Math.max(1, visibleSizes[Math.floor(visibleSizes.length / 2)] ?? 1)
 	const colUnit = 0.5 * regionEm
 	const gutters =
 		groupedLines.length < 2
@@ -3743,12 +3871,13 @@ export function collectPDFTextLines(
 		const slotCount = gutters.length + 1
 		const cellGrid = groupedLines.map((line) => {
 			const slots = Array.from({ length: slotCount }, (): PDFTextRun[] => [])
+			const spaces = line.filter((run) => run.text.trim() === '')
 			for (const run of line) {
 				if (run.text.trim() === '') continue
 				const slot = gutters.filter(([, gapEnd]) => gapEnd <= run.box[0]).length
 				slots[slot]?.push(run)
 			}
-			const nonSpaceLines = slots.map((cellRuns) => {
+			return slots.map((cellRuns) => {
 				if (cellRuns.length === 0) return { text: '', x0: Number.POSITIVE_INFINITY, size: regionEm }
 				const joined = cellRuns
 					.map((run, index) => {
@@ -3756,11 +3885,8 @@ export function collectPDFTextLines(
 						const before = cellRuns[index - 1]
 						if (before === undefined) return run.text
 						const threshold = layout.word * Math.max(run.size, before.size) + (before.tracking ?? 0)
-						const hasSpaceBetween = line.some(
-							(gapRun) =>
-								gapRun.text.trim() === '' &&
-								gapRun.box[0] >= before.box[2] - 0.5 &&
-								gapRun.box[2] <= run.box[0] + 0.5,
+						const hasSpaceBetween = spaces.some(
+							(gapRun) => gapRun.box[0] >= before.box[2] - 0.5 && gapRun.box[2] <= run.box[0] + 0.5,
 						)
 						return hasSpaceBetween || run.box[0] - before.box[2] > threshold
 							? ` ${run.text}`
@@ -3773,7 +3899,6 @@ export function collectPDFTextLines(
 					size: Math.max(1, cellRuns[0]?.size ?? regionEm),
 				}
 			})
-			return nonSpaceLines
 		})
 		const colStops = Array.from({ length: slotCount }, () => ({
 			minX: Number.POSITIVE_INFINITY,
@@ -3914,6 +4039,7 @@ export function normalizePDFText(text: string): string {
  *
  * @param runs - Text runs in upright top-left page points
  * @param options - Optional thresholds in em resolved through {@link resolvePDFTextLayout}
+ * @param edges - Optional straight horizontal and vertical rule edges used to detect ruled tables
  * @returns The blocks in reading order; a region with no line drops
  * @throws {@link PDFError} With `FORMAT` when a threshold is not a finite number of at least `0`
  *
@@ -3930,32 +4056,161 @@ export function normalizePDFText(text: string): string {
 export function collectPDFTextBlocks(
 	runs: readonly PDFTextRun[],
 	options?: PDFTextLayoutOptions,
+	edges?: readonly PDFBox[],
 ): readonly PDFTextBlock[] {
 	const layout = resolvePDFTextLayout(options)
 	const visible = runs.filter((run) => run.text.trim() !== '')
 	const spaces = runs.filter((run) => run.text.trim() === '' && run.text.length > 0)
-	return cutPDFTextRuns(visible, layout).flatMap((region) => {
-		const box = measurePDFContours(
-			region.map((run) => [
-				[run.box[0], run.box[1]],
-				[run.box[2], run.box[3]],
-			]),
-		)
-		if (box === undefined) return []
-		const regionSpaces =
-			spaces.length === 0
+	const angles: ReadonlyArray<90 | 180 | 270 | undefined> = [undefined, 90, 180, 270]
+	const out: PDFTextBlock[] = []
+	for (const angle of angles) {
+		const groupVisible = visible.filter((run) => run.rotate === angle)
+		if (groupVisible.length === 0) continue
+		const groupSpaces = spaces.filter((run) => run.rotate === angle)
+		const turnedVisible =
+			angle === undefined
+				? groupVisible
+				: groupVisible.map((run) => ({
+						box: turnPDFBox(run.box, angle),
+						text: run.text,
+						size: run.size,
+						hidden: run.hidden,
+						...(run.tracking !== undefined ? { tracking: run.tracking } : {}),
+					}))
+		const turnedSpaces =
+			angle === undefined
+				? groupSpaces
+				: groupSpaces.map((run) => ({
+						box: turnPDFBox(run.box, angle),
+						text: run.text,
+						size: run.size,
+						hidden: run.hidden,
+						...(run.tracking !== undefined ? { tracking: run.tracking } : {}),
+					}))
+		const turnedEdges =
+			edges === undefined || edges.length === 0
 				? []
-				: spaces.filter((space) => {
-						const cx = (space.box[0] + space.box[2]) * 0.5
-						const cy = (space.box[1] + space.box[3]) * 0.5
-						return cx >= box[0] && cx <= box[2] && cy >= box[1] && cy <= box[3]
+				: angle === undefined
+					? edges
+					: edges.map((edge) => turnPDFBox(edge, angle))
+		const allTurned =
+			turnedSpaces.length === 0 ? turnedVisible : [...turnedVisible, ...turnedSpaces]
+		const tableBlocks =
+			turnedEdges.length === 0 ? [] : collectPDFTextTables(allTurned, turnedEdges, layout)
+		const claimed = new Set<PDFTextRun>()
+		const tableByPlaceholder = new Map<PDFTextRun, PDFTextBlock>()
+		const sizes = turnedVisible.map((run) => run.size).sort((left, right) => left - right)
+		const em = Math.max(1, sizes[Math.floor(sizes.length / 2)] ?? 1)
+		const placeholders: PDFTextRun[] = []
+		for (const table of tableBlocks) {
+			for (const run of turnedVisible) {
+				if (
+					run.box[0] >= table.box[0] - 0.5 &&
+					run.box[2] <= table.box[2] + 0.5 &&
+					run.box[1] >= table.box[1] - 0.5 &&
+					run.box[3] <= table.box[3] + 0.5
+				) {
+					claimed.add(run)
+				}
+			}
+			const placeholder: PDFTextRun = {
+				box: table.box,
+				text: '\u0000',
+				size: em,
+				hidden: false,
+			}
+			placeholders.push(placeholder)
+			tableByPlaceholder.set(placeholder, table)
+		}
+		const remainingVisible =
+			claimed.size === 0 ? turnedVisible : turnedVisible.filter((run) => !claimed.has(run))
+		const cutInput =
+			placeholders.length === 0 ? remainingVisible : [...remainingVisible, ...placeholders]
+		for (const region of cutPDFTextRuns(cutInput, layout)) {
+			const tableHolders = region
+				.filter((run) => tableByPlaceholder.has(run))
+				.sort((left, right) => left.box[1] - right.box[1])
+			const emittedItems: Array<
+				| { readonly category: 'prose'; readonly runs: readonly PDFTextRun[] }
+				| { readonly category: 'table'; readonly block: PDFTextBlock }
+			> = []
+			if (tableHolders.length === 0) {
+				emittedItems.push({ category: 'prose', runs: region })
+			} else {
+				const proseState = { runs: region.filter((run) => !tableByPlaceholder.has(run)) }
+				for (const holder of tableHolders) {
+					const found = tableByPlaceholder.get(holder)
+					if (found === undefined) continue
+					if (proseState.runs.length > 0) {
+						const bottom = found.box[3]
+						const before = proseState.runs.filter((run) => (run.box[1] + run.box[3]) * 0.5 < bottom)
+						proseState.runs = proseState.runs.filter(
+							(run) => (run.box[1] + run.box[3]) * 0.5 >= bottom,
+						)
+						if (before.length > 0) {
+							for (const slice of cutPDFTextRuns(before, layout)) {
+								emittedItems.push({ category: 'prose', runs: slice })
+							}
+						}
+					}
+					emittedItems.push({ category: 'table', block: found })
+				}
+				if (proseState.runs.length > 0) {
+					for (const slice of cutPDFTextRuns(proseState.runs, layout)) {
+						emittedItems.push({ category: 'prose', runs: slice })
+					}
+				}
+			}
+			const inverseAngle: 90 | 180 | 270 | undefined =
+				angle === undefined ? undefined : angle === 90 ? 270 : angle === 270 ? 90 : 180
+			for (const item of emittedItems) {
+				if (item.category === 'table') {
+					const finalBox =
+						inverseAngle === undefined ? item.block.box : turnPDFBox(item.block.box, inverseAngle)
+					out.push({
+						...item.block,
+						box: finalBox,
+						...(angle !== undefined ? { rotate: angle } : {}),
 					})
-		const lines = collectPDFTextLines(
-			regionSpaces.length === 0 ? region : [...region, ...regionSpaces],
-			layout,
-		)
-		return lines.length === 0 ? [] : [{ box, lines }]
-	})
+					continue
+				}
+				if (item.runs.length === 0) continue
+				const boxTurned = measurePDFContours(
+					item.runs.map((run) => [
+						[run.box[0], run.box[1]],
+						[run.box[2], run.box[3]],
+					]),
+				)
+				if (boxTurned === undefined) continue
+				const regionSpaces =
+					turnedSpaces.length === 0
+						? []
+						: turnedSpaces.filter((space) => {
+								const cx = (space.box[0] + space.box[2]) * 0.5
+								const cy = (space.box[1] + space.box[3]) * 0.5
+								return (
+									cx >= boxTurned[0] &&
+									cx <= boxTurned[2] &&
+									cy >= boxTurned[1] &&
+									cy <= boxTurned[3]
+								)
+							})
+				const combined = regionSpaces.length === 0 ? item.runs : [...item.runs, ...regionSpaces]
+				const lines = collectPDFTextLines(combined, layout)
+				if (lines.length === 0) continue
+				const rows = extractPDFTextRows(combined, layout)
+				const finalBox =
+					inverseAngle === undefined ? boxTurned : turnPDFBox(boxTurned, inverseAngle)
+				out.push({
+					box: finalBox,
+					lines,
+					...(rows !== undefined ? { rows } : {}),
+					...(angle !== undefined ? { rotate: angle } : {}),
+				})
+			}
+		}
+	}
+	return out
 }
 
 /**
@@ -3977,6 +4232,1218 @@ export function renderPDFText(page: PDFTextPage): string {
 				.filter((line) => line !== '')
 				.join('\n'),
 		)
+		.filter((block) => block !== '')
+		.join('\n\n')
+}
+
+/**
+ * Projects a bounding box into the upright reading frame for a clockwise quarter-turn text orientation.
+ *
+ * @param box - Bounding box `[x0, y0, x1, y1]` in page coordinates
+ * @param rotate - Clockwise quarter turn (`90`, `180`, or `270`)
+ * @returns The rotated bounding box in upright reading-frame coordinates
+ *
+ * @example
+ * ```ts
+ * turnPDFBox([10, 20, 30, 50], 90) // [20, -30, 50, -10]
+ * ```
+ */
+export function turnPDFBox(box: PDFBox, rotate: 90 | 180 | 270): PDFBox {
+	if (rotate === 90) return [box[1], -box[2], box[3], -box[0]]
+	if (rotate === 180) return [-box[2], -box[3], -box[0], -box[1]]
+	return [-box[3], box[0], -box[1], box[2]]
+}
+
+/**
+ * Collects straight horizontal and vertical rule boxes painted by a path operator at `index` in `steps`.
+ *
+ * @param steps - Content steps of the stream
+ * @param index - Index of the path-painting step in `steps`
+ * @param ctm - Current transformation matrix at `index`
+ * @returns Axis-aligned rule boxes in page coordinates
+ *
+ * @example
+ * ```ts
+ * collectPDFPathEdges([], 0, [1, 0, 0, 1, 0, 0]) // []
+ * ```
+ */
+export function collectPDFPathEdges(
+	steps: readonly PDFContentStep[],
+	index: number,
+	ctm: PDFMatrix,
+): readonly PDFBox[] {
+	const paintStep = steps[index]
+	if (paintStep === undefined || paintStep.token.category !== 'operator') return []
+	const paintOp = paintStep.token.value
+	if (!PDF_PAINT_OPERATORS.includes(paintOp)) return []
+	const isStroke = ['S', 's', 'B', 'B*', 'b', 'b*'].includes(paintOp)
+	const isFill = ['f', 'F', 'f*', 'B', 'B*', 'b', 'b*'].includes(paintOp)
+	const isClose = ['s', 'b', 'b*'].includes(paintOp)
+	const startScan = { start: 0 }
+	for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+		const step = steps[cursor]
+		if (step === undefined) continue
+		if (step.token.category === 'image') {
+			startScan.start = cursor + 1
+			break
+		}
+		if (step.token.category !== 'operator') continue
+		const op = step.token.value
+		if (
+			PDF_PAINT_OPERATORS.includes(op) ||
+			op === 'n' ||
+			op === 'Do' ||
+			op === 'BT' ||
+			op === 'ET'
+		) {
+			startScan.start = cursor + 1
+			break
+		}
+	}
+	const identityCtm: PDFMatrix = [1, 0, 0, 1, 0, 0]
+	const deltaStack: PDFMatrix[] = []
+	const deltaState: { ctm: PDFMatrix } = { ctm: identityCtm }
+	for (let cursor = startScan.start; cursor < index; cursor += 1) {
+		const step = steps[cursor]
+		if (step === undefined || step.token.category !== 'operator') continue
+		const op = step.token.value
+		if (op === 'q') deltaStack.push(deltaState.ctm)
+		else if (op === 'Q') deltaState.ctm = deltaStack.pop() ?? identityCtm
+		else if (op === 'cm' && step.operands.length >= 6) {
+			const nums = readPDFNumberSlice(step.operands, 6)
+			if (nums !== undefined) {
+				deltaState.ctm = multiplyPDFMatrix(deltaState.ctm, [
+					nums[0] ?? 1,
+					nums[1] ?? 0,
+					nums[2] ?? 0,
+					nums[3] ?? 1,
+					nums[4] ?? 0,
+					nums[5] ?? 0,
+				])
+			}
+		}
+	}
+	const invDelta = invertPDFMatrix(deltaState.ctm)
+	const entryCtm = invDelta === undefined ? ctm : multiplyPDFMatrix(ctm, invDelta)
+	const stack: PDFMatrix[] = []
+	const state: {
+		ctm: PDFMatrix
+		subpath: { start: PDFPoint; page: PDFPoint; corners: PDFPoint[] | undefined } | undefined
+	} = { ctm: entryCtm, subpath: undefined }
+	const strokePairs: Array<readonly [PDFPoint, PDFPoint]> = []
+	const rectCandidates: Array<{ readonly corners: readonly PDFPoint[]; readonly fromRe: boolean }> =
+		[]
+	for (let cursor = startScan.start; cursor < index; cursor += 1) {
+		const step = steps[cursor]
+		if (step === undefined || step.token.category !== 'operator') continue
+		const op = step.token.value
+		const { operands } = step
+		if (op === 'q') stack.push(state.ctm)
+		else if (op === 'Q') state.ctm = stack.pop() ?? entryCtm
+		else if (op === 'cm' && operands.length >= 6) {
+			const nums = readPDFNumberSlice(operands, 6)
+			if (nums !== undefined) {
+				state.ctm = multiplyPDFMatrix(state.ctm, [
+					nums[0] ?? 1,
+					nums[1] ?? 0,
+					nums[2] ?? 0,
+					nums[3] ?? 1,
+					nums[4] ?? 0,
+					nums[5] ?? 0,
+				])
+			}
+		} else if (op === 'm' && operands.length >= 2) {
+			const nums = readPDFNumberSlice(operands, 2)
+			if (nums === undefined) continue
+			if (isFill && state.subpath?.corners !== undefined) {
+				rectCandidates.push({ corners: state.subpath.corners, fromRe: false })
+			}
+			const pt = transformPDFPoint(state.ctm, nums[0] ?? 0, nums[1] ?? 0)
+			state.subpath = { start: pt, page: pt, corners: [pt] }
+		} else if (op === 'l' && operands.length >= 2 && state.subpath !== undefined) {
+			const nums = readPDFNumberSlice(operands, 2)
+			if (nums === undefined) continue
+			const pt = transformPDFPoint(state.ctm, nums[0] ?? 0, nums[1] ?? 0)
+			strokePairs.push([state.subpath.page, pt])
+			state.subpath.page = pt
+			if (state.subpath.corners !== undefined && state.subpath.corners.length < 5) {
+				state.subpath.corners.push(pt)
+			} else {
+				state.subpath.corners = undefined
+			}
+		} else if (
+			(op === 'c' || op === 'v' || op === 'y') &&
+			operands.length >= 4 &&
+			state.subpath !== undefined
+		) {
+			const nums = readPDFNumberSlice(operands, op === 'c' ? 6 : 4)
+			if (nums === undefined) continue
+			const pt = transformPDFPoint(state.ctm, nums.at(-2) ?? 0, nums.at(-1) ?? 0)
+			state.subpath.page = pt
+			state.subpath.corners = undefined
+		} else if (op === 'h' && state.subpath !== undefined) {
+			strokePairs.push([state.subpath.page, state.subpath.start])
+			if (state.subpath.corners !== undefined) {
+				rectCandidates.push({ corners: state.subpath.corners, fromRe: false })
+			}
+			state.subpath = { start: state.subpath.start, page: state.subpath.start, corners: undefined }
+		} else if (op === 're' && operands.length >= 4) {
+			const nums = readPDFNumberSlice(operands, 4)
+			if (nums === undefined) continue
+			if (isFill && state.subpath?.corners !== undefined) {
+				rectCandidates.push({ corners: state.subpath.corners, fromRe: false })
+			}
+			const x = nums[0] ?? 0
+			const y = nums[1] ?? 0
+			const w = nums[2] ?? 0
+			const h = nums[3] ?? 0
+			const c0 = transformPDFPoint(state.ctm, x, y)
+			const c1 = transformPDFPoint(state.ctm, x + w, y)
+			const c2 = transformPDFPoint(state.ctm, x + w, y + h)
+			const c3 = transformPDFPoint(state.ctm, x, y + h)
+			rectCandidates.push({ corners: [c0, c1, c2, c3], fromRe: true })
+			state.subpath = { start: c0, page: c0, corners: undefined }
+		}
+	}
+	if (isClose && state.subpath !== undefined) {
+		strokePairs.push([state.subpath.page, state.subpath.start])
+		if (state.subpath.corners !== undefined) {
+			rectCandidates.push({ corners: state.subpath.corners, fromRe: false })
+		}
+	} else if (isFill && state.subpath?.corners !== undefined) {
+		rectCandidates.push({ corners: state.subpath.corners, fromRe: false })
+	}
+	const bars: PDFBox[] = []
+	for (const candidate of rectCandidates) {
+		const { corners, fromRe } = candidate
+		const closedOk =
+			corners.length === 4 ||
+			(corners.length === 5 &&
+				corners[0] !== undefined &&
+				corners[4] !== undefined &&
+				Math.abs(corners[0][0] - corners[4][0]) <= 0.5 &&
+				Math.abs(corners[0][1] - corners[4][1]) <= 0.5)
+		if (!closedOk) continue
+		const ring = corners.slice(0, 4)
+		const ortho = [0, 1, 2, 3].every((sideIdx) => {
+			const a = ring[sideIdx]
+			const b = ring[(sideIdx + 1) % 4]
+			if (a === undefined || b === undefined) return false
+			return Math.abs(b[0] - a[0]) <= 0.5 || Math.abs(b[1] - a[1]) <= 0.5
+		})
+		if (!ortho) continue
+		const xs = ring.map((pt) => pt[0])
+		const ys = ring.map((pt) => pt[1])
+		const rect: PDFBox = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+		const rw = rect[2] - rect[0]
+		const rh = rect[3] - rect[1]
+		if (isStroke && fromRe) {
+			if (rh <= 2 && rw >= 4) {
+				const cy = (rect[1] + rect[3]) * 0.5
+				strokePairs.push([
+					[rect[0], cy],
+					[rect[2], cy],
+				])
+			} else if (rw <= 2 && rh >= 4) {
+				const cx = (rect[0] + rect[2]) * 0.5
+				strokePairs.push([
+					[cx, rect[1]],
+					[cx, rect[3]],
+				])
+			} else {
+				const c0 = ring[0]
+				const c1 = ring[1]
+				const c2 = ring[2]
+				const c3 = ring[3]
+				if (c0 !== undefined && c1 !== undefined && c2 !== undefined && c3 !== undefined) {
+					strokePairs.push([c0, c1], [c1, c2], [c2, c3], [c3, c0])
+				}
+			}
+		}
+		if (isFill && bars.length < PDF_PATH_EDGE_LIMIT) {
+			if (rh <= 4 && rw >= 6 && rw / Math.max(rh, 0.1) >= 4) {
+				const cy = (rect[1] + rect[3]) * 0.5
+				bars.push([rect[0], cy, rect[2], cy])
+			} else if (rw <= 4 && rh >= 6 && rh / Math.max(rw, 0.1) >= 4) {
+				const cx = (rect[0] + rect[2]) * 0.5
+				bars.push([cx, rect[1], cx, rect[3]])
+			}
+		}
+	}
+	if (!isStroke) return bars
+	const strokes: PDFBox[] = []
+	for (const [from, to] of strokePairs) {
+		if (strokes.length >= PDF_PATH_EDGE_LIMIT) break
+		const dx = Math.abs(to[0] - from[0])
+		const dy = Math.abs(to[1] - from[1])
+		if (dx < 4 && dy < 4) continue
+		if (dy <= Math.max(0.5, 0.01 * dx) || dx <= Math.max(0.5, 0.01 * dy)) {
+			strokes.push([
+				Math.min(from[0], to[0]),
+				Math.min(from[1], to[1]),
+				Math.max(from[0], to[0]),
+				Math.max(from[1], to[1]),
+			])
+		}
+	}
+	return strokes
+}
+
+/**
+ * Reconstructs validated ruled table blocks from aligned runs and painted horizontal and vertical edges.
+ *
+ * @param runs - Upright visible and space text runs
+ * @param edges - Straight horizontal and vertical edge boxes
+ * @param layout - Resolved layout thresholds
+ * @returns Reconstructed table blocks in reading order
+ *
+ * @example
+ * ```ts
+ * collectPDFTextTables([], [], PDF_DEFAULT_TEXT_LAYOUT) // []
+ * ```
+ */
+export function collectPDFTextTables(
+	runs: readonly PDFTextRun[],
+	edges: readonly PDFBox[],
+	layout: Required<PDFTextLayoutOptions>,
+): readonly PDFTextBlock[] {
+	const visibleRuns = runs.filter((run) => run.text.trim() !== '' && run.rotate === undefined)
+	const spaces = runs.filter((run) => run.text.trim() === '' && run.rotate === undefined)
+	if (edges.length < 3 || visibleRuns.length < 4) return []
+	const hRaw: Array<{ readonly pos: number; readonly start: number; readonly end: number }> = []
+	const vRaw: Array<{ readonly pos: number; readonly start: number; readonly end: number }> = []
+	for (const box of edges) {
+		const w = box[2] - box[0]
+		const h = box[3] - box[1]
+		if (h <= 4 && w >= 6 && w / Math.max(h, 0.1) >= 4) {
+			hRaw.push({ pos: (box[1] + box[3]) * 0.5, start: box[0], end: box[2] })
+		} else if (w <= 4 && h >= 6 && h / Math.max(w, 0.1) >= 4) {
+			vRaw.push({ pos: (box[0] + box[2]) * 0.5, start: box[1], end: box[3] })
+		}
+	}
+	const coalescedPair = [hRaw, vRaw].map((raw) => {
+		if (raw.length === 0) return []
+		const sorted = [...raw].sort((left, right) => left.pos - right.pos)
+		const clusters: Array<{
+			readonly anchor: number
+			readonly items: Array<{ readonly pos: number; readonly start: number; readonly end: number }>
+		}> = []
+		for (const rule of sorted) {
+			const last = clusters.at(-1)
+			if (last === undefined || rule.pos - last.anchor > 1.5) {
+				clusters.push({ anchor: rule.pos, items: [rule] })
+			} else {
+				last.items.push(rule)
+			}
+		}
+		const merged: Array<{ readonly pos: number; readonly start: number; readonly end: number }> = []
+		for (const cluster of clusters) {
+			const spans = [...cluster.items].sort((left, right) => left.start - right.start)
+			const firstSpan = spans[0]
+			if (firstSpan === undefined) continue
+			const firstLen = Math.max(0.1, firstSpan.end - firstSpan.start)
+			const acc = {
+				start: firstSpan.start,
+				end: firstSpan.end,
+				weightSum: firstSpan.pos * firstLen,
+				totalLen: firstLen,
+			}
+			for (let i = 1; i < spans.length; i += 1) {
+				const item = spans[i]
+				if (item === undefined) continue
+				const len = Math.max(0.1, item.end - item.start)
+				if (item.start <= acc.end + 2.0) {
+					acc.end = Math.max(acc.end, item.end)
+					acc.weightSum += item.pos * len
+					acc.totalLen += len
+				} else {
+					if (acc.end - acc.start >= 6) {
+						merged.push({
+							pos: acc.weightSum / acc.totalLen,
+							start: acc.start,
+							end: acc.end,
+						})
+					}
+					acc.start = item.start
+					acc.end = item.end
+					acc.weightSum = item.pos * len
+					acc.totalLen = len
+				}
+			}
+			if (acc.end - acc.start >= 6) {
+				merged.push({
+					pos: acc.weightSum / acc.totalLen,
+					start: acc.start,
+					end: acc.end,
+				})
+			}
+		}
+		return merged
+	})
+	const hRules = coalescedPair[0] ?? []
+	const vRules = coalescedPair[1] ?? []
+	if (hRules.length < 2 || vRules.length < 1) return []
+	const vByH = hRules.map((hr) =>
+		vRules.flatMap((vr, vi) =>
+			vr.pos >= hr.start - 2.5 &&
+			vr.pos <= hr.end + 2.5 &&
+			hr.pos >= vr.start - 2.5 &&
+			hr.pos <= vr.end + 2.5
+				? [vi]
+				: [],
+		),
+	)
+	const hByV: number[][] = vRules.map(() => [])
+	for (let hi = 0; hi < vByH.length; hi += 1) {
+		for (const vi of vByH[hi] ?? []) hByV[vi]?.push(hi)
+	}
+	const seenH = new Set<number>()
+	const seenV = new Set<number>()
+	const claimedGlobal = new Set<PDFTextRun>()
+	const tables: PDFTextBlock[] = []
+	for (let hi = 0; hi < hRules.length; hi += 1) {
+		if (seenH.has(hi) || (vByH[hi]?.length ?? 0) === 0) continue
+		const compHIdx: number[] = []
+		const compVIdx: number[] = []
+		const hQueue = [hi]
+		seenH.add(hi)
+		while (hQueue.length > 0) {
+			const curH = hQueue.shift()
+			if (curH === undefined) continue
+			compHIdx.push(curH)
+			for (const vi of vByH[curH] ?? []) {
+				if (seenV.has(vi)) continue
+				seenV.add(vi)
+				compVIdx.push(vi)
+				for (const nxtH of hByV[vi] ?? []) {
+					if (!seenH.has(nxtH)) {
+						seenH.add(nxtH)
+						hQueue.push(nxtH)
+					}
+				}
+			}
+		}
+		if (compHIdx.length < 2 || compVIdx.length < 1) continue
+		const compH = compHIdx.flatMap((idx) => {
+			const rule = hRules[idx]
+			return rule !== undefined ? [rule] : []
+		})
+		const compV = compVIdx.flatMap((idx) => {
+			const rule = vRules[idx]
+			return rule !== undefined ? [rule] : []
+		})
+		const compMinX = Math.min(...compH.map((r) => r.start), ...compV.map((r) => r.pos))
+		const compMaxX = Math.max(...compH.map((r) => r.end), ...compV.map((r) => r.pos))
+		const compMinY = Math.min(...compV.map((r) => r.start), ...compH.map((r) => r.pos))
+		const compMaxY = Math.max(...compV.map((r) => r.end), ...compH.map((r) => r.pos))
+		const compW = compMaxX - compMinX
+		const compHgt = compMaxY - compMinY
+		if (compW < 24 || compHgt < 16) continue
+		const boundsPair = [
+			{ rules: compV, minSupport: Math.max(12, 0.25 * compHgt) },
+			{ rules: compH, minSupport: Math.max(24, 0.25 * compW) },
+		].map(({ rules, minSupport }) => {
+			const sorted = [...rules].sort((left, right) => left.pos - right.pos)
+			const groups: Array<{
+				readonly anchor: number
+				readonly items: Array<{
+					readonly pos: number
+					readonly start: number
+					readonly end: number
+				}>
+			}> = []
+			for (const rule of sorted) {
+				const last = groups.at(-1)
+				if (last === undefined || rule.pos - last.anchor > 2.0) {
+					groups.push({ anchor: rule.pos, items: [rule] })
+				} else {
+					last.items.push(rule)
+				}
+			}
+			const coords: number[] = []
+			for (const group of groups) {
+				const support = group.items.reduce((sum, item) => sum + (item.end - item.start), 0)
+				if (support < minSupport) continue
+				const weighted = group.items.reduce(
+					(sum, item) => sum + item.pos * (item.end - item.start),
+					0,
+				)
+				coords.push(weighted / Math.max(1, support))
+			}
+			return coords
+		})
+		const xBounds = boundsPair[0] ?? []
+		const yBounds = boundsPair[1] ?? []
+		if (xBounds.length > 0 && compMinX <= (xBounds[0] ?? compMinX) - 12) xBounds.unshift(compMinX)
+		if (xBounds.length > 0 && compMaxX >= (xBounds.at(-1) ?? compMaxX) + 12) xBounds.push(compMaxX)
+		if (yBounds.length > 0 && compMinY <= (yBounds[0] ?? compMinY) - 12) yBounds.unshift(compMinY)
+		if (yBounds.length > 0 && compMaxY >= (yBounds.at(-1) ?? compMaxY) + 12) yBounds.push(compMaxY)
+		const cols = xBounds.length - 1
+		const rawRowsN = yBounds.length - 1
+		if (cols < 2 || rawRowsN < 2 || cols * rawRowsN > PDF_TABLE_CELL_LIMIT) continue
+		const tableX0 = xBounds[0] ?? compMinX
+		const rawTableY0 = yBounds[0] ?? compMinY
+		const tableX1 = xBounds[cols] ?? compMaxX
+		const rawTableY1 = yBounds[rawRowsN] ?? compMaxY
+		const boxRuns = visibleRuns.filter((run) => {
+			if (claimedGlobal.has(run)) return false
+			const cx = (run.box[0] + run.box[2]) * 0.5
+			const cy = (run.box[1] + run.box[3]) * 0.5
+			return cx >= tableX0 - 2 && cx <= tableX1 + 2 && cy >= rawTableY0 - 2 && cy <= rawTableY1 + 2
+		})
+		if (boxRuns.length < 4) continue
+		const gridWallSpecs = [
+			...yBounds.map((yb) => ({
+				rules: compH,
+				pos: yb,
+				start: tableX0,
+				end: tableX1,
+				minRatio: 0.7,
+			})),
+			...Array.from({ length: rawRowsN * (cols - 1) }, (_, idx) => {
+				const r = Math.floor(idx / (cols - 1))
+				const c = idx % (cols - 1)
+				return {
+					rules: compV,
+					pos: xBounds[c + 1] ?? 0,
+					start: yBounds[r] ?? 0,
+					end: yBounds[r + 1] ?? 0,
+					minRatio: 0.5,
+				}
+			}),
+		]
+		const gridWallFlags = gridWallSpecs.map(({ rules, pos, start, end, minRatio }) => {
+			const len = end - start
+			if (len <= 0) return false
+			const intervals = rules
+				.filter((rule) => Math.abs(rule.pos - pos) <= 2.0)
+				.flatMap((rule): ReadonlyArray<readonly [number, number]> => {
+					const s = Math.max(start, rule.start)
+					const e = Math.min(end, rule.end)
+					return e > s ? [[s, e]] : []
+				})
+				.sort((left, right) => left[0] - right[0] || left[1] - right[1])
+			if (intervals.length === 0) return false
+			const covered = intervals.reduce(
+				(acc, [s, e]) =>
+					s <= acc.end + 1.5
+						? { sum: acc.sum + Math.max(0, e - acc.end), end: Math.max(acc.end, e) }
+						: { sum: acc.sum + (e - s), end: e },
+				{ sum: 0, end: -Infinity },
+			).sum
+			return covered >= minRatio * len
+		})
+		const fullHCount = gridWallFlags.slice(0, yBounds.length).filter(Boolean).length
+		if (fullHCount < 2) continue
+		const bandMaskOffset = yBounds.length
+		const bandWallMask = Array.from({ length: rawRowsN }, (_, r) =>
+			gridWallFlags.slice(bandMaskOffset + r * (cols - 1), bandMaskOffset + (r + 1) * (cols - 1)),
+		)
+		const trim = { start: 0, end: rawRowsN }
+		while (trim.end - trim.start >= 3 && !(bandWallMask[trim.start]?.some(Boolean) ?? true)) {
+			trim.start += 1
+		}
+		while (trim.end - trim.start >= 3 && !(bandWallMask[trim.end - 1]?.some(Boolean) ?? true)) {
+			trim.end -= 1
+		}
+		const trimmedY = yBounds.slice(trim.start, trim.end + 1)
+		const trimmedMask = bandWallMask.slice(trim.start, trim.end)
+		const trimmedRowsN = trimmedY.length - 1
+		if (trimmedRowsN < 2 || cols * trimmedRowsN > PDF_TABLE_CELL_LIMIT) continue
+		const sizes = boxRuns.map((run) => run.size).sort((left, right) => left - right)
+		const em = Math.max(1, sizes[Math.floor(sizes.length / 2)] ?? 1)
+		const effY: number[] = [trimmedY[0] ?? 0]
+		const syntheticY = new Set<number>()
+		for (let r = 0; r < trimmedRowsN; r += 1) {
+			const y0 = trimmedY[r] ?? 0
+			const y1 = trimmedY[r + 1] ?? y0
+			const bandRuns = boxRuns.filter((run) => {
+				const cy = (run.box[1] + run.box[3]) * 0.5
+				return cy >= y0 - 1 && cy < y1 + 1
+			})
+			const allColsWalled = trimmedMask[r]?.every(Boolean) ?? false
+			if (allColsWalled && bandRuns.length >= cols * 2 && y1 - y0 >= 3 * em) {
+				const yGaps = findPDFGaps(
+					bandRuns.map((run): readonly [number, number] => [run.box[1], run.box[3]]),
+					0.55 * em,
+				)
+				if (yGaps.length >= 2) {
+					const sortedGaps = yGaps.map((g) => g[1] - g[0]).sort((left, right) => left - right)
+					const medGap = sortedGaps[Math.floor(sortedGaps.length / 2)] ?? 0
+					const cutThresh = medGap >= 0.8 * em ? 0.8 * em : Math.max(0.55 * em, 1.5 * medGap)
+					const subY: number[] = []
+					for (const gap of yGaps) {
+						if (gap[1] - gap[0] >= cutThresh) subY.push((gap[0] + gap[1]) * 0.5)
+					}
+					if (subY.length > 0 && cols * (effY.length - 1 + subY.length) <= PDF_TABLE_CELL_LIMIT) {
+						for (const sy of subY) {
+							effY.push(sy)
+							syntheticY.add(sy)
+						}
+					}
+				}
+			}
+			effY.push(y1)
+		}
+		const rowsN = effY.length - 1
+		if (rowsN < 2 || cols * rowsN > PDF_TABLE_CELL_LIMIT) continue
+		const subTableY0 = effY[0] ?? rawTableY0
+		const subTableY1 = effY[rowsN] ?? rawTableY1
+		const claimedRuns = boxRuns.filter((run) => {
+			const cy = (run.box[1] + run.box[3]) * 0.5
+			return cy >= subTableY0 - 2 && cy <= subTableY1 + 2
+		})
+		const cellGrid: PDFTextRun[][][] = Array.from({ length: rowsN }, () =>
+			Array.from({ length: cols }, () => []),
+		)
+		for (const run of claimedRuns) {
+			const cx = (run.box[0] + run.box[2]) * 0.5
+			const cy = (run.box[1] + run.box[3]) * 0.5
+			const foundR = effY.findIndex((yb, idx) => idx > 0 && cy <= yb)
+			const bestR = foundR >= 1 ? foundR - 1 : rowsN - 1
+			const foundC = xBounds.findIndex((xb, idx) => idx > 0 && cx <= xb)
+			const bestC = foundC >= 1 ? foundC - 1 : cols - 1
+			cellGrid[bestR]?.[bestC]?.push(run)
+		}
+		const interiorVCount = cols - 1
+		const rightWallCount = rowsN * (cols - 1)
+		const cellWallFlags = [
+			...Array.from({ length: interiorVCount }, (_, c) => ({
+				rules: compV,
+				pos: xBounds[c + 1] ?? 0,
+				start: subTableY0,
+				end: subTableY1,
+			})),
+			...Array.from({ length: rightWallCount }, (_, idx) => {
+				const r = Math.floor(idx / (cols - 1))
+				const c = idx % (cols - 1)
+				return {
+					rules: compV,
+					pos: xBounds[c + 1] ?? 0,
+					start: effY[r] ?? 0,
+					end: effY[r + 1] ?? 0,
+				}
+			}),
+			...Array.from({ length: (rowsN - 1) * cols }, (_, idx) => {
+				const r = Math.floor(idx / cols)
+				const c = idx % cols
+				return {
+					rules: compH,
+					pos: effY[r + 1] ?? 0,
+					start: xBounds[c] ?? 0,
+					end: xBounds[c + 1] ?? 0,
+				}
+			}),
+		].map(({ rules, pos, start, end }) => {
+			const len = end - start
+			if (len <= 0) return false
+			const intervals = rules
+				.filter((rule) => Math.abs(rule.pos - pos) <= 2.0)
+				.flatMap((rule): ReadonlyArray<readonly [number, number]> => {
+					const s = Math.max(start, rule.start)
+					const e = Math.min(end, rule.end)
+					return e > s ? [[s, e]] : []
+				})
+				.sort((left, right) => left[0] - right[0] || left[1] - right[1])
+			if (intervals.length === 0) return false
+			const covered = intervals.reduce(
+				(acc, [s, e]) =>
+					s <= acc.end + 1.5
+						? { sum: acc.sum + Math.max(0, e - acc.end), end: Math.max(acc.end, e) }
+						: { sum: acc.sum + (e - s), end: e },
+				{ sum: 0, end: -Infinity },
+			).sum
+			return covered >= 0.5 * len
+		})
+		if (!cellWallFlags.slice(0, interiorVCount).every(Boolean)) continue
+		const hasRight = Array.from({ length: rowsN }, (_, r) =>
+			cellWallFlags.slice(interiorVCount + r * (cols - 1), interiorVCount + (r + 1) * (cols - 1)),
+		)
+		const hasBottom = Array.from({ length: rowsN - 1 }, (_, r) =>
+			syntheticY.has(effY[r + 1] ?? 0)
+				? Array.from({ length: cols }, () => true)
+				: cellWallFlags.slice(
+						interiorVCount + rightWallCount + r * cols,
+						interiorVCount + rightWallCount + (r + 1) * cols,
+					),
+		)
+		const cellOwner = Array.from({ length: rowsN }, () => Array.from({ length: cols }, () => -1))
+		const logicalCells: Array<{
+			readonly r0: number
+			readonly r1: number
+			readonly c0: number
+			readonly c1: number
+			readonly text: string
+			readonly visualLines: readonly string[]
+		}> = []
+		for (let r = 0; r < rowsN; r += 1) {
+			for (let c = 0; c < cols; c += 1) {
+				if ((cellOwner[r]?.[c] ?? -1) >= 0) continue
+				const queue: Array<readonly [number, number]> = [[r, c]]
+				const ownerRow = cellOwner[r]
+				if (ownerRow !== undefined) ownerRow[c] = logicalCells.length
+				const span = { minR: r, maxR: r, minC: c, maxC: c }
+				const runsInSpan: PDFTextRun[] = []
+				while (queue.length > 0) {
+					const coord = queue.shift()
+					if (coord === undefined) continue
+					const [cr, cc] = coord
+					span.minR = Math.min(span.minR, cr)
+					span.maxR = Math.max(span.maxR, cr)
+					span.minC = Math.min(span.minC, cc)
+					span.maxC = Math.max(span.maxC, cc)
+					for (const run of cellGrid[cr]?.[cc] ?? []) runsInSpan.push(run)
+					const neighbors: Array<readonly [number, number]> = []
+					if (cc < cols - 1 && !(hasRight[cr]?.[cc] ?? true)) neighbors.push([cr, cc + 1])
+					if (cc > 0 && !(hasRight[cr]?.[cc - 1] ?? true)) neighbors.push([cr, cc - 1])
+					if (cr < rowsN - 1 && !(hasBottom[cr]?.[cc] ?? true)) neighbors.push([cr + 1, cc])
+					if (cr > 0 && !(hasBottom[cr - 1]?.[cc] ?? true)) neighbors.push([cr - 1, cc])
+					for (const [nr, nc] of neighbors) {
+						if ((cellOwner[nr]?.[nc] ?? -1) >= 0) continue
+						const nRow = cellOwner[nr]
+						if (nRow !== undefined) nRow[nc] = logicalCells.length
+						queue.push([nr, nc])
+					}
+				}
+				const spanSpaces = spaces.filter((sp) => {
+					const scx = (sp.box[0] + sp.box[2]) * 0.5
+					const scy = (sp.box[1] + sp.box[3]) * 0.5
+					return (
+						scx >= (xBounds[span.minC] ?? tableX0) &&
+						scx <= (xBounds[span.maxC + 1] ?? tableX1) &&
+						scy >= (effY[span.minR] ?? subTableY0) &&
+						scy <= (effY[span.maxR + 1] ?? subTableY1)
+					)
+				})
+				const combined = spanSpaces.length === 0 ? runsInSpan : [...runsInSpan, ...spanSpaces]
+				const lines = runsInSpan.length === 0 ? [] : collectPDFTextLines(combined, layout)
+				logicalCells.push({
+					r0: span.minR,
+					r1: span.maxR,
+					c0: span.minC,
+					c1: span.maxC,
+					text: lines.join('\n').trim(),
+					visualLines: lines,
+				})
+			}
+		}
+		const denseRows: string[][] = Array.from({ length: rowsN }, () =>
+			Array.from({ length: cols }, () => ''),
+		)
+		const plainTextRows: string[][] = Array.from({ length: rowsN }, () =>
+			Array.from({ length: cols }, () => ''),
+		)
+		for (const [cellIdx, cell] of logicalCells.entries()) {
+			if (cell.text === '') continue
+			const plainFirst = cell.visualLines.map((line) => line.trim()).join(' ')
+			const topOwnerRow = cellOwner[cell.r0] ?? []
+			const firstTopCol = topOwnerRow.findIndex((owner) => owner === cellIdx)
+			if (firstTopCol >= 0) {
+				const topPlainRow = plainTextRows[cell.r0]
+				if (topPlainRow !== undefined) topPlainRow[firstTopCol] = plainFirst
+			}
+			for (let rr = cell.r0; rr <= cell.r1; rr += 1) {
+				const ownerRow = cellOwner[rr] ?? []
+				const firstCol = ownerRow.findIndex((owner) => owner === cellIdx)
+				const targetRow = denseRows[rr]
+				if (firstCol >= 0 && targetRow !== undefined) targetRow[firstCol] = cell.text
+			}
+		}
+		const row0Cells = logicalCells.filter((cell) => cell.r0 === 0)
+		const hasSuperHeader =
+			rowsN >= 3 &&
+			row0Cells.some((cell) => {
+				if (cell.c1 <= cell.c0 || cell.c1 - cell.c0 + 1 >= cols) return false
+				const subCells = Array.from(
+					new Set(
+						Array.from(
+							{ length: cell.c1 - cell.c0 + 1 },
+							(_, off) => logicalCells[cellOwner[1]?.[cell.c0 + off] ?? -1],
+						),
+					),
+				).filter(
+					(sub): sub is (typeof logicalCells)[number] =>
+						sub !== undefined &&
+						sub !== cell &&
+						sub.text !== '' &&
+						/\p{L}/u.test(sub.text) &&
+						!/^[$£€+-]?\d/u.test(sub.text.trim()),
+				)
+				if (subCells.length < 2) return false
+				const hasRow0Span = row0Cells.some((other) => other.r1 >= 1)
+				const hasSubFooterRule = hasBottom[1]?.every(Boolean) ?? false
+				return hasRow0Span || hasSubFooterRule
+			})
+		if (hasSuperHeader) {
+			denseRows[1] = Array.from({ length: cols }, (_, c) => {
+				const topCell = logicalCells[cellOwner[0]?.[c] ?? -1]
+				const subCell = logicalCells[cellOwner[1]?.[c] ?? -1]
+				const topText = topCell?.c0 === c ? topCell.text : (topCell?.text ?? '')
+				if (subCell === undefined || subCell === topCell || subCell.text === '') return topText
+				if (topText === '') return subCell.text
+				return `${topText}\n${subCell.text}`
+			})
+		}
+		const bodyStart = hasSuperHeader ? 1 : 0
+		const finalRows = denseRows.slice(bodyStart).filter((row) => row.some((cell) => cell !== ''))
+		if (finalRows.length < 2) continue
+		const multiCellRows = finalRows.filter((row) => row.filter((c) => c !== '').length >= 2).length
+		if (multiCellRows < 2) continue
+		const nonEmptyCells = finalRows.reduce(
+			(sum, row) => sum + row.filter((cell) => cell !== '').length,
+			0,
+		)
+		if (nonEmptyCells < 0.35 * finalRows.length * cols) continue
+		const eachDividerUsed = Array.from({ length: cols - 1 }, (_, c) =>
+			finalRows.some(
+				(row) =>
+					row.slice(0, c + 1).some((v) => v !== '') && row.slice(c + 1).some((v) => v !== ''),
+			),
+		).every(Boolean)
+		if (!eachDividerUsed) continue
+		for (const run of claimedRuns) claimedGlobal.add(run)
+		const fallbackBox: PDFBox = [tableX0, subTableY0, tableX1, subTableY1]
+		const tableBox =
+			measurePDFContours(
+				claimedRuns.map((run) => [
+					[run.box[0], run.box[1]],
+					[run.box[2], run.box[3]],
+				]),
+			) ?? fallbackBox
+		const alignedCells = plainTextRows
+			.map((plain) =>
+				plain.map((text, colIdx) => ({
+					text: normalizePDFText(text),
+					x0: xBounds[colIdx] ?? tableX0,
+				})),
+			)
+			.filter((row) => row.some((cell) => cell.text !== ''))
+		const colUnit = 0.5 * em
+		const colStops = Array.from({ length: cols }, () => ({
+			minX: Number.POSITIVE_INFINITY,
+			maxLen: 0,
+			start: 0,
+		}))
+		for (let slot = 0; slot < cols; slot += 1) {
+			const minX = alignedCells.reduce((min, row) => {
+				const cell = row[slot]
+				return cell !== undefined && cell.text !== '' ? Math.min(min, cell.x0) : min
+			}, Number.POSITIVE_INFINITY)
+			const prevStop = colStops[slot - 1]
+			const rawStart = Number.isFinite(minX)
+				? Math.max(0, Math.round((minX - tableX0) / colUnit))
+				: 0
+			const start =
+				slot === 0 ? 0 : Math.max(rawStart, (prevStop?.start ?? 0) + (prevStop?.maxLen ?? 0) + 2)
+			const maxLen = alignedCells.reduce((max, row) => {
+				const cell = row[slot]
+				return cell !== undefined && cell.text !== '' ? Math.max(max, cell.text.length) : max
+			}, 0)
+			const stop = colStops[slot]
+			if (stop !== undefined) {
+				stop.minX = minX
+				stop.maxLen = maxLen
+				stop.start = start
+			}
+		}
+		const plainLines = alignedCells
+			.map((row) => {
+				const lineState = { out: '', col: 0 }
+				for (let slot = 0; slot < cols; slot += 1) {
+					const cell = row[slot]
+					if (cell === undefined || cell.text === '') continue
+					const baseStart = colStops[slot]?.start ?? lineState.col
+					const target = slot === 0 ? 0 : Math.max(lineState.col + 2, baseStart)
+					if (target > lineState.col) lineState.out += ' '.repeat(target - lineState.col)
+					lineState.out += cell.text
+					lineState.col = target + cell.text.length
+				}
+				return normalizePDFText(lineState.out)
+			})
+			.filter((line) => line !== '')
+		tables.push({
+			box: tableBox,
+			lines:
+				plainLines.length > 0 ? plainLines : finalRows.map((row) => row.filter(Boolean).join('  ')),
+			rows: finalRows,
+		})
+	}
+	return tables
+}
+
+/**
+ * Extracts rectangular table rows from an aligned borderless text region when it passes structural guards.
+ *
+ * @param runs - Runs belonging to one aligned region
+ * @param layout - Resolved layout thresholds
+ * @returns Rectangular rows when the region qualifies as a borderless table; `undefined` otherwise
+ *
+ * @example
+ * ```ts
+ * extractPDFTextRows([], PDF_DEFAULT_TEXT_LAYOUT) // undefined
+ * ```
+ */
+export function extractPDFTextRows(
+	runs: readonly PDFTextRun[],
+	layout: Required<PDFTextLayoutOptions>,
+): ReadonlyArray<readonly string[]> | undefined {
+	if (runs.length < 3 || !runs.some((run) => run.text.trim() !== '')) return undefined
+	const angles = new Set(runs.map((run) => run.rotate))
+	const uniformAngle = angles.size === 1 ? [...angles][0] : undefined
+	const orientedRuns =
+		uniformAngle === undefined
+			? runs
+			: runs.map((run) => ({ ...run, box: turnPDFBox(run.box, uniformAngle) }))
+	const visibleRuns = orientedRuns.filter((run) => run.text.trim() !== '')
+	if (visibleRuns.length < 3) return undefined
+	const sizes = visibleRuns.map((run) => run.size).sort((left, right) => left - right)
+	const regionEm = Math.max(1, sizes[Math.floor(sizes.length / 2)] ?? 1)
+	const primaryRuns = visibleRuns.filter((run) => run.size >= 0.72 * regionEm)
+	const tinyRuns = visibleRuns.filter((run) => run.size < 0.72 * regionEm)
+	const primaryInput = primaryRuns.length > 0 ? primaryRuns : visibleRuns
+	const baselineRatio = PDF_TEXT_ASCENT / (PDF_TEXT_ASCENT + PDF_TEXT_DESCENT)
+	const sortedVisible = [...primaryInput].sort((left, right) => {
+		const leftBase = left.box[1] + (left.box[3] - left.box[1]) * baselineRatio
+		const rightBase = right.box[1] + (right.box[3] - right.box[1]) * baselineRatio
+		return leftBase - rightBase
+	})
+	const buckets: Array<{
+		readonly runs: PDFTextRun[]
+		y0: number
+		y1: number
+		baseline: number
+		size: number
+	}> = []
+	for (const run of sortedVisible) {
+		const previous = buckets.at(-1)
+		const runH = Math.max(0, run.box[3] - run.box[1])
+		const runBase = run.box[1] + runH * baselineRatio
+		const prevH = previous === undefined ? 0 : Math.max(0, previous.y1 - previous.y0)
+		const overlap =
+			previous === undefined
+				? 0
+				: Math.min(previous.y1, run.box[3]) - Math.max(previous.y0, run.box[1])
+		const shorter = Math.min(prevH, runH)
+		const taller = Math.max(prevH, runH)
+		const baselineAligned =
+			previous !== undefined &&
+			(taller <= 1.5 * shorter || Math.abs(runBase - previous.baseline) <= layout.line * shorter)
+		const joins =
+			previous !== undefined && overlap > 0 && overlap >= layout.line * shorter && baselineAligned
+		if (previous === undefined || !joins) {
+			buckets.push({
+				runs: [run],
+				y0: run.box[1],
+				y1: run.box[3],
+				baseline: runBase,
+				size: run.size,
+			})
+		} else {
+			previous.runs.push(run)
+			const adopt =
+				(runH > prevH && runH <= 1.5 * prevH && run.size > previous.size) ||
+				(runH < prevH && prevH > 1.5 * runH)
+			if (adopt) {
+				previous.y0 = run.box[1]
+				previous.y1 = run.box[3]
+				previous.baseline = runBase
+				previous.size = run.size
+			}
+		}
+	}
+	if (primaryRuns.length > 0 && tinyRuns.length > 0) {
+		const unattached: PDFTextRun[] = []
+		for (const tiny of tinyRuns) {
+			const cy = (tiny.box[1] + tiny.box[3]) * 0.5
+			const best = buckets.reduce<
+				| {
+						readonly bucket: (typeof buckets)[number]
+						readonly dist: number
+				  }
+				| undefined
+			>((chosen, bucket) => {
+				if (bucket.runs.length === 0 || bucket.size >= 2 * regionEm) return chosen
+				const lineH = Math.max(1, bucket.y1 - bucket.y0)
+				if (cy < bucket.y0 - 0.35 * lineH || cy > bucket.y1 + 0.15 * lineH) return chosen
+				const lineX0 = bucket.runs.reduce(
+					(min, run) => Math.min(min, run.box[0]),
+					Number.POSITIVE_INFINITY,
+				)
+				const lineX1 = bucket.runs.reduce(
+					(max, run) => Math.max(max, run.box[2]),
+					Number.NEGATIVE_INFINITY,
+				)
+				if (tiny.box[2] < lineX0 - 2 * regionEm || tiny.box[0] > lineX1 + 2 * regionEm)
+					return chosen
+				const overlapsHoriz = bucket.runs.some(
+					(host) =>
+						Math.min(host.box[2], tiny.box[2]) - Math.max(host.box[0], tiny.box[0]) >
+						0.25 * Math.max(1, tiny.box[2] - tiny.box[0]),
+				)
+				if (overlapsHoriz) return chosen
+				const dist = Math.abs(cy - (bucket.y0 + bucket.y1) * 0.5)
+				return chosen === undefined || dist < chosen.dist ? { bucket, dist } : chosen
+			}, undefined)
+			if (best !== undefined) best.bucket.runs.push(tiny)
+			else unattached.push(tiny)
+		}
+		if (unattached.length > 0) {
+			const sortedTiny = [...unattached].sort((left, right) => {
+				const leftBase = left.box[1] + (left.box[3] - left.box[1]) * baselineRatio
+				const rightBase = right.box[1] + (right.box[3] - right.box[1]) * baselineRatio
+				return leftBase - rightBase
+			})
+			for (const run of sortedTiny) {
+				const previous = buckets.at(-1)
+				const runH = Math.max(0, run.box[3] - run.box[1])
+				const runBase = run.box[1] + runH * baselineRatio
+				const prevH = previous === undefined ? 0 : Math.max(0, previous.y1 - previous.y0)
+				const overlap =
+					previous === undefined
+						? 0
+						: Math.min(previous.y1, run.box[3]) - Math.max(previous.y0, run.box[1])
+				const shorter = Math.min(prevH, runH)
+				const joins =
+					previous !== undefined &&
+					overlap > 0 &&
+					overlap >= layout.line * shorter &&
+					previous.size < 0.72 * regionEm
+				if (previous === undefined || !joins) {
+					buckets.push({
+						runs: [run],
+						y0: run.box[1],
+						y1: run.box[3],
+						baseline: runBase,
+						size: run.size,
+					})
+				} else {
+					previous.runs.push(run)
+					previous.y0 = Math.min(previous.y0, run.box[1])
+					previous.y1 = Math.max(previous.y1, run.box[3])
+				}
+			}
+		}
+	}
+	if (buckets.length < 3) return undefined
+	const lineGroups = buckets.map((bucket) =>
+		[...bucket.runs].sort((left, right) => left.box[0] - right.box[0]),
+	)
+	const spaceRuns = orientedRuns.filter((run) => run.text.trim() === '')
+	const xGaps = findPDFGaps(
+		visibleRuns.map((run): readonly [number, number] => [run.box[0], run.box[2]]),
+		0.3 * regionEm,
+	)
+	const gutters = xGaps.filter(([gapStart, gapEnd]) => {
+		const bridges = lineGroups.filter((line) => {
+			const leftEnd = line
+				.filter((run) => run.box[2] <= gapStart)
+				.reduce((max, run) => Math.max(max, run.box[2]), Number.NEGATIVE_INFINITY)
+			const rightStart = line
+				.filter((run) => run.box[0] >= gapEnd)
+				.reduce((min, run) => Math.min(min, run.box[0]), Number.POSITIVE_INFINITY)
+			return Number.isFinite(leftEnd) && Number.isFinite(rightStart)
+		})
+		if (bridges.length < 2) return false
+		const maxGap = bridges.reduce((best, line) => {
+			const leftEnd = line
+				.filter((run) => run.box[2] <= gapStart)
+				.reduce((max, run) => Math.max(max, run.box[2]), Number.NEGATIVE_INFINITY)
+			const rightStart = line
+				.filter((run) => run.box[0] >= gapEnd)
+				.reduce((min, run) => Math.min(min, run.box[0]), Number.POSITIVE_INFINITY)
+			return Math.max(best, rightStart - leftEnd)
+		}, 0)
+		return maxGap >= 0.8 * regionEm
+	})
+	const slotCount = gutters.length + 1
+	if (slotCount < 3) return undefined
+	const grid = lineGroups
+		.map((line) => {
+			const slots = Array.from({ length: slotCount }, (): PDFTextRun[] => [])
+			const lineTop = line.reduce((min, run) => Math.min(min, run.box[1]), Number.POSITIVE_INFINITY)
+			const lineBottom = line.reduce(
+				(max, run) => Math.max(max, run.box[3]),
+				Number.NEGATIVE_INFINITY,
+			)
+			for (const run of line) {
+				const slot = gutters.filter(([, gapEnd]) => gapEnd <= run.box[0]).length
+				slots[slot]?.push(run)
+			}
+			return slots.map((cellRuns) => {
+				if (cellRuns.length === 0) return ''
+				const cellSpaces = spaceRuns.filter((sp) => {
+					const cy = (sp.box[1] + sp.box[3]) * 0.5
+					return cy >= lineTop && cy <= lineBottom
+				})
+				const joined = cellRuns
+					.map((run, index) => {
+						if (index === 0) return run.text
+						const before = cellRuns[index - 1]
+						if (before === undefined) return run.text
+						const threshold = layout.word * Math.max(run.size, before.size) + (before.tracking ?? 0)
+						const hasSpaceBetween = cellSpaces.some(
+							(gapRun) => gapRun.box[0] >= before.box[2] - 0.5 && gapRun.box[2] <= run.box[0] + 0.5,
+						)
+						return hasSpaceBetween || run.box[0] - before.box[2] > threshold
+							? ` ${run.text}`
+							: run.text
+					})
+					.join('')
+				return normalizePDFText(joined)
+			})
+		})
+		.filter((row) => row.some((cell) => cell !== ''))
+	if (grid.length < 3) return undefined
+	const header = grid[0]
+	if (header === undefined || !header.every((cell) => cell !== '')) return undefined
+	const multiCellRows = grid.filter((row) => row.filter((c) => c !== '').length >= 2).length
+	if (multiCellRows * 2 < grid.length) return undefined
+	const nonEmpty = grid.reduce((sum, row) => sum + row.filter((c) => c !== '').length, 0)
+	if (nonEmpty * 2 < grid.length * slotCount) return undefined
+	const leaderPattern = /(?:\.\s*){4,}|_{4,}|-{5,}/u
+	const leaderRows = grid.filter((row) => row.some((cell) => leaderPattern.test(cell))).length
+	if (leaderRows >= 0.4 * grid.length) return undefined
+	return grid
+}
+
+/**
+ * Resolves soft hyphens (`\u00AD`) and optional ASCII line-wrap hyphens across visual lines.
+ *
+ * @param lines - Normalized visual lines in top-to-bottom order
+ * @param dehyphenated - Join ASCII `-` line wraps before lowercase continuations when `true`. Default: `false`
+ * @returns Lines with wrapped hyphenations joined
+ *
+ * @example
+ * ```ts
+ * joinPDFTextLines(['exam\u00AD', 'ple']) // ['example']
+ * ```
+ */
+export function joinPDFTextLines(
+	lines: readonly string[],
+	dehyphenated = false,
+): readonly string[] {
+	const out: string[] = []
+	for (const rawLine of lines) {
+		const trimmedRight = rawLine.replace(/ +$/u, '')
+		const prev = out.at(-1)
+		if (prev !== undefined) {
+			const prevTrimmed = prev.replace(/ +$/u, '')
+			const nextStart = rawLine.trimStart()
+			if (nextStart !== '' && prevTrimmed.endsWith('\u00AD') && /^[\p{L}\p{N}]/u.test(nextStart)) {
+				out[out.length - 1] = `${prevTrimmed.slice(0, -1)}${trimmedRight.trimStart()}`
+				continue
+			}
+			if (dehyphenated && /\p{L}{2}-$/u.test(prevTrimmed) && /^\p{Ll}/u.test(nextStart)) {
+				out[out.length - 1] = `${prevTrimmed.slice(0, -1)}${trimmedRight.trimStart()}`
+				continue
+			}
+		}
+		out.push(trimmedRight)
+	}
+	return out.map((line) => line.replace(/\u00AD/gu, '-'))
+}
+
+/**
+ * Escapes Markdown syntax delimiters and block prefixes in extracted prose while preserving list bullets.
+ *
+ * @param text - Normalized line text
+ * @returns Escaped Markdown text
+ *
+ * @example
+ * ```ts
+ * escapePDFMarkdown('a | b') // 'a \\| b'
+ * ```
+ */
+export function escapePDFMarkdown(text: string): string {
+	const trimmed = text.trim()
+	const thematicDash = /^[ \t]*-(?:[ \t]*-){2,}[ \t]*$/u.exec(text)
+	const bullet = /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)(.*)$/u.exec(text)
+	const setext = /^(?:-+|=+)$/u.test(trimmed) ? /^([ \t]*)([-=])(.*)$/u.exec(text) : null
+	const fence = /^([ \t]*)(~)(~~.*)$/u.exec(text)
+	const headingOrQuote = /^([ \t]{0,3})([#>])(.*)$/u.exec(text)
+	const dashLead = thematicDash !== null ? /^([ \t]*)(-)(.*)$/u.exec(text) : null
+	const parts =
+		setext !== null
+			? { prefix: `${setext[1] ?? ''}\\${setext[2] ?? ''}`, body: setext[3] ?? '' }
+			: dashLead !== null
+				? { prefix: `${dashLead[1] ?? ''}\\${dashLead[2] ?? ''}`, body: dashLead[3] ?? '' }
+				: bullet !== null
+					? { prefix: bullet[1] ?? '', body: bullet[2] ?? '' }
+					: fence !== null
+						? { prefix: `${fence[1] ?? ''}\\${fence[2] ?? ''}`, body: fence[3] ?? '' }
+						: headingOrQuote !== null
+							? {
+									prefix: `${headingOrQuote[1] ?? ''}\\${headingOrQuote[2] ?? ''}`,
+									body: headingOrQuote[3] ?? '',
+								}
+							: { prefix: '', body: text }
+	return `${parts.prefix}${parts.body.replace(/\\/gu, '\\\\').replace(/([|`*_[<\]])/gu, '\\$1')}`
+}
+
+/**
+ * Renders a text page as GFM-compatible Markdown, emitting table blocks as pipe tables.
+ *
+ * @param page - Extracted text page
+ * @param options - Optional Markdown rendering options
+ * @returns The rendered Markdown text, empty when the page holds no non-empty block
+ * @throws {@link PDFError} With `FORMAT` when `options` is invalid
+ *
+ * @example
+ * ```ts
+ * renderPDFMarkdown({ index: 0, width: 612, height: 792, blocks: [{ box: [0, 0, 1, 1], lines: ['Invoice'] }], glyphs: 7, unmapped: 0 }) // 'Invoice'
+ * ```
+ */
+export function renderPDFMarkdown(page: PDFTextPage, options?: PDFMarkdownOptions): string {
+	if (options !== undefined && !isRecord(options)) {
+		throw new PDFError('PDF Markdown rendering options require a record when provided.', {
+			code: 'FORMAT',
+			context: { received: describePDFReceivedValue(options) },
+		})
+	}
+	const rawDehyphenated: unknown = options === undefined ? undefined : options.dehyphenated
+	if (rawDehyphenated !== undefined && !isBoolean(rawDehyphenated)) {
+		throw new PDFError('PDF Markdown rendering options require a boolean dehyphenated setting.', {
+			code: 'FORMAT',
+			context: { received: describePDFReceivedValue(options) },
+		})
+	}
+	const dehyphenated = rawDehyphenated === true
+	return page.blocks
+		.map((block) => {
+			if (block.rows !== undefined && block.rows.length >= 2) {
+				const formatted = block.rows
+					.map((row) =>
+						row.map((cell) => {
+							const split = cell.split('\n').map(normalizePDFText)
+							const joined = joinPDFTextLines(split, dehyphenated).filter((line) => line !== '')
+							if (joined.length === 0) return ''
+							const combined = joined.slice(1).reduce((acc, nextRaw) => {
+								const next = nextRaw.trimStart()
+								if (next === '') return acc
+								if (/\S-$/u.test(acc) && /^[\p{L}\p{N}]/u.test(next)) return `${acc}${next}`
+								return `${acc} ${next}`
+							}, joined[0] ?? '')
+							return escapePDFMarkdown(combined.replace(/\s+/gu, ' ').trim())
+						}),
+					)
+					.filter((row) => row.some((cell) => cell !== ''))
+				const header = formatted[0]
+				if (header !== undefined && formatted.length >= 2) {
+					const headerLine = `| ${header.join(' | ')} |`
+					const delimLine = `| ${header.map(() => '---').join(' | ')} |`
+					const bodyLines = formatted.slice(1).map((row) => `| ${row.join(' | ')} |`)
+					return [headerLine, delimLine, ...bodyLines].join('\n')
+				}
+			}
+			const normalized = block.lines.map(normalizePDFText)
+			const joined = joinPDFTextLines(normalized, dehyphenated).filter((line) => line !== '')
+			return joined
+				.map((line, index) => {
+					const bounded = index === 0 ? line.replace(/^ {4,}/u, '   ') : line
+					return escapePDFMarkdown(bounded)
+				})
+				.join('\n')
+		})
 		.filter((block) => block !== '')
 		.join('\n\n')
 }
@@ -4050,8 +5517,25 @@ export function computePDFPageAnalysis(
 		return inX && inY ? [mark] : []
 	})
 	const images = marks.flatMap((mark) => (mark.category === 'image' ? [mark.box] : []))
+	const edges: PDFBox[] = []
+	for (const mark of marks) {
+		if (mark.category !== 'path' || mark.edges === undefined) continue
+		for (const edge of mark.edges) {
+			if (edges.length >= PDF_PAGE_EDGE_LIMIT) break
+			if (edge[2] < 0 || edge[0] > width || edge[3] < 0 || edge[1] > height) continue
+			const x0 = Math.max(0, Math.min(width, edge[0]))
+			const y0 = Math.max(0, Math.min(height, edge[1]))
+			const x1 = Math.max(0, Math.min(width, edge[2]))
+			const y1 = Math.max(0, Math.min(height, edge[3]))
+			const w = x1 - x0
+			const h = y1 - y0
+			if ((h <= 4 && w >= 4) || (w <= 4 && h >= 4)) edges.push([x0, y0, x1, y1])
+		}
+		if (edges.length >= PDF_PAGE_EDGE_LIMIT) break
+	}
 	return {
 		runs: glyphs.filter((glyph) => glyph.mapped).map((glyph) => glyph.run),
+		...(edges.length > 0 ? { edges } : {}),
 		profile: {
 			glyphs: glyphs.length,
 			unmapped: glyphs.filter((glyph) => !glyph.mapped).length,
