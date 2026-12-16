@@ -1630,4 +1630,443 @@ describe('PDFPageRenderer', () => {
 		expect(Array.from(rendered.pixels.subarray(0, 3))).toStrictEqual([255, 25, 51])
 		expect(Array.from(rendered.pixels.subarray(3 * 3, 4 * 3))).toStrictEqual([255, 25, 51])
 	})
+
+	it('decodes progressive 4-channel CMYK and YCCK JPEGs and honors APP14 polarity, /Decode, /Mask, /Matte, and LIMIT mapping', async () => {
+		const qTable = new Uint8Array(64).fill(8)
+		const dhtDC = Uint8Array.of(
+			0xff,
+			0xc4,
+			0x00,
+			0x15,
+			0x00,
+			2,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			8,
+		)
+		const dhtAC = Uint8Array.of(
+			0xff,
+			0xc4,
+			0x00,
+			0x14,
+			0x10,
+			1,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+		)
+		const sof2Four = Uint8Array.of(
+			0xff,
+			0xc2,
+			0x00,
+			0x14,
+			8,
+			0,
+			8,
+			0,
+			8,
+			4,
+			1,
+			0x11,
+			0,
+			2,
+			0x11,
+			0,
+			3,
+			0x11,
+			0,
+			4,
+			0x11,
+			0,
+		)
+		const sosDcFour = Uint8Array.of(0xff, 0xda, 0x00, 0x0e, 4, 1, 0, 2, 0, 3, 0, 4, 0, 0, 0, 0)
+		const acScansFour = joinPDFBytes(
+			[1, 2, 3, 4].map((comp) =>
+				Uint8Array.of(0xff, 0xda, 0x00, 0x08, 1, comp, 0x00, 1, 63, 0, 0x00),
+			),
+		)
+		// Progressive SOF2 CMYK [0, 255, 255, 255] with APP14 transform=0 and without APP14.
+		const dcCyan = Uint8Array.of(0xbf, 0xe0, 0x30, 0x18, 0x00)
+		const progCmykAdobe0 = joinPDFBytes([
+			Uint8Array.of(
+				0xff,
+				0xd8,
+				0xff,
+				0xee,
+				0x00,
+				0x0e,
+				65,
+				100,
+				111,
+				98,
+				101,
+				0,
+				0,
+				100,
+				0,
+				0,
+				0,
+				0,
+			),
+			Uint8Array.of(0xff, 0xdb, 0x00, 0x43, 0x00),
+			qTable,
+			dhtDC,
+			dhtAC,
+			sof2Four,
+			sosDcFour,
+			dcCyan,
+			acScansFour,
+			Uint8Array.of(0xff, 0xd9),
+		])
+		const progCmykBare = joinPDFBytes([
+			Uint8Array.of(0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00),
+			qTable,
+			dhtDC,
+			dhtAC,
+			sof2Four,
+			sosDcFour,
+			dcCyan,
+			acScansFour,
+			Uint8Array.of(0xff, 0xd9),
+		])
+		// Progressive SOF2 YCCK [128, 0, 255, 255] with APP14 transform=2.
+		const progYcck = joinPDFBytes([
+			Uint8Array.of(
+				0xff,
+				0xd8,
+				0xff,
+				0xee,
+				0x00,
+				0x0e,
+				65,
+				100,
+				111,
+				98,
+				101,
+				0,
+				0,
+				100,
+				0,
+				0,
+				0,
+				2,
+			),
+			Uint8Array.of(0xff, 0xdb, 0x00, 0x43, 0x00),
+			qTable,
+			dhtDC,
+			dhtAC,
+			sof2Four,
+			sosDcFour,
+			Uint8Array.of(0x5f, 0xf0, 0x18, 0x00),
+			acScansFour,
+			Uint8Array.of(0xff, 0xd9),
+		])
+
+		const baseCyan0 = buildSolidBaselineJPEG([0, 255, 255, 255], 0)
+		const baseCyan1 = buildSolidBaselineJPEG([0, 255, 255, 255], 1)
+		const baseCyanBare = buildSolidBaselineJPEG([0, 255, 255, 255])
+		const baseYcck = buildSolidBaselineJPEG([128, 0, 255, 255], 2)
+		const baseHalfCyan0 = buildSolidBaselineJPEG([128, 255, 255, 255], 0)
+		const smaskHalf = new Uint8Array(64).fill(128)
+
+		const pageCount = 15
+		const cmykPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{
+					id: 2,
+					body: encodeASCIIBytes(
+						`<< /Type /Pages /Kids [${Array.from({ length: pageCount }, (_, i) => `${10 + i * 3} 0 R`).join(' ')}] /Count ${pageCount} >>`,
+					),
+				},
+				// 0: Progressive CMYK APP14=0 with /Decode [1 0 ...] -> Cyan [0, 255, 255]
+				{
+					id: 10,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 11 0 R >> >> /Contents 12 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					11,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0]',
+					progCmykAdobe0,
+				),
+				buildPDFStreamObject(12, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 1: Progressive CMYK APP14=0 with omitted /Decode -> Cyan [0, 255, 255]
+				{
+					id: 13,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 14 0 R >> >> /Contents 15 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					14,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode',
+					progCmykAdobe0,
+				),
+				buildPDFStreamObject(15, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 2: Progressive YCCK APP14=2 with /Decode [1 0 ...] -> [0, ~174, 255]
+				{
+					id: 16,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 17 0 R >> >> /Contents 18 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					17,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0]',
+					progYcck,
+				),
+				buildPDFStreamObject(18, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 3: Progressive YCCK APP14=2 with omitted /Decode -> matches page 2
+				{
+					id: 19,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 20 0 R >> >> /Contents 21 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					20,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode',
+					progYcck,
+				),
+				buildPDFStreamObject(21, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 4: Progressive CMYK bare (no APP14) with /Decode [1 0 ...] -> Cyan [0, 255, 255]
+				{
+					id: 22,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 23 0 R >> >> /Contents 24 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					23,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0]',
+					progCmykBare,
+				),
+				buildPDFStreamObject(24, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 5: Progressive CMYK bare (no APP14) with omitted /Decode -> Black [0, 0, 0]
+				{
+					id: 25,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 26 0 R >> >> /Contents 27 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					26,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode',
+					progCmykBare,
+				),
+				buildPDFStreamObject(27, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 6: Baseline CMYK APP14=0 with /Decode [1 0 ...] -> Cyan [0, 255, 255]
+				{
+					id: 28,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 29 0 R >> >> /Contents 30 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					29,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0]',
+					baseCyan0,
+				),
+				buildPDFStreamObject(30, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 7: Baseline CMYK APP14=0 with /Decode [1 0 ...] + /Mask on raw [0, 255, 255, 255] -> White [255, 255, 255]
+				{
+					id: 31,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 32 0 R >> >> /Contents 33 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					32,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0] /Mask [0 0 250 255 250 255 250 255]',
+					baseCyan0,
+				),
+				buildPDFStreamObject(33, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 8: Baseline CMYK APP14=1 with /Decode [1 0 ...] -> Cyan [0, 255, 255]
+				{
+					id: 34,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 35 0 R >> >> /Contents 36 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					35,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0]',
+					baseCyan1,
+				),
+				buildPDFStreamObject(36, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 9: Baseline CMYK APP14=1 with omitted /Decode -> Black [0, 0, 0]
+				{
+					id: 37,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 38 0 R >> >> /Contents 39 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					38,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode',
+					baseCyan1,
+				),
+				buildPDFStreamObject(39, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 10: Baseline YCCK APP14=2 with /Decode [1 0 ...] -> matches progressive YCCK
+				{
+					id: 40,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 41 0 R >> >> /Contents 42 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					41,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0]',
+					baseYcck,
+				),
+				buildPDFStreamObject(42, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 11: Baseline CMYK bare (no APP14) with /Decode [1 0 ...] + /Mask -> White [255, 255, 255]
+				{
+					id: 43,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 44 0 R >> >> /Contents 45 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					44,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0] /Mask [0 0 250 255 250 255 250 255]',
+					baseCyanBare,
+				),
+				buildPDFStreamObject(45, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 12: Baseline CMYK APP14=0 [0, 255, 255, 0] with explicit /Decode [0 1 ...] (overrides inverted default) -> Red [255, 0, 0]
+				{
+					id: 46,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 47 0 R >> >> /Contents 48 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					47,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [0 1 0 1 0 1 0 1]',
+					buildSolidBaselineJPEG([0, 255, 255, 0], 0),
+				),
+				buildPDFStreamObject(48, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 13: Baseline CMYK APP14=0 with /Decode [1 0 ...] + /SMask + /Matte [1 0 0 0] -> un-premultiplies to White [255, 255, 255]
+				{
+					id: 49,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 50 0 R >> >> /Contents 51 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					50,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0] /SMask 60 0 R',
+					baseHalfCyan0,
+				),
+				buildPDFStreamObject(51, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				// 14: Baseline CMYK bare (no APP14) with omitted /Decode -> Black [0, 0, 0]
+				{
+					id: 52,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 53 0 R >> >> /Contents 54 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					53,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode',
+					baseCyanBare,
+				),
+				buildPDFStreamObject(54, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+				buildPDFStreamObject(
+					60,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 /Matte [1 0 0 0]',
+					smaskHalf,
+				),
+			],
+			1,
+		)
+		const doc = await createPDFDocument(cmykPdf)
+		const renderedPages = await Promise.all(
+			Array.from(
+				{ length: pageCount },
+				async (_, index) =>
+					(await createPDFPageRenderer(await doc.page(index), { width: 8, height: 8 }).render())
+						.pixels,
+			),
+		)
+
+		expect(renderedPages[0]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(0, 255, 255))
+		expect(renderedPages[1]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(0, 255, 255))
+		expect(renderedPages[6]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(0, 255, 255))
+		expect(renderedPages[0]).toStrictEqual(renderedPages[6])
+		expect(renderedPages[1]).toStrictEqual(renderedPages[6])
+		expect(renderedPages[2]?.[0]).toBe(0)
+		expect(renderedPages[2]?.[1]).toBeGreaterThanOrEqual(170)
+		expect(renderedPages[2]?.[1]).toBeLessThanOrEqual(178)
+		expect(renderedPages[2]?.[2]).toBe(255)
+		expect(renderedPages[2]).toStrictEqual(renderedPages[10])
+		expect(renderedPages[3]).toStrictEqual(renderedPages[10])
+		expect(renderedPages[4]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(0, 255, 255))
+		expect(renderedPages[5]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(0, 0, 0))
+		expect(renderedPages[7]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(255, 255, 255))
+		expect(renderedPages[8]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(0, 255, 255))
+		expect(renderedPages[9]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(0, 0, 0))
+		expect(renderedPages[11]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(255, 255, 255))
+		expect(renderedPages[12]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(255, 0, 0))
+		expect(renderedPages[13]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(255, 255, 255))
+		expect(renderedPages[14]?.subarray(0, 3)).toStrictEqual(Uint8Array.of(0, 0, 0))
+
+		// 4-channel raster() byte cap refusal maps ImageError(LIMIT) -> PDFError(LIMIT) where 3-channel fits.
+		const sof24x24 = buildSyntheticJPEGFrame(24, 24, 4)
+		const limitPdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im 4 0 R >> >> /Contents 5 0 R >>',
+					),
+				},
+				buildPDFStreamObject(
+					4,
+					'/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode',
+					sof24x24,
+				),
+				buildPDFStreamObject(5, '', encodeASCIIBytes('q 8 0 0 8 0 0 cm /Im Do Q')),
+			],
+			1,
+		)
+		const tightDoc = await createPDFDocument(limitPdf, { limits: { stream: { bytes: 2048 } } })
+		const tightPage = await tightDoc.page(0)
+		await expect(
+			createPDFPageRenderer(tightPage, { width: 8, height: 8 }).render(),
+		).rejects.toMatchObject({
+			code: 'LIMIT',
+		})
+	})
 })

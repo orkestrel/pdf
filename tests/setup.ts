@@ -922,7 +922,7 @@ export function buildSolidBaselineJPEG(
 			bits.push(0)
 		} else {
 			bits.push(1)
-			const mag = diff > 0 ? diff : diff + 255
+			const mag = diff > 0 ? Math.max(128, diff) : diff + 255
 			for (let b = 7; b >= 0; b -= 1) bits.push((mag >>> b) & 1)
 		}
 		bits.push(0) // AC EOB
