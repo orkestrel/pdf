@@ -35,11 +35,16 @@ import {
  * ```
  */
 export class PDFFontProgram implements PDFFontProgramInterface {
+	static readonly #GLYPH_NAMES: ReadonlyMap<number, string> = new Map(
+		[...PDF_GLYPH_UNICODES].map(([name, code]) => [code, name] as const),
+	)
+	static readonly #STANDARD_NAMES: ReadonlyMap<number, string> = new Map(
+		PDF_STANDARD_ENCODING_NAMES,
+	)
+
 	readonly #trueType: PDFTrueTypeFont | undefined
 	readonly #cff: PDFCFFFont | undefined
 	readonly #type1: PDFType1Font | undefined
-	readonly #glyphNames: ReadonlyMap<number, string>
-	readonly #standardNames: ReadonlyMap<number, string> = new Map(PDF_STANDARD_ENCODING_NAMES)
 
 	/**
 	 * Creates a font program over decoded `/FontFile`, `/FontFile2`, or `/FontFile3` bytes.
@@ -48,7 +53,6 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 	 * @throws {@link PDFError} With `UNSUPPORTED` when no font parser accepts the bytes
 	 */
 	constructor(bytes: Uint8Array) {
-		this.#glyphNames = new Map([...PDF_GLYPH_UNICODES].map(([name, code]) => [code, name] as const))
 		const tag = decodeLatin1(bytes.subarray(0, 4))
 		const sfnt = tag === '\u0000\u0001\u0000\u0000' || tag === 'true' || tag === 'OTTO'
 		const type1 = bytes[0] === 0x80 || tag.startsWith('%!')
@@ -102,8 +106,8 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 		const name =
 			font.encoding.names.get(code) ??
 			type1.encoding.get(code) ??
-			this.#glyphNames.get(font.encoding.unicodes.get(code) ?? code) ??
-			this.#standardNames.get(code) ??
+			PDFFontProgram.#GLYPH_NAMES.get(font.encoding.unicodes.get(code) ?? code) ??
+			PDFFontProgram.#STANDARD_NAMES.get(code) ??
 			'.notdef'
 		return this.#extractType1Outline(type1, name)
 	}
@@ -666,7 +670,7 @@ export class PDFFontProgram implements PDFFontProgramInterface {
 		if (font.composite) return resolvePDFCIDGlyphId(font, code)
 		const name =
 			font.encoding.names.get(code) ??
-			this.#glyphNames.get(font.encoding.unicodes.get(code) ?? code)
+			PDFFontProgram.#GLYPH_NAMES.get(font.encoding.unicodes.get(code) ?? code)
 		if (name !== undefined && cff.gids.name.has(name)) {
 			return cff.gids.name.get(name) ?? 0
 		}
