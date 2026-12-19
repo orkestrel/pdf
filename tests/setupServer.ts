@@ -135,3 +135,53 @@ export function wrapShortReadHandle(
 		},
 	})
 }
+
+export interface FileHandleHooks {
+	readonly beforeRead?: (position: number, callIndex: number) => void | Promise<void>
+	readonly afterRead?: (position: number, callIndex: number) => void | Promise<void>
+	readonly beforeClose?: () => void | Promise<void>
+}
+
+function createHookedReader(
+	target: PDFFileHandleInterface,
+	hooks: FileHandleHooks,
+	counter: { reads: number },
+) {
+	return async (
+		buffer: NodeJS.ArrayBufferView,
+		offset?: number | null,
+		length?: number | null,
+		position?: number | null,
+	) => {
+		counter.reads += 1
+		const callIndex = counter.reads
+		const pos = typeof position === 'number' ? position : 0
+		await hooks.beforeRead?.(pos, callIndex)
+		const result = await target.read(buffer, offset, length, position)
+		await hooks.afterRead?.(pos, callIndex)
+		return result
+	}
+}
+
+function createHookedCloser(target: PDFFileHandleInterface, hooks: FileHandleHooks) {
+	return async () => {
+		await hooks.beforeClose?.()
+		return target.close()
+	}
+}
+
+export function createHookedFileHandle(
+	handle: PDFFileHandleInterface,
+	hooks: FileHandleHooks,
+): PDFFileHandleInterface {
+	const counter = { reads: 0 }
+	const read = createHookedReader(handle, hooks, counter)
+	const close = createHookedCloser(handle, hooks)
+	return new Proxy(handle, {
+		get(target, property, receiver): unknown {
+			if (property === 'read') return read
+			if (property === 'close') return close
+			return Reflect.get(target, property, receiver)
+		},
+	})
+}

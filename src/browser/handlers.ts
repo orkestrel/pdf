@@ -113,6 +113,7 @@ export function servePDFWebWorker(port?: WebWorkerPort): void {
 								}),
 							)
 						: jobSource.bytes
+				checkPDFSignal(signal, 'The browser PDF job')
 				const blobKeyPrefix =
 					jobSource.via === 'blob'
 						? `blob:${jobSource.blob.size}:${jobSource.blob.type}:${'name' in jobSource.blob && typeof jobSource.blob.name === 'string' ? jobSource.blob.name : ''}:${'lastModified' in jobSource.blob && typeof jobSource.blob.lastModified === 'number' ? jobSource.blob.lastModified : ''}:${jobSource.piece ?? PDF_PIECE_LIMIT}`

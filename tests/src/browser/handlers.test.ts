@@ -11,6 +11,7 @@ import {
 	buildSimpleBlankPDF,
 	encodeASCIIBytes,
 } from '../../setup.js'
+import { createInMemoryWorkerPortPair } from '../../setupBrowser.js'
 
 describe('executePDFWebJob', () => {
 	const bytes = buildSimpleBlankPDF()
@@ -358,5 +359,43 @@ describe('servePDFWebWorker', () => {
 			channel.port1.close()
 			channel.port2.close()
 		}
+	})
+
+	it('stops before keying or hashing a Blob when aborted mid-arrayBuffer', async () => {
+		const { client, server } = createInMemoryWorkerPortPair()
+		servePDFWebWorker(server)
+		const pdfBytes = buildSimpleBlankPDF()
+		const blob = new Blob([pdfBytes], { type: 'application/pdf' })
+		const stats = { typeReads: 0 }
+		Object.defineProperty(blob, 'type', {
+			get() {
+				stats.typeReads += 1
+				return 'application/pdf'
+			},
+		})
+		Object.defineProperty(blob, 'arrayBuffer', {
+			value: async () => {
+				client.postMessage({ id: 'abort-blob-1', command: 'abort' })
+				await new Promise((resolve) => setTimeout(resolve, 0))
+				return pdfBytes.slice().buffer
+			},
+		})
+		const replyPromise = waitForEvent<readonly [MessageEvent]>(
+			(listener) => {
+				client.addEventListener('message', listener)
+				return () => client.removeEventListener('message', listener)
+			},
+			'the aborted blob reply',
+			{ budget: 10_000 },
+		)
+		client.postMessage({
+			id: 'abort-blob-1',
+			job: 'job-abort-blob-1',
+			command: 'run',
+			input: { operation: 'count', source: { via: 'blob', blob } },
+		})
+		const [event] = await replyPromise
+		expect(event.data).toMatchObject({ id: 'abort-blob-1', ok: false })
+		expect(stats.typeReads).toBe(0)
 	})
 })

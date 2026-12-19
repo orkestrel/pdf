@@ -79,9 +79,7 @@ export class PDFFileSource implements PDFFileSourceInterface {
 		length: number,
 		signal?: AbortSignal,
 	): Promise<Uint8Array<ArrayBuffer>> {
-		if (this.#destroyed) {
-			throw new PDFError('Cannot read from a destroyed PDF file source.', { code: 'STATE' })
-		}
+		this.#assertAlive()
 		checkPDFRead(offset, length, this.#size)
 		checkPDFSignal(signal, 'The read')
 		if (length === 0) return new Uint8Array(0)
@@ -91,6 +89,7 @@ export class PDFFileSource implements PDFFileSourceInterface {
 			checkPDFSignal(signal, 'The read')
 			await this.#fillPiece(out, first - offset, first, size, signal)
 		}
+		this.#assertAlive()
 		checkPDFSignal(signal, 'The read')
 		return out
 	}
@@ -144,6 +143,7 @@ export class PDFFileSource implements PDFFileSourceInterface {
 		const size = Math.min(this.#blockSize, this.#size - start)
 		const block = new Uint8Array(size)
 		await this.#fillPiece(block, 0, start, size, signal)
+		this.#assertAlive()
 		if (this.#blocks.size >= 16) {
 			const oldest = this.#blocks.keys().next().value
 			if (oldest !== undefined) this.#blocks.delete(oldest)
@@ -162,6 +162,7 @@ export class PDFFileSource implements PDFFileSourceInterface {
 	): Promise<void> {
 		let filled = 0
 		for (let step = 0; step < size && filled < size; step += 1) {
+			this.#assertAlive()
 			checkPDFSignal(signal, 'The read')
 			const result = await this.#handle
 				.read(out, target + filled, size - filled, position + filled)
@@ -175,6 +176,13 @@ export class PDFFileSource implements PDFFileSourceInterface {
 				)
 			}
 			filled += result.bytesRead
+		}
+	}
+
+	// Refuses reads on a handle that destroy() has already closed or begun closing.
+	#assertAlive(): void {
+		if (this.#destroyed) {
+			throw new PDFError('Cannot read from a destroyed PDF file source.', { code: 'STATE' })
 		}
 	}
 }

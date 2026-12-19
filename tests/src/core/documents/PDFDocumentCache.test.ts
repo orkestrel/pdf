@@ -262,4 +262,80 @@ describe('PDFDocumentCache', () => {
 		await shared[1].release()
 		expect(destroyedNext).toEqual([1])
 	})
+
+	it('prevents waiter stampede when three callers contend on a failing opener', async () => {
+		const doc = await createPDFDocument(pdfBytes)
+		const cache = new PDFDocumentCache(4)
+		const opened: number[] = []
+		const gate1 = Promise.withResolvers<void>()
+		const gate2 = Promise.withResolvers<void>()
+		const open1Started = Promise.withResolvers<void>()
+		const open2Started = Promise.withResolvers<void>()
+
+		const c1 = cache.acquire('stampede', {
+			open: async () => {
+				opened.push(1)
+				open1Started.resolve()
+				await gate1.promise
+				return { document: doc }
+			},
+		})
+		await open1Started.promise
+		const c2 = cache.acquire('stampede', {
+			open: async () => {
+				opened.push(2)
+				open2Started.resolve()
+				await gate2.promise
+				return { document: doc }
+			},
+		})
+		const c3 = cache.acquire('stampede', {
+			open: async () => {
+				opened.push(3)
+				return { document: doc }
+			},
+		})
+
+		gate1.reject(new Error('first opener failed'))
+		await open2Started.promise
+		gate2.resolve()
+		const results = await Promise.allSettled([c1, c2, c3])
+
+		expect(results[0]?.status).toBe('rejected')
+		expect(results[1]?.status).toBe('fulfilled')
+		expect(results[2]?.status).toBe('fulfilled')
+		expect(opened).toEqual([1, 2])
+		await cache.destroy()
+	})
+
+	it('skips inserting an entry whose path was evicted while open was pending', async () => {
+		const doc = await createPDFDocument(pdfBytes)
+		const cache = new PDFDocumentCache(4)
+		const destroyed: string[] = []
+		const openStarted = Promise.withResolvers<void>()
+		const openGate = Promise.withResolvers<void>()
+
+		const pending = cache.acquire('race', {
+			open: async () => {
+				openStarted.resolve()
+				await openGate.promise
+				return {
+					document: doc,
+					path: '/tmp/race.pdf',
+					destroy: async () => {
+						destroyed.push('race')
+					},
+				}
+			},
+		})
+		await openStarted.promise
+		await cache.evict('/tmp/race.pdf')
+		openGate.resolve()
+		const lease = await pending
+
+		expect(cache.size).toBe(0)
+		expect(destroyed).toEqual([])
+		await lease.release()
+		expect(destroyed).toEqual(['race'])
+	})
 })

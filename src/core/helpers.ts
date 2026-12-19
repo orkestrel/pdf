@@ -360,15 +360,16 @@ export async function readPDFResponseBytes(
 	response: Response,
 	signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
-	try {
-		return new Uint8Array(await response.arrayBuffer())
-	} catch (error) {
+	checkPDFSignal(signal, 'The read')
+	const buffer = await response.arrayBuffer().catch((error: unknown) => {
 		throw buildPDFSourceError(
 			error,
 			`The body of ${quotePDFFaultText(response.url)} could not be read.`,
 			signal,
 		)
-	}
+	})
+	checkPDFSignal(signal, 'The read')
+	return new Uint8Array(buffer)
 }
 
 /**

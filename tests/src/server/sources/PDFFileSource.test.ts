@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
 	buildLargeMultiPagePDF,
+	createHookedFileHandle,
 	startRangeFixtureServer,
 	wrapShortReadHandle,
 } from '../../../setupServer.js'
@@ -99,6 +100,54 @@ describe('PDFFileSource', () => {
 			const slice = await source.read(100, 64)
 			expect(slice).toStrictEqual(payload.slice(100, 164))
 			expect(readCalls.length).toBe(callsAfterFirst)
+		} finally {
+			await source.destroy()
+			scratch.destroy()
+		}
+	})
+
+	it('rejects a single-block read with STATE and skips caching when destroyed mid-read', async () => {
+		const scratch = createScratch({ prefix: 'pdf-destroy-block-' })
+		const filePath = join(scratch.path, 'block.bin')
+		const payload = Uint8Array.from({ length: 64 }, (_, i) => i)
+		writeFileSync(filePath, payload)
+		const handle = await open(filePath, 'r')
+		const holder: { source?: PDFFileSource } = {}
+		const hooked = createHookedFileHandle(handle, {
+			afterRead: async () => {
+				await holder.source?.destroy()
+			},
+		})
+		const source = new PDFFileSource(hooked, { size: payload.length, piece: 16 })
+		holder.source = source
+		try {
+			await expect(source.read(0, 4)).rejects.toMatchObject({ code: 'STATE' })
+			expect(source.destroyed).toBe(true)
+		} finally {
+			await source.destroy()
+			scratch.destroy()
+		}
+	})
+
+	it('stops multi-piece reads with STATE before issuing another handle read after destroy', async () => {
+		const scratch = createScratch({ prefix: 'pdf-destroy-piece-' })
+		const filePath = join(scratch.path, 'pieces.bin')
+		const payload = Uint8Array.from({ length: 64 }, (_, i) => i)
+		writeFileSync(filePath, payload)
+		const handle = await open(filePath, 'r')
+		const holder: { source?: PDFFileSource; calls: number } = { calls: 0 }
+		const hooked = createHookedFileHandle(handle, {
+			afterRead: async (_position, callIndex) => {
+				holder.calls = callIndex
+				await holder.source?.destroy()
+			},
+		})
+		const source = new PDFFileSource(hooked, { size: payload.length, piece: 4 })
+		holder.source = source
+		try {
+			await expect(source.read(0, 8)).rejects.toMatchObject({ code: 'STATE' })
+			expect(holder.calls).toBe(1)
+			expect(source.destroyed).toBe(true)
 		} finally {
 			await source.destroy()
 			scratch.destroy()

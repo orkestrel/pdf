@@ -75,4 +75,28 @@ describe('PDFHTTPSource', () => {
 		await source.read(0, 4)
 		expect(seen).toStrictEqual(['Bearer one'])
 	})
+
+	it('rejects with ABORT when signal aborts before response.arrayBuffer resolves', async () => {
+		const controller = new AbortController()
+		const payload = new Uint8Array([37, 80, 68, 70])
+		const source = new PDFHTTPSource('https://example.com/abort-body.pdf', {
+			size: payload.length,
+			fetch: async () => {
+				const response = new Response(payload, {
+					status: 206,
+					headers: { 'content-range': `bytes 0-${payload.length - 1}/${payload.length}` },
+				})
+				Object.defineProperty(response, 'arrayBuffer', {
+					value: async () => {
+						controller.abort(new Error('aborted mid-body'))
+						return payload.slice().buffer
+					},
+				})
+				return response
+			},
+		})
+		await expect(source.read(0, payload.length, controller.signal)).rejects.toMatchObject({
+			code: 'ABORT',
+		})
+	})
 })

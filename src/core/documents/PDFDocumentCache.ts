@@ -32,6 +32,8 @@ export class PDFDocumentCache implements PDFDocumentCacheInterface {
 	readonly #pending = new Map<string, Promise<PDFDocumentCacheLease>>()
 	readonly #leases = new WeakMap<PDFDocumentCacheSlot, Set<symbol>>()
 	readonly #retired = new WeakSet<PDFDocumentCacheSlot>()
+	readonly #evictedPathEpoch = new Map<string, number>()
+	#evictionEpoch = 0
 	#destroyed = false
 
 	/**
@@ -90,12 +92,15 @@ export class PDFDocumentCache implements PDFDocumentCacheInterface {
 			}
 		}
 
-		const inflight = this.#pending.get(key)
-		if (inflight !== undefined) {
+		const awaited = new Set<Promise<PDFDocumentCacheLease>>()
+		for (;;) {
+			const inflight = this.#pending.get(key)
+			if (inflight === undefined || awaited.has(inflight)) break
+			awaited.add(inflight)
 			try {
 				await inflight
 			} catch {
-				// Fall through so this caller opens cleanly when an earlier miss failed or aborted.
+				// Fall through so this caller re-checks the cache or joins the next inflight opener.
 			}
 			const settled = this.#entries.get(key)
 			if (
@@ -117,6 +122,9 @@ export class PDFDocumentCache implements PDFDocumentCacheInterface {
 			if (this.#pending.get(key) === pending) {
 				this.#pending.delete(key)
 			}
+			if (this.#pending.size === 0) {
+				this.#evictedPathEpoch.clear()
+			}
 		}
 	}
 
@@ -131,6 +139,8 @@ export class PDFDocumentCache implements PDFDocumentCacheInterface {
 	 * ```
 	 */
 	async evict(path: string): Promise<void> {
+		this.#evictionEpoch += 1
+		this.#evictedPathEpoch.set(path, this.#evictionEpoch)
 		for (const [entryKey, slot] of [...this.#entries.entries()]) {
 			if (slot.entry.path === path) {
 				this.#entries.delete(entryKey)
@@ -154,6 +164,7 @@ export class PDFDocumentCache implements PDFDocumentCacheInterface {
 	 */
 	async destroy(): Promise<void> {
 		this.#destroyed = true
+		this.#evictedPathEpoch.clear()
 		const entries = [...this.#entries.values()]
 		this.#entries.clear()
 		for (const slot of entries) {
@@ -171,13 +182,16 @@ export class PDFDocumentCache implements PDFDocumentCacheInterface {
 		if (options.stale !== undefined) {
 			await this.evict(options.stale)
 		}
+		const openEpoch = this.#evictionEpoch
 		const entry = await options.open()
 		const leases = new Set<symbol>()
 		const slot: PDFDocumentCacheSlot = { entry, leases }
 		this.#leases.set(slot, leases)
 		const lease = this.#issueLease(key, slot)
+		const evictedDuringOpen =
+			entry.path !== undefined && (this.#evictedPathEpoch.get(entry.path) ?? 0) > openEpoch
 		const toDestroy: PDFDocumentCacheSlot[] = []
-		if (!this.#destroyed) {
+		if (!this.#destroyed && !evictedDuringOpen) {
 			const raced = this.#entries.get(key)
 			if (raced !== undefined) {
 				this.#entries.delete(key)
