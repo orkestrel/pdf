@@ -1,3 +1,4 @@
+import { createRecorder } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
 	buildClassicPDF,
@@ -87,21 +88,17 @@ describe('shared PDF test setup builders', () => {
 		const { client, server } = createInMemoryWorkerPortPair()
 		const received = Promise.withResolvers<unknown>()
 		const marker = { ok: true }
-		const onMessage = (event: MessageEvent) => {
+		server.addEventListener('message', (event: MessageEvent) => {
 			received.resolve(event.data)
-		}
-		server.addEventListener('message', onMessage)
+		})
 		client.postMessage(marker)
 		expect(await received.promise).toBe(marker)
-		const detached = { count: 0 }
-		const onClient = () => {
-			detached.count += 1
-		}
-		client.addEventListener('message', onClient)
-		client.removeEventListener('message', onClient)
+		const onClient = createRecorder<readonly [event: MessageEvent]>()
+		client.addEventListener('message', onClient.handler)
+		client.removeEventListener('message', onClient.handler)
 		server.postMessage('ignored')
 		await Promise.resolve()
 		await Promise.resolve()
-		expect(detached.count).toBe(0)
+		expect(onClient.count).toBe(0)
 	})
 })
