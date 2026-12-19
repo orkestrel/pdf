@@ -1,10 +1,81 @@
 import type { Server } from 'node:http'
+import type { TLACase } from '@orkestrel/test'
 import type { PDFFileHandleInterface } from '@src/server'
 import type { PDFFixtureObject } from './setup.js'
+import { resolveRoot } from '@orkestrel/test'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { deflateSync } from 'node:zlib'
 import { buildClassicPDF, buildPDFStreamObject, encodeASCIIBytes } from './setup.js'
+
+/** Resolves the repository root from this setup module. */
+export const PDF_WORKSPACE_ROOT = fileURLToPath(resolveRoot(import.meta))
+
+/** Locates the directory holding tracked bounded TLA-ts concurrency specifications. */
+export const PDF_TLA_DIRECTORY = join(PDF_WORKSPACE_ROOT, 'tests', 'fixtures', 'tla')
+
+/** Lists every tracked TLA-ts specification with its invariants, state budget, and negative controls. */
+export const PDF_TLA_CASES: readonly TLACase[] = Object.freeze([
+	Object.freeze({
+		name: 'pdfDocumentCache',
+		subjects: Object.freeze(['src/core/documents/PDFDocumentCache.ts']),
+		deadlock: false,
+		invariants: Object.freeze(['noInsertAfterConcurrentEvict', 'noDuplicateOpenerAfterFailure']),
+		states: 48,
+		controls: Object.freeze([
+			Object.freeze({
+				target: 'noInsertAfterConcurrentEvict',
+				from: "if (state.evicted === 'yes') {\n\t\tstate.opener = 'skipped'\n\t\tstate.active = 'none'\n\t\treturn\n\t}",
+				to: '',
+			}),
+			Object.freeze({
+				target: 'noDuplicateOpenerAfterFailure',
+				from: "if (state.opener !== 'failed' || state.waiter3 !== 'waiting') return\n\tif (state.active !== 'none') {\n\t\tstate.waiter3 = 'joined'\n\t\treturn\n\t}",
+				to: "if (state.opener !== 'failed' || state.waiter3 !== 'waiting') return\n\tif (state.active === 'w1') {\n\t\tstate.waiter3 = 'joined'\n\t\treturn\n\t}",
+			}),
+		]),
+	}),
+	Object.freeze({
+		name: 'pdfFileSourceLifecycle',
+		subjects: Object.freeze(['src/server/sources/PDFFileSource.ts']),
+		deadlock: false,
+		invariants: Object.freeze(['noCacheInsertAfterDestroy', 'noHandleReadAfterDestroy']),
+		states: 12,
+		controls: Object.freeze([
+			Object.freeze({
+				target: 'noCacheInsertAfterDestroy',
+				from: "if (state.phase !== 'reading') return\n\tif (state.destroyed === 'yes') return\n\tstate.phase = 'cached'",
+				to: "if (state.phase !== 'reading') return\n\tstate.phase = 'cached'",
+			}),
+			Object.freeze({
+				target: 'noHandleReadAfterDestroy',
+				from: "if (state.phase !== 'reading') return\n\tif (state.destroyed === 'yes') return\n\tstate.phase = 'piece2'",
+				to: "if (state.phase !== 'reading') return\n\tstate.phase = 'piece2'",
+			}),
+		]),
+	}),
+	Object.freeze({
+		name: 'pdfReadAbort',
+		subjects: Object.freeze(['src/core/helpers.ts', 'src/browser/handlers.ts']),
+		deadlock: false,
+		invariants: Object.freeze(['noHashAfterAbort', 'noReturnAfterAbort']),
+		states: 12,
+		controls: Object.freeze([
+			Object.freeze({
+				target: 'noHashAfterAbort',
+				from: "if (state.phase !== 'reading') return\n\tif (state.aborted === 'yes') return\n\tstate.phase = 'hashed'",
+				to: "if (state.phase !== 'reading') return\n\tstate.phase = 'hashed'",
+			}),
+			Object.freeze({
+				target: 'noReturnAfterAbort',
+				from: "if (state.phase !== 'reading') return\n\tif (state.aborted === 'yes') return\n\tstate.phase = 'returned'",
+				to: "if (state.phase !== 'reading') return\n\tstate.phase = 'returned'",
+			}),
+		]),
+	}),
+])
 
 export interface RangeFixtureServer {
 	readonly url: string

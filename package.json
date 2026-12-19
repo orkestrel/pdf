@@ -97,8 +97,8 @@
 		"@orkestrel/codec": "^0.0.19",
 		"@orkestrel/contract": "^0.0.31",
 		"@orkestrel/image": "^0.0.6",
-		"@orkestrel/queue": "^0.0.32",
-		"@orkestrel/worker": "^0.0.34"
+		"@orkestrel/queue": "^0.0.33",
+		"@orkestrel/worker": "^0.0.35"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.61.1",
@@ -106,12 +106,13 @@
 		"@orkestrel/guide": "^0.0.41",
 		"@orkestrel/probe": "^0.0.38",
 		"@orkestrel/scaffold": "^0.0.170",
-		"@orkestrel/test": "^0.0.61",
+		"@orkestrel/test": "^0.0.63",
 		"@types/node": "^26.6.12",
 		"@vitest/browser-playwright": "^5.1.2",
 		"oxfmt": "^0.83.0",
 		"oxlint": "1.96.0",
 		"playwright": "^1.66.1",
+		"tla": "0.0.22",
 		"typescript": "^7.1.2",
 		"vite": "^8.4.4",
 		"vitest": "^5.1.2"

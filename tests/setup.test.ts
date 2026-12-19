@@ -22,6 +22,7 @@ import {
 	readPDFTextSample,
 } from './setup.js'
 import { encodePNGStream } from '@orkestrel/image'
+import { createInMemoryWorkerPortPair } from './setupBrowser.js'
 
 describe('shared PDF test setup builders', () => {
 	it('builds a valid classic blank PDF that opens cleanly', async () => {
@@ -80,5 +81,27 @@ describe('shared PDF test setup builders', () => {
 		const pixels = Uint8Array.of(10, 20, 30, 40, 50, 60)
 		const png = await encodePNGStream(2, 1, [{ width: 2, height: 1, samples: pixels }])
 		expect(decodeRGB24PNGForTest(png)).toStrictEqual({ width: 2, height: 1, pixels })
+	})
+
+	it('creates an in-memory worker port pair that delivers messages by reference and detaches listeners', async () => {
+		const { client, server } = createInMemoryWorkerPortPair()
+		const received = Promise.withResolvers<unknown>()
+		const marker = { ok: true }
+		const onMessage = (event: MessageEvent) => {
+			received.resolve(event.data)
+		}
+		server.addEventListener('message', onMessage)
+		client.postMessage(marker)
+		expect(await received.promise).toBe(marker)
+		const detached = { count: 0 }
+		const onClient = () => {
+			detached.count += 1
+		}
+		client.addEventListener('message', onClient)
+		client.removeEventListener('message', onClient)
+		server.postMessage('ignored')
+		await Promise.resolve()
+		await Promise.resolve()
+		expect(detached.count).toBe(0)
 	})
 })
