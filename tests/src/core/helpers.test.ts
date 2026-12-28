@@ -5,6 +5,7 @@ import type {
 	PDFMatrix,
 	PDFObject,
 	PDFOutline,
+	PDFRasterStrip,
 	PDFResolvedFont,
 } from '@src/core'
 import {
@@ -22,6 +23,7 @@ import {
 	buildPDFClipRegion,
 	buildPDFDecodedImage,
 	buildPDFRasterStream,
+	pdfRasterToRaster,
 	compositePDFImageIntoStrip,
 	computePDFCFFSubroutineBias,
 	computePDFPageTransform,
@@ -158,6 +160,7 @@ import {
 	resolvePDFFontEncoding,
 } from '@src/core'
 import { isArray } from '@orkestrel/contract'
+import { isRaster } from '@orkestrel/image'
 import { describe, expect, it } from 'vitest'
 import {
 	asPDFMap,
@@ -4717,5 +4720,23 @@ describe('PDF font and resource readers', () => {
 		expect([...bundle.spaces.keys()]).toStrictEqual(['CS1', 'CS2', 'CS3'])
 		const empty = await readPDFResources(document, undefined, (bytes) => new PDFFontProgram(bytes))
 		expect([empty.fonts.size, empty.xobjects.size, empty.spaces.size]).toStrictEqual([0, 0, 0])
+	})
+
+	it('adapts PDFRasterResult and PDFRasterStrip into @orkestrel/image Raster with zero byte copy', () => {
+		const pixels = new Uint8Array(2 * 1 * 3).fill(120)
+		const fromResult = pdfRasterToRaster({
+			width: 2,
+			height: 1,
+			channels: 3,
+			pixels,
+			peak: 6,
+			png: () => Promise.resolve(new Uint8Array(0)),
+		})
+		const strip: PDFRasterStrip = { y: 0, width: 2, height: 1, channels: 3, pixels, peak: 6 }
+		const fromStrip = pdfRasterToRaster(strip)
+		expect(fromResult.samples).toBe(pixels)
+		expect(fromStrip.samples).toBe(pixels)
+		expect(isRaster(fromResult)).toBe(true)
+		expect(isRaster(fromStrip)).toBe(true)
 	})
 })

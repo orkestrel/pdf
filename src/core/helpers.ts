@@ -29,6 +29,7 @@ import type {
 	PDFObject,
 	PDFOutline,
 	PDFPoint,
+	PDFRasterResult,
 	PDFRasterStrip,
 	PDFReference,
 	PDFResolvedFont,
@@ -8634,6 +8635,21 @@ export async function* buildPDFRasterStream(
 	for await (const strip of strips) {
 		yield { width: strip.width, height: strip.height, samples: strip.pixels }
 	}
+}
+
+/**
+ * Adapts a rendered {@link PDFRasterResult} or {@link PDFRasterStrip} into an `@orkestrel/image` RGB24 {@link Raster} without copying pixel bytes.
+ *
+ * @param result - Rendered PDF page raster or strip window
+ * @returns A `Raster<ArrayBuffer>` sharing `result.pixels` directly
+ *
+ * @example
+ * ```ts
+ * const raster = pdfRasterToRaster(await renderer.render())
+ * ```
+ */
+export function pdfRasterToRaster(result: PDFRasterResult | PDFRasterStrip): Raster<ArrayBuffer> {
+	return { width: result.width, height: result.height, samples: result.pixels }
 }
 
 /**
