@@ -45,6 +45,8 @@ createRasterDecoder(png, { limits: { side: 4096 } }).decode().samples // Uint8Ar
 | `createPNGEncoder`          | function | `(raster: Raster) => PNGEncoderInterface`                                                   | Creates a pure-TypeScript `PNGEncoder` bound to an 8-bit RGB24 `Raster`.                          |
 | `createJPEGDecoder`         | function | `(bytes: Uint8Array, options?: JPEGDecoderOptions) => JPEGDecoderInterface`                 | Creates a pure-TypeScript `JPEGDecoder` bound to a JPEG byte sequence.                            |
 | `createRasterDecoder`       | function | `(bytes: Uint8Array, options?: RasterDecoderOptions) => RasterDecoderInterface`             | Creates a multi-format `RasterDecoder` bound to an encoded image byte sequence.                   |
+| `createRasterHead`          | function | `(options: RasterHeadOptions) => RasterHeadInterface`                                       | Creates a `RasterHead` linear classifier over folded 6-channel curvature features.                |
+| `createIntegralRaster`      | function | `(luma: Uint8Array, width: number, height: number) => IntegralRasterInterface`              | Creates an `IntegralRaster` over a flattened 8-bit single-channel luminance array.                |
 | `createNativePNGDecoder`    | function | `(bytes: Uint8Array, options?: NativePNGDecoderOptions) => NativePNGDecoderInterface`       | Creates a Node-native `NativePNGDecoder` bound to a PNG byte sequence.                            |
 | `createNativePNGEncoder`    | function | `(raster: Raster, options?: NativePNGEncoderOptions) => NativePNGEncoderInterface`          | Creates a Node-native `NativePNGEncoder` bound to an 8-bit RGB24 `Raster`.                        |
 | `createNativeRasterDecoder` | function | `(bytes: Uint8Array, options?: NativeRasterDecoderOptions) => NativeRasterDecoderInterface` | Creates a Node-native multi-format `NativeRasterDecoder` bound to an encoded image byte sequence. |
@@ -62,6 +64,8 @@ The core and server faces export ten classes implementing the error and codec co
 | `PNGEncoder`          | class | `new (raster: Raster) => PNGEncoderInterface`                                                   | Encodes 8-bit RGB24 `Raster` images into PNG byte streams in pure TypeScript.                                     |
 | `JPEGDecoder`         | class | `new (bytes: Uint8Array, options?: JPEGDecoderOptions) => JPEGDecoderInterface`                 | Decodes baseline, extended sequential, and progressive JPEG byte streams into RGB24 `Raster` images.              |
 | `RasterDecoder`       | class | `new (bytes: Uint8Array, options?: RasterDecoderOptions) => RasterDecoderInterface`             | Inspects and decodes multi-format image byte streams in pure TypeScript without shadowing browser `ImageDecoder`. |
+| `RasterHead`          | class | `new (options: RasterHeadOptions) => RasterHeadInterface`                                       | Classifies single-channel raster pixel arrays using folded 6-channel curvature linear weights.                    |
+| `IntegralRaster`      | class | `new (luma: Uint8Array, width: number, height: number) => IntegralRasterInterface`              | Provides O(1) rectangular intensity sum and population variance queries over `Float64Array` summed-area tables.   |
 | `NativePNGDecoder`    | class | `new (bytes: Uint8Array, options?: NativePNGDecoderOptions) => NativePNGDecoderInterface`       | Decodes PNG byte streams into 8-bit RGB24 `Raster` images using native `node:zlib` routines.                      |
 | `NativePNGEncoder`    | class | `new (raster: Raster, options?: NativePNGEncoderOptions) => NativePNGEncoderInterface`          | Encodes 8-bit RGB24 `Raster` images into PNG byte streams using native `node:zlib` routines.                      |
 | `NativeRasterDecoder` | class | `new (bytes: Uint8Array, options?: NativeRasterDecoderOptions) => NativeRasterDecoderInterface` | Inspects and decodes multi-format image byte streams on Node, routing PNG through native `node:zlib`.             |
@@ -97,6 +101,9 @@ Total runtime guards for error, domain, and option shapes across `@orkestrel/ima
 | `isPNGDecoderOptions`          | function | `(value: unknown) => value is PNGDecoderOptions`          | Checks whether an unknown value satisfies the `PNGDecoderOptions` shape with no extra own keys.                     |
 | `isJPEGDecoderOptions`         | function | `(value: unknown) => value is JPEGDecoderOptions`         | Checks whether an unknown value satisfies the `JPEGDecoderOptions` shape with no extra own keys.                    |
 | `isRasterDecoderOptions`       | function | `(value: unknown) => value is RasterDecoderOptions`       | Checks whether an unknown value satisfies the `RasterDecoderOptions` shape with no extra own keys.                  |
+| `isRasterHeadPolarity`         | function | `(value: unknown) => value is RasterHeadPolarity`         | Checks whether an unknown value is a declared `RasterHeadPolarity`.                                                 |
+| `isRasterCodebook`             | function | `(value: unknown) => value is string`                     | Checks whether an unknown value is a non-empty printable-ASCII codebook string (`32..126`).                         |
+| `isRasterHeadLabels`           | function | `(value: unknown) => value is readonly string[]`          | Checks whether an unknown value is a non-empty array of unique non-empty class labels.                              |
 | `isBrowserBitmapDecodeOptions` | function | `(value: unknown) => value is BrowserBitmapDecodeOptions` | Checks whether an unknown value satisfies the `BrowserBitmapDecodeOptions` shape with no extra own keys.            |
 | `isBrowserImageDecodeOptions`  | function | `(value: unknown) => value is BrowserImageDecodeOptions`  | Checks whether an unknown value satisfies the `BrowserImageDecodeOptions` shape with no extra own keys.             |
 | `isBrowserResizeOptions`       | function | `(value: unknown) => value is BrowserResizeOptions`       | Checks whether an unknown value satisfies the `BrowserResizeOptions` shape with no extra own keys.                  |
@@ -151,6 +158,16 @@ and raster transforms exported from `@orkestrel/image`:
 | `shrinkRaster`            | function | `(raster: Raster, factor: number) => Raster<ArrayBuffer>`                                                                                                                       | Downscales a `Raster` by an exact integer block factor, averaging partial edge blocks by their true area.                              |
 | `cropRaster`              | function | `(raster: Raster, region: ImageRegion) => Raster<ArrayBuffer>`                                                                                                                  | Extracts a rectangular sub-region from a `Raster` without mutating the source buffer.                                                  |
 | `composeRasters`          | function | `(options: RasterComposeOptions) => Raster<ArrayBuffer>`                                                                                                                        | Composites one or more positioned `RasterLayer` entries onto a fresh RGB24 canvas.                                                     |
+| `expandCodebookWeights`   | function | `(codebook: string, classes: number, exponent?: number) => Float64Array`                                                                                                        | Expands a printable-ASCII codebook into `classes * codebook.length` signed 64-bit wrapped weights.                                     |
+| `foldRasterWeights`       | function | `(weights: Float64Array, classes: number, modes: number, width: number, height: number, slice?: number) => Float64Array`                                                        | Folds frequency-domain class weights into a row-major `[classes, width * height * 6]` curvature matrix.                                |
+| `computeRasterGradient`   | function | `(pixels: ArrayLike<number>, width: number, height: number, index: number, stride: number, innerStride: number) => number`                                                      | Computes a mirrored first- or second-order finite-difference gradient over a flattened raster.                                         |
+| `scoreRasterHead`         | function | `(pixels: ArrayLike<number>, matrix: Float64Array, bias: Float64Array \| undefined, classes: number, width: number, height: number) => Float64Array`                            | Scores a single-channel pixel array against a folded `[classes, width * height * 6]` matrix.                                           |
+| `selectRasterLabel`       | function | `(scores: ArrayLike<number>, labels: readonly string[], polarity: RasterHeadPolarity) => string`                                                                                | Selects the winning class label from raw scores under `'min'` or `'max'` polarity, keeping the first label on ties.                    |
+| `rasterToLuma`            | function | `(raster: Raster) => Uint8Array<ArrayBuffer>`                                                                                                                                   | Converts an 8-bit RGB24 `Raster` into a single-channel Rec. 601 luminance byte array.                                                  |
+| `computeOtsuThreshold`    | function | `(luma: Uint8Array) => number`                                                                                                                                                  | Computes the plateau-midpoint Otsu binarization threshold over a single-channel 8-bit luma array.                                      |
+| `binarizeSauvola`         | function | `(integral: IntegralRasterInterface, options?: SauvolaOptions) => Uint8Array<ArrayBuffer>`                                                                                      | Binarizes an `IntegralRasterInterface` using local adaptive Sauvola thresholding.                                                      |
+| `segmentRasterLayout`     | function | `(integral: IntegralRasterInterface, options?: LayoutSegmentOptions) => readonly LayoutBlock[]`                                                                                 | Segments an `IntegralRasterInterface` into axis-aligned foreground blocks by recursive XY-cut.                                         |
+| `computeDifferenceHash`   | function | `(luma: Uint8Array, width: number, height: number) => bigint`                                                                                                                   | Computes a 64-bit box-averaged perceptual difference hash (`dHash`) over a single-channel luma array.                                  |
 
 ### Browser helpers
 
@@ -245,6 +262,10 @@ Frozen lookup tables, format signatures, codec parameters, and safety ceilings e
 | `WEBP_FORMAT_SIGNATURE`          | const | `readonly [87, 69, 66, 80]`                                                                                                                                                                                                                                                                                                   | Lists the four ASCII signature bytes identifying a WebP payload inside a RIFF header (`WEBP`).            |
 | `RESAMPLE_PRECISION`             | const | `22`                                                                                                                                                                                                                                                                                                                          | Holds the fractional bit precision used for fixed-point bicubic resampling weights.                       |
 | `RESAMPLE_LIMIT`                 | const | `65536`                                                                                                                                                                                                                                                                                                                       | Caps each target side accepted by pure-TypeScript raster resampling at `65536` pixels.                    |
+| `RASTER_HEAD_EXPONENT`           | const | `11`                                                                                                                                                                                                                                                                                                                          | Holds the default starting exponent applied to class row 0 when expanding a `RasterHead` codebook.        |
+| `RASTER_HEAD_CHANNELS`           | const | `6`                                                                                                                                                                                                                                                                                                                           | Holds the number of directional curvature feature channels folded per pixel by `RasterHead`.              |
+| `RASTER_HEAD_SLICE`              | const | `3`                                                                                                                                                                                                                                                                                                                           | Holds the default spatial frequency slice stride used when folding `RasterHead` weights.                  |
+| `RASTER_HEAD_POLARITIES`         | const | `readonly RasterHeadPolarity[]`                                                                                                                                                                                                                                                                                               | Lists every valid `RasterHeadPolarity` score selection mode.                                              |
 | `BROWSER_IMAGE_LIMITS`           | const | `Required<ImageLimits>`                                                                                                                                                                                                                                                                                                       | Holds the default safety limits enforced when decoding browser bitmaps or reading browser canvases.       |
 
 ### Types and interfaces
@@ -252,58 +273,65 @@ Frozen lookup tables, format signatures, codec parameters, and safety ceilings e
 Domain data records, option shapes, and codec interfaces across `@orkestrel/image`,
 `@orkestrel/image/browser`, and `@orkestrel/image/server`:
 
-| Name                           | Kind      | Signature                                                                            | Summary                                                                                                                                   |
-| ------------------------------ | --------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `ImageErrorCode`               | type      | `'ARGUMENT' \| 'FORMAT' \| 'UNSUPPORTED' \| 'LIMIT' \| 'ABORT' \| 'READ' \| 'WRITE'` | Names every machine-readable failure code raised by `ImageError`.                                                                         |
-| `ImageErrorContext`            | type      | `Readonly<Record<string, unknown>>`                                                  | Carries structured diagnostic fields attached to an `ImageError`.                                                                         |
-| `ImageErrorOptions`            | interface | `{ code, context?, cause? }`                                                         | Configures one `ImageError` instance with its code, optional context, and optional cause.                                                 |
-| `ImageFormat`                  | type      | `'png' \| 'jpeg' \| 'gif' \| 'webp'`                                                 | Names every image container format detected by magic-byte inspection.                                                                     |
-| `ImageMIME`                    | type      | `'image/png' \| 'image/jpeg' \| 'image/gif' \| 'image/webp'`                         | Names every MIME media type corresponding to a supported `ImageFormat`.                                                                   |
-| `ImageDimensions`              | interface | `{ width, height, format }`                                                          | Describes an image's width, height, and container format read from its header without decoding pixels.                                    |
-| `ImageLimits`                  | interface | `{ side?, pixels?, bytes? }`                                                         | Caps image dimensions, pixel area, and byte allocations before decoding or compositing allocates buffers.                                 |
-| `ImageRegion`                  | interface | `{ x, y, width, height }`                                                            | Describes a rectangular sub-region within a raster or canvas in pixel coordinates.                                                        |
-| `RGBColor`                     | type      | `readonly [red: number, green: number, blue: number]`                                | Represents one 8-bit red, green, and blue color triple with channel values from 0 through 255.                                            |
-| `Raster`                       | interface | `{ width, height, samples }`                                                         | Carries an 8-bit RGB24 raster image as width, height, and row-major interleaved byte samples.                                             |
-| `RasterLayer`                  | interface | `{ raster, x, y }`                                                                   | Places one source `Raster` at a 2D pixel offset for compositing.                                                                          |
-| `RasterComposeOptions`         | interface | `{ width, height, layers, background?, limits? }`                                    | Configures a 2D raster composition operation with output dimensions, placed layers, background color, and limits.                         |
-| `ResampleKernel`               | interface | `{ size, bounds, weights }`                                                          | Carries the fixed-point weights of one separable resampling pass along one axis.                                                          |
-| `PNGFilter`                    | type      | `0 \| 1 \| 2 \| 3 \| 4`                                                              | Names the five W3C PNG scanline filter codes: None (0), Sub (1), Up (2), Average (3), and Paeth (4).                                      |
-| `PNGHeader`                    | interface | `{ width, height, depth, color, interlaced }`                                        | Describes a PNG file's `IHDR` image header fields.                                                                                        |
-| `PNGChunk`                     | interface | `{ tag, offset, length, crc }`                                                       | Describes one chunk parsed from a PNG byte stream by its four-character tag, payload location, and checksum.                              |
-| `PNGFile`                      | interface | `{ header, palette, stream, wrapped, transparency? }`                                | Carries the parsed header, RGB palette table, optional `tRNS` transparency bytes, and joined `IDAT` compressed byte stream of a PNG file. |
-| `CRC32Handler`                 | type      | `(bytes: Uint8Array) => number`                                                      | Computes an unsigned 32-bit IEEE 802.3 CRC-32 checksum over a byte sequence.                                                              |
-| `PNGRasterOptions`             | interface | `{ strict?, background? }`                                                           | Configures `readPNGRaster` with strict scanline-length checking and optional background compositing.                                      |
-| `JPEGRaster`                   | interface | `{ width, height, channels, inverted, samples }`                                     | Carries upsampled 8-bit component samples decoded from a JPEG stream prior to CMYK ink blending.                                          |
-| `JPEGColorFallback`            | type      | `'ycbcr' \| 'cmyk'`                                                                  | Names the color-space interpretation applied to four-component JPEG images that omit an Adobe `APP14` segment.                            |
-| `JPEGHuffman`                  | interface | `{ fast, codes, lengths, values, limits, offsets, combined }`                        | Carries one decoded JPEG Huffman table with fast-lookup and canonical range arrays.                                                       |
-| `JPEGComponent`                | interface | `{ id, horizontal, vertical, quantizer, width, height, stride, rows }`               | Describes one color component of a JPEG frame and its padded sample plane dimensions.                                                     |
-| `JPEGFrame`                    | interface | `{ width, height, progressive, components, horizontal, vertical, columns, rows }`    | Describes a JPEG file's start-of-frame header, component layout, and MCU grid.                                                            |
-| `JPEGScan`                     | interface | `{ components, dc, ac, start, end, high, low }`                                      | Describes one entropy-coded scan of a JPEG image.                                                                                         |
-| `JPEGBits`                     | interface | `{ offset, buffer, count, marker, ended }`                                           | Carries a JPEG entropy decoder's bit reservoir and byte stream cursor.                                                                    |
-| `JPEGTables`                   | interface | `{ quantizers, dc, ac, interval, jfif, transform }`                                  | Carries the quantization tables, Huffman tables, restart interval, and color markers active in a JPEG stream.                             |
-| `InflateDecoderOptions`        | interface | `{ limit?, checksum? }`                                                              | Configures an `InflateDecoder` with an optional output byte limit and Adler-32 trailer check.                                             |
-| `InflateDecoderInterface`      | interface | `{ decompress(), raw(), prefix(), rawPrefix() }`                                     | Describes an RFC 1950/1951 inflate decoder over one compressed byte sequence.                                                             |
-| `DeflateEncoderInterface`      | interface | `{ compress(), raw(), stored() }`                                                    | Describes an RFC 1950/1951 deflate encoder over one uncompressed byte sequence.                                                           |
-| `PNGDecoderOptions`            | interface | `{ checksum?, strict?, background?, limits? }`                                       | Configures a `PNGDecoder` with checksum checks, strict framing enforcement, background compositing, and allocation limits.                |
-| `PNGDecoderInterface`          | interface | `{ header(), chunks(), decode() }`                                                   | Describes a pure-TypeScript PNG decoder over one PNG byte sequence.                                                                       |
-| `PNGEncoderInterface`          | interface | `{ encode(), stored() }`                                                             | Describes a pure-TypeScript PNG encoder over one 8-bit RGB24 `Raster`.                                                                    |
-| `JPEGDecoderOptions`           | interface | `{ complete?, fallback?, limits? }`                                                  | Configures a `JPEGDecoder` with EOI termination handling, four-channel color fallback, and allocation limits.                             |
-| `JPEGDecoderInterface`         | interface | `{ header(), decode(), raster() }`                                                   | Describes a pure-TypeScript JPEG decoder over one JPEG byte sequence.                                                                     |
-| `RasterDecoderOptions`         | interface | `{ png?, jpeg?, limits? }`                                                           | Configures a `RasterDecoder` with grouped format-specific options and top-level allocation limits.                                        |
-| `RasterDecoderInterface`       | interface | `{ format(), dimensions(), decode() }`                                               | Describes a multi-format image decoder inspecting and decoding PNG, JPEG, GIF, and WebP byte streams.                                     |
-| `BrowserCanvasTarget`          | type      | `HTMLCanvasElement \| OffscreenCanvas`                                               | Unites browser 2D drawing surfaces supported in both window and worker contexts.                                                          |
-| `BrowserBitmapDecodeOptions`   | interface | `{ raw?, limits?, signal? }`                                                         | Configures native browser bitmap decoding through `createImageBitmap`.                                                                    |
-| `BrowserImageDecodeOptions`    | interface | `{ raw?, background?, limits?, signal? }`                                            | Configures native browser image decoding into an 8-bit RGB24 `Raster`.                                                                    |
-| `BrowserResizeOptions`         | interface | `{ smooth?, quality?, limits? }`                                                     | Configures hardware-accelerated 2D canvas resampling of a `Raster`.                                                                       |
-| `NativeInflateOptions`         | interface | `{ limit? }`                                                                         | Configures native `node:zlib` synchronous decompression with an optional output byte cap.                                                 |
-| `NativeDeflateOptions`         | interface | `{ level? }`                                                                         | Configures native `node:zlib` synchronous compression with an optional compression effort level.                                          |
-| `NativePNGDecoderOptions`      | interface | `{ checksum?, strict?, background?, limits? }`                                       | Configures a `NativePNGDecoder` with checksum verification, strict framing, background compositing, and allocation limits.                |
-| `NativePNGDecoderInterface`    | interface | `{ header(), chunks(), decode() }`                                                   | Describes a Node-native PNG decoder backed by `node:zlib` CRC-32 and inflate routines.                                                    |
-| `NativePNGEncoderOptions`      | interface | `{ level?, filter? }`                                                                | Configures a `NativePNGEncoder` with optional zlib compression level and fixed scanline filter code.                                      |
-| `NativePNGEncoderInterface`    | interface | `{ encode(), stored() }`                                                             | Describes a Node-native PNG encoder backed by `node:zlib` CRC-32 and deflate routines.                                                    |
-| `NativeRasterDecoderOptions`   | interface | `{ png?, jpeg?, limits? }`                                                           | Configures a `NativeRasterDecoder` with grouped format-specific options and top-level allocation limits.                                  |
-| `NativeRasterDecoderInterface` | interface | `{ format(), dimensions(), decode() }`                                               | Describes a Node-native multi-format image decoder routing PNG through `node:zlib` and JPEG through core.                                 |
-| `ImageFileReadOptions`         | interface | `{ limits? }`                                                                        | Configures descriptor-pinned image file reads with optional byte limits checked before allocation.                                        |
+| Name                           | Kind      | Signature                                                                                     | Summary                                                                                                                                   |
+| ------------------------------ | --------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `ImageErrorCode`               | type      | `'ARGUMENT' \| 'FORMAT' \| 'UNSUPPORTED' \| 'LIMIT' \| 'ABORT' \| 'READ' \| 'WRITE'`          | Names every machine-readable failure code raised by `ImageError`.                                                                         |
+| `ImageErrorContext`            | type      | `Readonly<Record<string, unknown>>`                                                           | Carries structured diagnostic fields attached to an `ImageError`.                                                                         |
+| `ImageErrorOptions`            | interface | `{ code, context?, cause? }`                                                                  | Configures one `ImageError` instance with its code, optional context, and optional cause.                                                 |
+| `ImageFormat`                  | type      | `'png' \| 'jpeg' \| 'gif' \| 'webp'`                                                          | Names every image container format detected by magic-byte inspection.                                                                     |
+| `ImageMIME`                    | type      | `'image/png' \| 'image/jpeg' \| 'image/gif' \| 'image/webp'`                                  | Names every MIME media type corresponding to a supported `ImageFormat`.                                                                   |
+| `ImageDimensions`              | interface | `{ width, height, format }`                                                                   | Describes an image's width, height, and container format read from its header without decoding pixels.                                    |
+| `ImageLimits`                  | interface | `{ side?, pixels?, bytes? }`                                                                  | Caps image dimensions, pixel area, and byte allocations before decoding or compositing allocates buffers.                                 |
+| `ImageRegion`                  | interface | `{ x, y, width, height }`                                                                     | Describes a rectangular sub-region within a raster or canvas in pixel coordinates.                                                        |
+| `RGBColor`                     | type      | `readonly [red: number, green: number, blue: number]`                                         | Represents one 8-bit red, green, and blue color triple with channel values from 0 through 255.                                            |
+| `Raster`                       | interface | `{ width, height, samples }`                                                                  | Carries an 8-bit RGB24 raster image as width, height, and row-major interleaved byte samples.                                             |
+| `RasterLayer`                  | interface | `{ raster, x, y }`                                                                            | Places one source `Raster` at a 2D pixel offset for compositing.                                                                          |
+| `RasterComposeOptions`         | interface | `{ width, height, layers, background?, limits? }`                                             | Configures a 2D raster composition operation with output dimensions, placed layers, background color, and limits.                         |
+| `ResampleKernel`               | interface | `{ size, bounds, weights }`                                                                   | Carries the fixed-point weights of one separable resampling pass along one axis.                                                          |
+| `PNGFilter`                    | type      | `0 \| 1 \| 2 \| 3 \| 4`                                                                       | Names the five W3C PNG scanline filter codes: None (0), Sub (1), Up (2), Average (3), and Paeth (4).                                      |
+| `PNGHeader`                    | interface | `{ width, height, depth, color, interlaced }`                                                 | Describes a PNG file's `IHDR` image header fields.                                                                                        |
+| `PNGChunk`                     | interface | `{ tag, offset, length, crc }`                                                                | Describes one chunk parsed from a PNG byte stream by its four-character tag, payload location, and checksum.                              |
+| `PNGFile`                      | interface | `{ header, palette, stream, wrapped, transparency? }`                                         | Carries the parsed header, RGB palette table, optional `tRNS` transparency bytes, and joined `IDAT` compressed byte stream of a PNG file. |
+| `CRC32Handler`                 | type      | `(bytes: Uint8Array) => number`                                                               | Computes an unsigned 32-bit IEEE 802.3 CRC-32 checksum over a byte sequence.                                                              |
+| `PNGRasterOptions`             | interface | `{ strict?, background? }`                                                                    | Configures `readPNGRaster` with strict scanline-length checking and optional background compositing.                                      |
+| `JPEGRaster`                   | interface | `{ width, height, channels, inverted, samples }`                                              | Carries upsampled 8-bit component samples decoded from a JPEG stream prior to CMYK ink blending.                                          |
+| `JPEGColorFallback`            | type      | `'ycbcr' \| 'cmyk'`                                                                           | Names the color-space interpretation applied to four-component JPEG images that omit an Adobe `APP14` segment.                            |
+| `JPEGHuffman`                  | interface | `{ fast, codes, lengths, values, limits, offsets, combined }`                                 | Carries one decoded JPEG Huffman table with fast-lookup and canonical range arrays.                                                       |
+| `JPEGComponent`                | interface | `{ id, horizontal, vertical, quantizer, width, height, stride, rows }`                        | Describes one color component of a JPEG frame and its padded sample plane dimensions.                                                     |
+| `JPEGFrame`                    | interface | `{ width, height, progressive, components, horizontal, vertical, columns, rows }`             | Describes a JPEG file's start-of-frame header, component layout, and MCU grid.                                                            |
+| `JPEGScan`                     | interface | `{ components, dc, ac, start, end, high, low }`                                               | Describes one entropy-coded scan of a JPEG image.                                                                                         |
+| `JPEGBits`                     | interface | `{ offset, buffer, count, marker, ended }`                                                    | Carries a JPEG entropy decoder's bit reservoir and byte stream cursor.                                                                    |
+| `JPEGTables`                   | interface | `{ quantizers, dc, ac, interval, jfif, transform }`                                           | Carries the quantization tables, Huffman tables, restart interval, and color markers active in a JPEG stream.                             |
+| `InflateDecoderOptions`        | interface | `{ limit?, checksum? }`                                                                       | Configures an `InflateDecoder` with an optional output byte limit and Adler-32 trailer check.                                             |
+| `InflateDecoderInterface`      | interface | `{ decompress(), raw(), prefix(), rawPrefix() }`                                              | Describes an RFC 1950/1951 inflate decoder over one compressed byte sequence.                                                             |
+| `DeflateEncoderInterface`      | interface | `{ compress(), raw(), stored() }`                                                             | Describes an RFC 1950/1951 deflate encoder over one uncompressed byte sequence.                                                           |
+| `PNGDecoderOptions`            | interface | `{ checksum?, strict?, background?, limits? }`                                                | Configures a `PNGDecoder` with checksum checks, strict framing enforcement, background compositing, and allocation limits.                |
+| `PNGDecoderInterface`          | interface | `{ header(), chunks(), decode() }`                                                            | Describes a pure-TypeScript PNG decoder over one PNG byte sequence.                                                                       |
+| `PNGEncoderInterface`          | interface | `{ encode(), stored() }`                                                                      | Describes a pure-TypeScript PNG encoder over one 8-bit RGB24 `Raster`.                                                                    |
+| `JPEGDecoderOptions`           | interface | `{ complete?, fallback?, limits? }`                                                           | Configures a `JPEGDecoder` with EOI termination handling, four-channel color fallback, and allocation limits.                             |
+| `JPEGDecoderInterface`         | interface | `{ header(), decode(), raster() }`                                                            | Describes a pure-TypeScript JPEG decoder over one JPEG byte sequence.                                                                     |
+| `RasterDecoderOptions`         | interface | `{ png?, jpeg?, limits? }`                                                                    | Configures a `RasterDecoder` with grouped format-specific options and top-level allocation limits.                                        |
+| `RasterDecoderInterface`       | interface | `{ format(), dimensions(), decode() }`                                                        | Describes a multi-format image decoder inspecting and decoding PNG, JPEG, GIF, and WebP byte streams.                                     |
+| `RasterHeadPolarity`           | type      | `'min' \| 'max'`                                                                              | Names whether `RasterHeadInterface.classify` picks the lowest (`'min'`) or highest (`'max'`) class score.                                 |
+| `RasterHeadOptions`            | interface | `{ labels, width, height, codebook?, weights?, modes?, slice?, exponent?, bias?, polarity? }` | Configures a `RasterHead` linear classifier over single-channel raster curvature features.                                                |
+| `RasterHeadInterface`          | interface | `{ labels, width, height, polarity, score(), classify() }`                                    | Classifies single-channel raster pixel arrays using folded 6-channel curvature linear weights.                                            |
+| `IntegralRasterInterface`      | interface | `{ width, height, sum(), variance() }`                                                        | Exposes O(1) rectangular intensity sum and variance queries backed by `Float64Array` summed-area tables.                                  |
+| `SauvolaOptions`               | interface | `{ window?, weight?, range? }`                                                                | Configures local adaptive Sauvola binarization over an `IntegralRasterInterface`.                                                         |
+| `LayoutBlock`                  | interface | `{ x, y, width, height, density }`                                                            | Describes one axis-aligned foreground block detected by recursive XY-cut layout segmentation.                                             |
+| `LayoutSegmentOptions`         | interface | `{ threshold?, gap?, floor?, depth?, density? }`                                              | Configures recursive XY-cut layout segmentation over an `IntegralRasterInterface`.                                                        |
+| `BrowserCanvasTarget`          | type      | `HTMLCanvasElement \| OffscreenCanvas`                                                        | Unites browser 2D drawing surfaces supported in both window and worker contexts.                                                          |
+| `BrowserBitmapDecodeOptions`   | interface | `{ raw?, limits?, signal? }`                                                                  | Configures native browser bitmap decoding through `createImageBitmap`.                                                                    |
+| `BrowserImageDecodeOptions`    | interface | `{ raw?, background?, limits?, signal? }`                                                     | Configures native browser image decoding into an 8-bit RGB24 `Raster`.                                                                    |
+| `BrowserResizeOptions`         | interface | `{ smooth?, quality?, limits? }`                                                              | Configures hardware-accelerated 2D canvas resampling of a `Raster`.                                                                       |
+| `NativeInflateOptions`         | interface | `{ limit? }`                                                                                  | Configures native `node:zlib` synchronous decompression with an optional output byte cap.                                                 |
+| `NativeDeflateOptions`         | interface | `{ level? }`                                                                                  | Configures native `node:zlib` synchronous compression with an optional compression effort level.                                          |
+| `NativePNGDecoderOptions`      | interface | `{ checksum?, strict?, background?, limits? }`                                                | Configures a `NativePNGDecoder` with checksum verification, strict framing, background compositing, and allocation limits.                |
+| `NativePNGDecoderInterface`    | interface | `{ header(), chunks(), decode() }`                                                            | Describes a Node-native PNG decoder backed by `node:zlib` CRC-32 and inflate routines.                                                    |
+| `NativePNGEncoderOptions`      | interface | `{ level?, filter? }`                                                                         | Configures a `NativePNGEncoder` with optional zlib compression level and fixed scanline filter code.                                      |
+| `NativePNGEncoderInterface`    | interface | `{ encode(), stored() }`                                                                      | Describes a Node-native PNG encoder backed by `node:zlib` CRC-32 and deflate routines.                                                    |
+| `NativeRasterDecoderOptions`   | interface | `{ png?, jpeg?, limits? }`                                                                    | Configures a `NativeRasterDecoder` with grouped format-specific options and top-level allocation limits.                                  |
+| `NativeRasterDecoderInterface` | interface | `{ format(), dimensions(), decode() }`                                                        | Describes a Node-native multi-format image decoder routing PNG through `node:zlib` and JPEG through core.                                 |
+| `ImageFileReadOptions`         | interface | `{ limits? }`                                                                                 | Configures descriptor-pinned image file reads with optional byte limits checked before allocation.                                        |
 
 ## Methods
 
@@ -379,6 +407,20 @@ Every codec class publishes its methods through a matching `*Interface` contract
 | `format`     | `() => ImageFormat \| undefined` | Detects the image container format from leading magic bytes, or `undefined` when unrecognized. |
 | `dimensions` | `() => ImageDimensions`          | Reads the image width, height, and format from its header without decoding pixels.             |
 | `decode`     | `() => Raster<ArrayBuffer>`      | Decodes PNG through native `node:zlib` or JPEG through core into an 8-bit RGB24 `Raster`.      |
+
+#### `RasterHeadInterface`
+
+| Name       | Signature                                     | Summary                                                                         |
+| ---------- | --------------------------------------------- | ------------------------------------------------------------------------------- |
+| `score`    | `(pixels: ArrayLike<number>) => Float64Array` | Computes raw class scores for one flattened `width * height` pixel array.       |
+| `classify` | `(pixels: ArrayLike<number>) => string`       | Returns the winning class label for one flattened `width * height` pixel array. |
+
+#### `IntegralRasterInterface`
+
+| Name       | Signature                                                         | Summary                                                                                            |
+| ---------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `sum`      | `(x: number, y: number, width: number, height: number) => number` | Returns the exact `Float64` intensity sum over the axis-aligned rectangle `(x, y, width, height)`. |
+| `variance` | `(x: number, y: number, width: number, height: number) => number` | Returns the population intensity variance over the axis-aligned rectangle `(x, y, width, height)`. |
 
 ## Patterns
 
@@ -467,6 +509,74 @@ composeRasters({
 }).samples // Uint8Array(6) [200, 200, 200, 10, 20, 30]
 ```
 
+### Curvature linear classification
+
+Expand a printable-ASCII codebook or supply frequency-domain weights to classify single-channel
+rasters extracted with `rasterToLuma`:
+
+```ts
+import {
+	computeRasterGradient,
+	createRasterHead,
+	expandCodebookWeights,
+	foldRasterWeights,
+	isRasterCodebook,
+	isRasterHeadLabels,
+	isRasterHeadPolarity,
+	rasterToLuma,
+	scoreRasterHead,
+	selectRasterLabel,
+} from '@orkestrel/image'
+
+isRasterHeadPolarity('min') // true
+isRasterCodebook('AB') // true
+isRasterHeadLabels(['a', 'b']) // true
+
+const raw = expandCodebookWeights('AB', 2, 11)
+const folded = foldRasterWeights(raw, 2, 2, 4, 4)
+const luma = rasterToLuma({ width: 4, height: 4, samples: new Uint8Array(4 * 4 * 3) })
+computeRasterGradient(luma, 4, 4, 0, 1, 0) // 0
+const scores = scoreRasterHead(luma, folded, undefined, 2, 4, 4)
+selectRasterLabel(scores, ['a', 'b'], 'min') // 'a'
+
+const head = createRasterHead({
+	labels: ['a', 'b'],
+	width: 4,
+	height: 4,
+	weights: new Float64Array(2 * 6),
+	modes: 6,
+	polarity: 'min',
+})
+head.score(luma).length // 2
+head.classify(luma) // 'a'
+```
+
+### Integral raster, binarization, layout segmentation, and dHash
+
+Build `Float64Array` summed-area tables for O(1) region queries, plateau-midpoint Otsu thresholds,
+local adaptive Sauvola masks, recursive XY-cut layout blocks, and 64-bit perceptual difference
+hashes:
+
+```ts
+import {
+	binarizeSauvola,
+	computeDifferenceHash,
+	computeOtsuThreshold,
+	createIntegralRaster,
+	segmentRasterLayout,
+} from '@orkestrel/image'
+
+const luma = new Uint8Array(64 * 64).fill(255)
+for (let y = 12; y < 32; y += 1) luma.fill(76, y * 64 + 12, y * 64 + 44)
+const integral = createIntegralRaster(luma, 64, 64)
+const threshold = computeOtsuThreshold(luma) // 165
+integral.sum(12, 12, 32, 20) // 48640
+integral.variance(12, 12, 32, 20) // 0
+binarizeSauvola(integral, { window: 11 }).length // 4096
+segmentRasterLayout(integral, { threshold }).length // 1
+typeof computeDifferenceHash(luma, 64, 64) // 'bigint'
+```
+
 ### Native Node codecs and file I/O
 
 Use `node:zlib` CRC-32 and deflate acceleration alongside descriptor-pinned file reads on Node:
@@ -519,6 +629,8 @@ The test suite covers every exported codec, helper, validator, browser routine, 
 - [PNG encoder](../tests/src/core/PNGEncoder.test.ts)
 - [JPEG decoder](../tests/src/core/JPEGDecoder.test.ts)
 - [Multi-format raster decoder](../tests/src/core/RasterDecoder.test.ts)
+- [Folded curvature raster head](../tests/src/core/RasterHead.test.ts)
+- [Integral raster and document layout helpers](../tests/src/core/IntegralRaster.test.ts)
 - [Browser canvas and ImageBitmap routines](../tests/src/browser/index.test.ts)
 - [Node native zlib and file routines](../tests/src/server/index.test.ts)
 - [Test fixtures](../tests/setup.test.ts)
