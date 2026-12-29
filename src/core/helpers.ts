@@ -3968,18 +3968,18 @@ export function collectPDFTextLines(
 				out: string
 				col: number
 				lastVisible: PDFTextRun | undefined
-				pendingSpaces: number
+				pendingWhitespace: string
 			} = {
 				out: ' '.repeat(leadingSpaces),
 				col: leadingSpaces,
 				lastVisible: undefined,
-				pendingSpaces: 0,
+				pendingWhitespace: '',
 			}
 			for (let index = firstIdx; index <= lastIdx; index += 1) {
 				const run = line[index]
 				if (run === undefined) continue
 				if (run.text.trim() === '') {
-					state.pendingSpaces += Math.max(1, run.text.length)
+					state.pendingWhitespace += run.text
 					continue
 				}
 				if (state.lastVisible !== undefined) {
@@ -3990,12 +3990,16 @@ export function collectPDFTextLines(
 					const wordThreshold = layout.word * maxSize + tracking
 					const gutterThreshold =
 						Math.max(layout.word, Math.min(layout.gutter, 1)) * maxSize + tracking
-					if (state.pendingSpaces >= 2 || geomGap > gutterThreshold) {
+					const pendingSpaces =
+						state.pendingWhitespace.length === 0
+							? 0
+							: normalizePDFText(`x${state.pendingWhitespace}x`).length - 2
+					if (pendingSpaces >= 2 || geomGap > gutterThreshold) {
 						const targetCol = Math.round((run.box[0] - originX) / colUnit)
-						const spaces = Math.max(2, state.pendingSpaces, targetCol - state.col)
+						const spaces = Math.max(2, pendingSpaces, targetCol - state.col)
 						state.out += ' '.repeat(spaces)
 						state.col += spaces
-					} else if (state.pendingSpaces >= 1 || geomGap > wordThreshold) {
+					} else if (pendingSpaces >= 1 || geomGap > wordThreshold) {
 						state.out += ' '
 						state.col += 1
 					}
@@ -4003,7 +4007,7 @@ export function collectPDFTextLines(
 				state.out += run.text
 				state.col += run.text.length
 				state.lastVisible = run
-				state.pendingSpaces = 0
+				state.pendingWhitespace = ''
 			}
 			return normalizePDFText(state.out)
 		})

@@ -489,4 +489,53 @@ describe('PDFPageAnalyzer', () => {
 		expect(md).toContain('Intro \\| Note')
 		expect(md).toContain('| Col A | Col B |\n| --- | --- |\n| Alpha | 10 |')
 	})
+
+	it('preserves raw vs normalized whitespace parity across NBSP, tab, CRLF, TJ kerning, and gutter cells (W-RIVAL-WS)', async () => {
+		// Real PDF carrying WinAnsi NBSP (0xA0), literal tab + CRLF, negative TJ word gap vs kerning,
+		// explicit multi-space, and a two-column gutter row whose left cell holds three spaces.
+		const streamBytes = new Uint8Array([
+			...encodeASCIIBytes('BT /F1 10 Tf 40 200 Td (Alpha'),
+			0xa0,
+			...encodeASCIIBytes('Beta) Tj 0 -16 Td (Tab\\tOne\\r\\nTwo) Tj '),
+			...encodeASCIIBytes('0 -16 Td [(Word) -300 (Gap)] TJ 0 -16 Td [(Ke) -80 (rn)] TJ '),
+			...encodeASCIIBytes('0 -16 Td (Left   Cell) Tj 1 0 0 1 200 136 Tm (Col2) Tj '),
+			...encodeASCIIBytes('1 0 0 1 40 120 Tm (Row2) Tj 1 0 0 1 200 120 Tm (Val2) Tj ET'),
+		])
+		const pdf = buildClassicPDF(
+			[
+				{ id: 1, body: encodeASCIIBytes('<< /Type /Catalog /Pages 2 0 R >>') },
+				{ id: 2, body: encodeASCIIBytes('<< /Type /Pages /Kids [3 0 R] /Count 1 >>') },
+				{
+					id: 3,
+					body: encodeASCIIBytes(
+						'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 240] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+					),
+				},
+				{
+					id: 4,
+					body: encodeASCIIBytes(
+						'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+					),
+				},
+				buildPDFStreamObject(5, '', streamBytes),
+			],
+			1,
+		)
+		const doc = await createPDFDocument(pdf)
+		const textPage = await createPDFPageAnalyzer(await doc.page(0)).text()
+		const rawLines = textPage.blocks.flatMap((block) => block.lines)
+		const renderedLines = renderPDFText(textPage)
+			.split('\n')
+			.filter((line) => line !== '')
+		expect(renderedLines).toStrictEqual(rawLines)
+		expect(renderedLines.some((line) => line === 'Alpha Beta')).toBe(true)
+		expect(renderedLines.some((line) => line.includes('\u00a0'))).toBe(false)
+		expect(renderedLines.some((line) => line.includes('Tab  One Two'))).toBe(true)
+		expect(renderedLines.some((line) => line === 'Word Gap')).toBe(true)
+		expect(renderedLines.some((line) => line === 'Kern')).toBe(true)
+		expect(renderedLines).toContain('Left   Cell')
+		expect(renderedLines).toContain('Row2')
+		expect(renderedLines).toContain('Col2')
+		expect(renderedLines).toContain('Val2')
+	})
 })
