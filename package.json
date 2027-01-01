@@ -97,15 +97,15 @@
 		"@orkestrel/codec": "^0.0.22",
 		"@orkestrel/contract": "^0.0.34",
 		"@orkestrel/image": "^0.0.9",
-		"@orkestrel/queue": "^0.0.37",
-		"@orkestrel/worker": "^0.0.39"
+		"@orkestrel/queue": "^0.0.38",
+		"@orkestrel/worker": "^0.0.40"
 	},
 	"devDependencies": {
-		"@microsoft/api-extractor": "^7.61.2",
-		"@orkestrel/browser": "^0.0.51",
+		"@microsoft/api-extractor": "^7.61.3",
+		"@orkestrel/browser": "^0.0.52",
 		"@orkestrel/guide": "^0.0.47",
-		"@orkestrel/probe": "^0.0.42",
-		"@orkestrel/scaffold": "^0.0.180",
+		"@orkestrel/probe": "^0.0.43",
+		"@orkestrel/scaffold": "^0.0.184",
 		"@orkestrel/test": "^0.0.72",
 		"@types/node": "^26.6.12",
 		"@vitest/browser-playwright": "^5.1.2",
